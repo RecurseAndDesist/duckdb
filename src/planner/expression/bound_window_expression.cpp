@@ -7,6 +7,8 @@
 #include "duckdb/function/function_serialization.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 
 namespace duckdb {
 
@@ -25,7 +27,12 @@ bool BoundWindowExpression::IsVolatile() const {
 
 bool BoundWindowExpression::CanThrow() const {
 	auto errors = aggregate ? aggregate->GetErrorMode() : window->GetErrorMode();
-	return errors == FunctionErrors::CAN_THROW_RUNTIME_ERROR || Expression::CanThrow();
+	if (errors == FunctionErrors::CAN_THROW_RUNTIME_ERROR || Expression::CanThrow()) {
+		return true;
+	}
+	// the endpoint arithmetic of a RANGE frame runs with the window
+	return (range_start && range_start->CanThrow()) || (range_end && range_end->CanThrow()) ||
+	       (range_order && range_order->CanThrow());
 }
 
 string BoundWindowExpression::ToString() const {
@@ -98,6 +105,11 @@ bool BoundWindowExpression::Equals(const BaseExpression &other_p) const {
 	if (!Expression::Equals(start_expr, other.start_expr) || !Expression::Equals(end_expr, other.end_expr)) {
 		return false;
 	}
+	// equal offsets can be bound to different endpoints: a constant offset is fitted to the ordering key
+	if (!Expression::Equals(range_start, other.range_start) || !Expression::Equals(range_end, other.range_end) ||
+	    !Expression::Equals(range_order, other.range_order)) {
+		return false;
+	}
 
 	return KeysAreCompatible(other);
 }
@@ -156,8 +168,47 @@ bool BoundWindowExpression::KeysAreCompatible(const BoundWindowExpression &other
 	return true;
 }
 
-void BoundWindowExpression::RetainSQLRange(const LogicalType &order_type) {
-	sql_range_order_type = order_type;
+//! Replaces the references of a RANGE frame expression: the ordering key (0) and the offset (1), which it holds once
+static void BindRangeOperands(unique_ptr<Expression> &expr, const Expression &order, unique_ptr<Expression> &offset) {
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+		const bool is_order = expr->Cast<BoundReferenceExpression>().Index() == 0;
+		auto &operand = is_order ? order : *offset;
+		if (operand.GetReturnType() != expr->GetReturnType()) {
+			throw InternalException("RANGE frame operand of type %s was bound as %s",
+			                        operand.GetReturnType().ToString(), expr->GetReturnType().ToString());
+		}
+		expr = is_order ? order.Copy() : std::move(offset);
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(
+	    *expr, [&](unique_ptr<Expression> &child) { BindRangeOperands(child, order, offset); });
+}
+
+void BoundWindowExpression::LowerRangeFrame() {
+	if (!HasRangeOffsets()) {
+		return;
+	}
+	D_ASSERT(orders.size() == 1);
+	auto &order = orders[0];
+	if (range_start) {
+		BindRangeOperands(range_start, *order.expression, start_expr);
+		start_expr = std::move(range_start);
+	}
+	if (range_end) {
+		BindRangeOperands(range_end, *order.expression, end_expr);
+		end_expr = std::move(range_end);
+	}
+	if (range_order) {
+		unique_ptr<Expression> no_offset;
+		BindRangeOperands(range_order, *order.expression, no_offset);
+		order.expression = std::move(range_order);
+		if (order.stats) {
+			// the statistics are those of the key before the cast, which keeps NULL and nothing else of them
+			auto stats = BaseStatistics::CreateUnknown(order.expression->GetReturnType());
+			stats.CopyValidity(*order.stats);
+			order.stats = stats.ToUnique();
+		}
+	}
 }
 
 unique_ptr<Expression> BoundWindowExpression::Copy() const {
@@ -204,6 +255,9 @@ unique_ptr<Expression> BoundWindowExpression::Copy() const {
 	new_window->exclude_clause = exclude_clause;
 	new_window->start_expr = start_expr ? start_expr->Copy() : nullptr;
 	new_window->end_expr = end_expr ? end_expr->Copy() : nullptr;
+	new_window->range_start = range_start ? range_start->Copy() : nullptr;
+	new_window->range_end = range_end ? range_end->Copy() : nullptr;
+	new_window->range_order = range_order ? range_order->Copy() : nullptr;
 	new_window->sql_range_order_type = sql_range_order_type;
 	new_window->sql_range_start_boundary =
 	    sql_range_start_boundary ? make_uniq<WindowRangeBoundary>(*sql_range_start_boundary) : nullptr;
@@ -263,6 +317,13 @@ unique_ptr<Expression> BoundWindowExpression::SerializedDefault(Serializer &seri
 }
 
 void BoundWindowExpression::Serialize(Serializer &serializer) const {
+	if (HasRangeOffsets() && !serializer.ShouldSerialize(StorageVersion::V2_1_0)) {
+		// readers before v2.1.0 expect the frame endpoints in place of the offsets
+		auto lowered = Copy();
+		lowered->Cast<BoundWindowExpression>().LowerRangeFrame();
+		lowered->Serialize(serializer);
+		return;
+	}
 	Expression::Serialize(serializer);
 	serializer.WriteProperty(200, "return_type", return_type);
 	serializer.WriteProperty(201, "children", SerializedChildren(serializer));
@@ -295,6 +356,9 @@ void BoundWindowExpression::Serialize(Serializer &serializer) const {
 	serializer.WritePropertyWithDefault(219, "sql_range_end_boundary", sql_range_end_boundary,
 	                                    unique_ptr<WindowRangeBoundary>());
 	serializer.WritePropertyWithDefault<vector<WindowRangeCast>>(220, "sql_range_order_casts", sql_range_order_casts);
+	serializer.WritePropertyWithDefault(221, "range_start", range_start, unique_ptr<Expression>());
+	serializer.WritePropertyWithDefault(222, "range_end", range_end, unique_ptr<Expression>());
+	serializer.WritePropertyWithDefault(223, "range_order", range_order, unique_ptr<Expression>());
 }
 
 unique_ptr<Expression> BoundWindowExpression::Deserialize(Deserializer &deserializer) {
@@ -350,6 +414,9 @@ unique_ptr<Expression> BoundWindowExpression::Deserialize(Deserializer &deserial
 	                                             unique_ptr<WindowRangeBoundary>());
 	deserializer.ReadPropertyWithExplicitDefault<vector<WindowRangeCast>>(220, "sql_range_order_casts",
 	                                                                      result->sql_range_order_casts, {});
+	deserializer.ReadPropertyWithExplicitDefault(221, "range_start", result->range_start, unique_ptr<Expression>());
+	deserializer.ReadPropertyWithExplicitDefault(222, "range_end", result->range_end, unique_ptr<Expression>());
+	deserializer.ReadPropertyWithExplicitDefault(223, "range_order", result->range_order, unique_ptr<Expression>());
 
 	//	Builtin window functions didn't used to be serialized, so we need to look them up in the system catalog
 	if (!result->aggregate && !result->window) {

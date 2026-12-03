@@ -105,6 +105,12 @@ static bool IsOrderDependentBoundary(WindowBoundary boundary) {
 
 static WindowSQLFrame ReconstructWindowFrame(const BoundWindowExpression &expression) {
 	WindowSQLFrame frame;
+	if (expression.HasRangeOffsets()) {
+		// the window holds the SQL frame: the ordering key and the offsets
+		frame.start = expression.StartExpr().get();
+		frame.end = expression.EndExpr().get();
+		return frame;
+	}
 	if (expression.OrderBy().size() == 1) {
 		frame.order = WindowRangeCast::Match(*expression.OrderBy()[0].expression, expression.SQLRangeOrderCasts());
 		if (frame.order && expression.SQLRangeOrderType().IsComplete() &&

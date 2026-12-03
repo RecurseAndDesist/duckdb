@@ -15,6 +15,8 @@
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_binder/base_select_binder.hpp"
 #include "duckdb/planner/query_node/bound_select_node.hpp"
@@ -53,38 +55,61 @@ static bool IsRangeType(const LogicalType &type) {
 	}
 }
 
-static LogicalType BindRangeExpression(ClientContext &context, const string &name, unique_ptr<Expression> &bound,
-                                       unique_ptr<Expression> &bound_order,
-                                       optional_ptr<unique_ptr<WindowRangeBoundary>> origin = nullptr) {
-	vector<unique_ptr<Expression>> children;
-
-	D_ASSERT(bound_order);
-	children.emplace_back(bound_order->Copy());
-
-	D_ASSERT(bound);
-	QueryErrorContext error_context(bound->GetQueryLocation());
-	if (bound->GetReturnType() == LogicalType::SQLNULL) {
+//! Binds the frame endpoint of a RANGE offset: the ordering key minus or plus the offset. The window keeps the offset
+//! as its boundary, so the endpoint is returned over references to the ordering key (0) and to the offset (1)
+static unique_ptr<Expression> BindRangeEndpoint(ClientContext &context, const string &name, const Expression &order,
+                                                unique_ptr<Expression> &offset, vector<LogicalType> &order_types) {
+	QueryErrorContext error_context(offset->GetQueryLocation());
+	if (offset->GetReturnType() == LogicalType::SQLNULL) {
 		throw BinderException(error_context, "Window RANGE expressions cannot be NULL");
 	}
-	// the function binder casts the operands and folds a constant offset to its value. The origin recognizes a
-	// constant offset in the bound call by value, so keep a copy of it - any other offset stays in place
-	unique_ptr<Expression> offset_copy = origin && bound->IsFoldable() ? bound->Copy() : nullptr;
-	optional_ptr<const Expression> offset = offset_copy ? offset_copy.get() : bound.get();
-	children.emplace_back(std::move(bound));
+	// the function is selected for the operands themselves, as a constant binds to more types than its own. A
+	// subquery cannot be copied, and only its type takes part
+	vector<unique_ptr<Expression>> children;
+	children.emplace_back(order.Copy());
+	if (offset->HasSubquery()) {
+		children.emplace_back(make_uniq<BoundReferenceExpression>(offset->GetReturnType(), 1));
+	} else {
+		children.emplace_back(offset->Copy());
+	}
 
 	FunctionBinder function_binder(context);
-	auto function =
+	auto endpoint =
 	    function_binder.BindScalarFunction(Identifier::DefaultSchema(), Identifier(name), std::move(children), true);
 	// +/- can be applied to non-scalar types,
 	// so we can't rely on function binding to catch all problems.
-	if (!IsRangeType(function->GetReturnType())) {
+	if (!IsRangeType(endpoint->GetReturnType())) {
 		throw BinderException(error_context, "Invalid type for Window RANGE expression");
 	}
-	if (origin) {
-		*origin = WindowRangeBoundary::Capture(*function, *bound_order, *offset);
+	if (endpoint->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		if (!endpoint->IsFoldable()) {
+			throw BinderException(error_context, "Window RANGE expressions require a function of two operands");
+		}
+		// a NULL operand folds the endpoint
+		return endpoint;
 	}
-	bound = std::move(function);
-	return bound->GetReturnType();
+	auto &call = endpoint->Cast<BoundFunctionExpression>();
+	auto &operands = call.GetChildrenMutable();
+	if (operands.size() != 2) {
+		throw BinderException(error_context, "Window RANGE expressions require a function of two operands");
+	}
+	// the function takes the operands under the casts it was bound with
+	const auto order_type = operands[0]->GetReturnType();
+	const auto offset_type = operands[1]->GetReturnType();
+	order_types.push_back(order_type);
+	if (ExpressionBinder::GetExpressionReturnType(*offset) != offset->GetReturnType() ||
+	    !offset->GetReturnType().IsComplete()) {
+		// a literal or a parameter has no type of its own: the function was selected for its value. The window holds
+		// it in the type the function was bound with for it, so that this type selects the function again
+		auto &arguments = call.Function().GetLogicalArguments();
+		const auto &logical_type = arguments.size() == 2 && arguments[1].IsComplete() ? arguments[1] : offset_type;
+		offset = BoundCastExpression::AddCastToType(context, std::move(offset), logical_type);
+	}
+	operands[0] = BoundCastExpression::AddCastToType(
+	    context, make_uniq<BoundReferenceExpression>(order.GetReturnType(), 0), order_type);
+	operands[1] = BoundCastExpression::AddCastToType(
+	    context, make_uniq<BoundReferenceExpression>(offset->GetReturnType(), 1), offset_type);
+	return endpoint;
 }
 
 //! COUNT(*) FILTER (WHERE p) counts the rows where p holds, which is what COUNT(v) counts for a v
@@ -207,8 +232,12 @@ BindResult BaseSelectBinder::BindWindowExpression(WindowExpression &window, idx_
 		if (type_id == LogicalTypeId::TIME || type_id == LogicalTypeId::TIME_TZ) {
 			//	Convert to time + epoch and rebind
 			unique_ptr<ParsedExpression> epoch = ConstantExpression::FromValue(Value::DATE(date_t::epoch()));
-			auto bound_epoch = BindChild(epoch, depth, error);
-			BindRangeExpression(context, "+", bound_order, bound_epoch);
+			vector<unique_ptr<Expression>> children;
+			children.emplace_back(BindChild(epoch, depth, error));
+			children.emplace_back(std::move(bound_order));
+			FunctionBinder function_binder(context);
+			bound_order = function_binder.BindScalarFunction(Identifier::DefaultSchema(), Identifier("+"),
+			                                                 std::move(children), true);
 		}
 		bound_orders.push_back(std::move(bound_order));
 	}
@@ -343,83 +372,58 @@ BindResult BaseSelectBinder::BindWindowExpression(WindowExpression &window, idx_
 	result->IgnoreNullsMutable() = window.IgnoreNulls();
 	result->DistinctMutable() = window.Distinct();
 
-	const bool range_start = window.WindowStart() == WindowBoundary::EXPR_PRECEDING_RANGE ||
-	                         window.WindowStart() == WindowBoundary::EXPR_FOLLOWING_RANGE;
-	const bool range_end = window.WindowEnd() == WindowBoundary::EXPR_PRECEDING_RANGE ||
-	                       window.WindowEnd() == WindowBoundary::EXPR_FOLLOWING_RANGE;
-	if ((range_start || range_end) && bound_orders.size() == 1) {
-		result->RetainSQLRange(bound_orders[0]->GetReturnType());
-	}
-
-	// Convert RANGE boundary expressions to ORDER +/- expressions.
+	// Bind the endpoints of RANGE offsets as ORDER +/- offset.
 	// Note that PRECEDING and FOLLOWING refer to the sequential order in the frame,
 	// not the natural ordering of the type. This means that the offset arithmetic must be reversed
 	// for ORDER BY DESC.
+	// The window keeps the offsets as its boundaries, where the optimizer rewrites them apart from the ordering key.
+	// The endpoints replace them when the frame is lowered for execution.
 	auto &config = DBConfig::GetConfig(context);
-	auto range_sense = OrderType::INVALID;
-	LogicalType start_type = LogicalType::BIGINT;
-	if (window.WindowStart() == WindowBoundary::EXPR_PRECEDING_RANGE) {
+	bool lower_range_frame = false;
+	if (is_range) {
 		D_ASSERT(window.OrderBy().size() == 1);
-		range_sense = config.ResolveOrder(context, window.OrderByMutable()[0].type);
-		const auto range_name = (range_sense == OrderType::ASCENDING) ? "-" : "+";
-		start_type = BindRangeExpression(context, range_name, bound_start, bound_orders[0],
-		                                 &result->SQLRangeStartBoundaryMutable());
-
-	} else if (window.WindowStart() == WindowBoundary::EXPR_FOLLOWING_RANGE) {
-		D_ASSERT(window.OrderBy().size() == 1);
-		range_sense = config.ResolveOrder(context, window.OrderByMutable()[0].type);
-		const auto range_name = (range_sense == OrderType::ASCENDING) ? "+" : "-";
-		start_type = BindRangeExpression(context, range_name, bound_start, bound_orders[0],
-		                                 &result->SQLRangeStartBoundaryMutable());
-	}
-
-	LogicalType end_type = LogicalType::BIGINT;
-	if (window.WindowEnd() == WindowBoundary::EXPR_PRECEDING_RANGE) {
-		D_ASSERT(window.OrderBy().size() == 1);
-		range_sense = config.ResolveOrder(context, window.OrderByMutable()[0].type);
-		const auto range_name = (range_sense == OrderType::ASCENDING) ? "-" : "+";
-		end_type =
-		    BindRangeExpression(context, range_name, bound_end, bound_orders[0], &result->SQLRangeEndBoundaryMutable());
-
-	} else if (window.WindowEnd() == WindowBoundary::EXPR_FOLLOWING_RANGE) {
-		D_ASSERT(window.OrderBy().size() == 1);
-		range_sense = config.ResolveOrder(context, window.OrderByMutable()[0].type);
-		const auto range_name = (range_sense == OrderType::ASCENDING) ? "+" : "-";
-		end_type =
-		    BindRangeExpression(context, range_name, bound_end, bound_orders[0], &result->SQLRangeEndBoundaryMutable());
-	}
-
-	if (result->SQLRangeStartBoundary()) {
-		result->SQLRangeStartBoundaryMutable()->boundary = window.WindowStart();
-		result->SQLRangeStartBoundaryMutable()->direction = range_sense;
-	}
-	if (result->SQLRangeEndBoundary()) {
-		result->SQLRangeEndBoundaryMutable()->boundary = window.WindowEnd();
-		result->SQLRangeEndBoundaryMutable()->direction = range_sense;
-	}
-
-	// Cast ORDER and boundary expressions to the same type
-	if (range_sense != OrderType::INVALID) {
-		D_ASSERT(window.OrderBy().size() == 1);
-
 		auto &bound_order = bound_orders[0];
-		D_ASSERT(bound_order);
-		auto order_type = bound_order->GetReturnType();
-		if (window.StartExpr()) {
-			order_type = LogicalType::MaxLogicalType(context, order_type, start_type);
-		}
-		if (window.EndExpr()) {
-			order_type = LogicalType::MaxLogicalType(context, order_type, end_type);
+		const auto range_sense = config.ResolveOrder(context, window.OrderByMutable()[0].type);
+		vector<LogicalType> order_types;
+		const auto bind_endpoint = [&](WindowBoundary boundary, unique_ptr<Expression> &offset) {
+			if (!BoundWindowExpression::IsRangeOffset(boundary)) {
+				return unique_ptr<Expression>();
+			}
+			const bool preceding = boundary == WindowBoundary::EXPR_PRECEDING_RANGE;
+			const auto range_name = (range_sense == OrderType::ASCENDING) == preceding ? "-" : "+";
+			return BindRangeEndpoint(context, range_name, *bound_order, offset, order_types);
+		};
+		result->RangeStartMutable() = bind_endpoint(window.WindowStart(), bound_start);
+		result->RangeEndMutable() = bind_endpoint(window.WindowEnd(), bound_end);
+		if (ExpressionBinder::GetExpressionReturnType(*bound_order) != bound_order->GetReturnType() &&
+		    !order_types.empty()) {
+			// a literal ordering key has no type of its own either
+			if (order_types.front() != order_types.back()) {
+				// the endpoints take it in two types, and no type of the key selects both functions again: the window
+				// holds the endpoints the binder bound, in place of the offsets
+				lower_range_frame = true;
+			} else if (order_types.front() != bound_order->GetReturnType()) {
+				// the window holds the key in the type the endpoints take it in
+				bound_order = BoundCastExpression::AddCastToType(context, std::move(bound_order), order_types.front());
+				result->RangeStartMutable() = bind_endpoint(window.WindowStart(), bound_start);
+				result->RangeEndMutable() = bind_endpoint(window.WindowEnd(), bound_end);
+			}
 		}
 
-		// Cast all three to match
-		auto &original_order = *bound_order;
-		bound_order = BoundCastExpression::AddCastToType(context, std::move(bound_order), order_type);
-		if (!WindowRangeCast::Capture(*bound_order, original_order, result->SQLRangeOrderCastsMutable())) {
-			result->SQLRangeStartBoundaryMutable().reset();
-			result->SQLRangeEndBoundaryMutable().reset();
+		// Cast ORDER and boundary expressions to the same type
+		auto frame_type = bound_order->GetReturnType();
+		if (result->RangeStart()) {
+			frame_type = LogicalType::MaxLogicalType(context, frame_type, result->RangeStart()->GetReturnType());
 		}
-		start_type = end_type = order_type;
+		if (result->RangeEnd()) {
+			frame_type = LogicalType::MaxLogicalType(context, frame_type, result->RangeEnd()->GetReturnType());
+		}
+		result->RangeStartMutable() = CastWindowExpression(context, std::move(result->RangeStartMutable()), frame_type);
+		result->RangeEndMutable() = CastWindowExpression(context, std::move(result->RangeEndMutable()), frame_type);
+		if (bound_order->GetReturnType() != frame_type) {
+			result->RangeOrderMutable() = BoundCastExpression::AddCastToType(
+			    context, make_uniq<BoundReferenceExpression>(bound_order->GetReturnType(), 0), frame_type);
+		}
 	}
 
 	for (idx_t order_idx = 0; order_idx < window.OrderByMutable().size(); order_idx++) {
@@ -438,23 +442,19 @@ BindResult BaseSelectBinder::BindWindowExpression(WindowExpression &window, idx_
 	}
 
 	result->FilterMutable() = CastWindowExpression(context, std::move(bound_filter), LogicalType::BOOLEAN);
-	optional_ptr<const Expression> original_start = bound_start.get();
-	optional_ptr<const Expression> original_end = bound_end.get();
-	result->StartExprMutable() = CastWindowExpression(context, std::move(bound_start), start_type);
-	result->EndExprMutable() = CastWindowExpression(context, std::move(bound_end), end_type);
-	if (result->SQLRangeStartBoundary() &&
-	    !WindowRangeCast::Capture(*result->StartExpr(), *original_start,
-	                              result->SQLRangeStartBoundaryMutable()->result_casts)) {
-		result->SQLRangeStartBoundaryMutable().reset();
-	}
-	if (result->SQLRangeEndBoundary() &&
-	    !WindowRangeCast::Capture(*result->EndExpr(), *original_end,
-	                              result->SQLRangeEndBoundaryMutable()->result_casts)) {
-		result->SQLRangeEndBoundaryMutable().reset();
+	if (is_range) {
+		result->StartExprMutable() = std::move(bound_start);
+		result->EndExprMutable() = std::move(bound_end);
+	} else {
+		result->StartExprMutable() = CastWindowExpression(context, std::move(bound_start), LogicalType::BIGINT);
+		result->EndExprMutable() = CastWindowExpression(context, std::move(bound_end), LogicalType::BIGINT);
 	}
 	result->WindowStartMutable() = window.WindowStart();
 	result->WindowEndMutable() = window.WindowEnd();
 	result->WindowExcludeMutable() = window.WindowExclude();
+	if (lower_range_frame) {
+		result->LowerRangeFrame();
+	}
 
 	// move the WINDOW expression into the set of bound windows
 	auto &window_type = result->GetReturnType();

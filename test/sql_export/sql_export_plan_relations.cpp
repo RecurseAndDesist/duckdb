@@ -3,6 +3,9 @@
 #include "catch.hpp"
 #include "test_helpers.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/serializer/binary_deserializer.hpp"
+#include "duckdb/common/serializer/binary_serializer.hpp"
+#include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/window_function.hpp"
@@ -222,7 +225,7 @@ TEST_CASE("Logical plan SQL export preserves empty filter projection maps", "[sq
 	}
 }
 
-TEST_CASE("Window SQL range origins survive copies and optional serialization fields",
+TEST_CASE("Window SQL RANGE offsets survive copies and serialization, and a lowered frame is refused",
           "[sql_export][logical_plan_sql_export][window_sql_export][serialization]") {
 	DuckDB db(nullptr);
 	Connection connection(db);
@@ -234,7 +237,10 @@ TEST_CASE("Window SQL range origins survive copies and optional serialization fi
 	    "SELECT count(*) OVER (ORDER BY CAST(x AS TIMESTAMP) RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) "
 	    "FROM (VALUES (DATE '2024-02-28'),(DATE '2024-02-29')) t(x)",
 	    "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1),(2)) t(x)"};
+	// the ordering key keeps its type, the endpoints have the frame type
 	const vector<LogicalType> order_types {LogicalType::INTEGER, LogicalType::DATE, LogicalType::TIMESTAMP,
+	                                       LogicalType::INTEGER};
+	const vector<LogicalType> frame_types {LogicalType::INTEGER, LogicalType::TIMESTAMP, LogicalType::TIMESTAMP,
 	                                       LogicalType::INTEGER};
 	for (idx_t i = 0; i < queries.size(); i++) {
 		for (idx_t route = 0; route < 3; route++) {
@@ -249,23 +255,48 @@ TEST_CASE("Window SQL range origins survive copies and optional serialization fi
 				op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
 			}
 			auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
-			REQUIRE(window.SQLRangeOrderType() == order_types[i]);
+			REQUIRE(window.HasRangeOffsets());
+			REQUIRE(window.OrderBy()[0].expression->GetReturnType() == order_types[i]);
+			REQUIRE(window.RangeStart()->GetReturnType() == frame_types[i]);
+			REQUIRE((window.RangeOrder() != nullptr) == (order_types[i] != frame_types[i]));
 			auto exported = LogicalPlanSQLExporter::Export(*connection.context, *plan);
 			REQUIRE(exported.IsSuccess());
-			window.RetainSQLRange(LogicalType::INVALID);
-			window.SQLRangeStartBoundaryMutable().reset();
-			window.SQLRangeEndBoundaryMutable().reset();
-			window.SQLRangeOrderCastsMutable().clear();
-			auto legacy = plan->Copy(*connection.context);
-			auto without_origin = LogicalPlanSQLExporter::Export(*connection.context, *legacy);
-			REQUIRE(without_origin.HasError());
-			REQUIRE(without_origin.GetIssues()[0].construct->identifier == "window_range_offset");
+			// the lowered frame holds the endpoint in place of the offset, as a plan written before v2.1.0 does
+			window.LowerRangeFrame();
+			REQUIRE(!window.HasRangeOffsets());
+			REQUIRE(window.OrderBy()[0].expression->GetReturnType() == frame_types[i]);
+			REQUIRE(window.StartExpr()->GetReturnType() == frame_types[i]);
+			auto lowered = plan->Copy(*connection.context);
+			auto without_offset = LogicalPlanSQLExporter::Export(*connection.context, *lowered);
+			REQUIRE(without_offset.HasError());
+			REQUIRE(without_offset.GetIssues()[0].construct->identifier == "window_range_offset");
 		}
+		// a serializer that targets v2.0.0 writes the lowered frame, which is what that version reads
+		CAPTURE(i);
+		auto plan = OptimizeLogicalPlanExportQuery(connection, queries[i]);
+		Allocator allocator;
+		MemoryStream stream(allocator);
+		SerializationOptions options;
+		options.storage_compatibility = StorageCompatibility::FromString("v2.0.0");
+		BinarySerializer::Serialize(*plan, stream, options);
+		stream.Rewind();
+		bound_parameter_map_t parameters;
+		auto legacy = BinaryDeserializer::Deserialize<LogicalOperator>(stream, *connection.context, parameters);
+		auto op = FindLogicalPlanExportOperator(*legacy, LogicalOperatorType::LOGICAL_WINDOW);
+		REQUIRE(op);
+		auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
+		REQUIRE(!window.HasRangeOffsets());
+		REQUIRE(window.OrderBy()[0].expression->GetReturnType() == frame_types[i]);
+		REQUIRE(window.StartExpr()->GetReturnType() == frame_types[i]);
+		REQUIRE(LogicalPlanSQLExporter::Export(*connection.context, *legacy).HasError());
+		// the plan this build holds is not changed by writing it
+		op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
+		REQUIRE(op->expressions[0]->Cast<BoundWindowExpression>().HasRangeOffsets());
 	}
 	connection.Rollback();
 }
 
-TEST_CASE("Window SQL export rejects unrelated RANGE endpoints",
+TEST_CASE("Window SQL export writes the RANGE offset the window holds",
           "[sql_export][logical_plan_sql_export][window_sql_export]") {
 	DuckDB db(nullptr);
 	Connection connection(db);
@@ -276,109 +307,32 @@ TEST_CASE("Window SQL export rejects unrelated RANGE endpoints",
 	auto op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
 	REQUIRE(op);
 	auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
-	auto endpoint = window.StartExpr()->Copy();
-	for (bool missing_offset : {false, true}) {
-		window.StartExprMutable() = endpoint->Copy();
-		auto &arithmetic = window.StartExprMutable()->Cast<BoundFunctionExpression>();
-		if (missing_offset) {
-			// neither the recorded call nor the ordering key, which is the endpoint of a zero offset
-			window.StartExprMutable() = make_uniq<BoundConstantExpression>(Value::INTEGER(100));
-		} else {
-			arithmetic.GetChildrenMutable()[0] = make_uniq<BoundConstantExpression>(Value::INTEGER(100));
-		}
-		auto exported = LogicalPlanSQLExporter::Export(*connection.context, *plan);
-		REQUIRE(exported.HasError());
-		REQUIRE(exported.GetIssues()[0].code == LogicalPlanVerificationIssueCode::UNSUPPORTED_EXPORT_FEATURE);
-		REQUIRE(exported.GetIssues()[0].construct->identifier == "window_range_offset");
-	}
-	for (idx_t recovery = 0; recovery < 3; recovery++) {
-		window.StartExprMutable() = endpoint->Copy();
-		auto &function = window.StartExprMutable()->Cast<BoundFunctionExpression>().FunctionMutable();
-		auto definition = make_shared_ptr<ScalarFunction>(*function.GetDefinition());
-		if (recovery == 0) {
-			definition->SetUnbindCallback(
-			    [](FunctionUnbindInput &) -> unique_ptr<ParsedExpression> { return nullptr; });
-		} else if (recovery == 1) {
-			definition->GetProperties().SetCaptureArgumentAliases(true);
-		} else {
-			definition->GetProperties().SetRequiresExpressionNames(true);
-		}
-		function.SetDefinition(std::move(definition));
-		REQUIRE(LogicalPlanSQLExporter::Export(*connection.context, *plan).HasError());
-	}
-	window.StartExprMutable() = endpoint->Copy();
-	window.OrderByMutable()[0].type = OrderType::DESCENDING;
-	REQUIRE(LogicalPlanSQLExporter::Export(*connection.context, *plan).HasError());
-	window.OrderByMutable()[0].type = OrderType::ASCENDING;
-	window.WindowStartMutable() = WindowBoundary::EXPR_FOLLOWING_RANGE;
-	REQUIRE(LogicalPlanSQLExporter::Export(*connection.context, *plan).HasError());
-	window.WindowStartMutable() = WindowBoundary::EXPR_PRECEDING_RANGE;
-	window.StartExprMutable()->Cast<BoundFunctionExpression>().GetChildrenMutable()[1] =
-	    make_uniq<BoundConstantExpression>(Value::INTEGER(2));
-	auto changed = LogicalPlanSQLExporter::Export(*connection.context, *plan);
-	REQUIRE(changed.IsSuccess());
-	auto generated = connection.Query(changed.GetValue().query->ToString());
-	auto original = connection.Query("SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) "
-	                                 "FROM (VALUES (1),(2),(4)) t(x)");
-	REQUIRE_NO_FAIL(*generated);
-	REQUIRE_NO_FAIL(*original);
-	REQUIRE(SQLExportRows(*generated, false) == SQLExportRows(*original, false));
-	connection.Rollback();
-}
-
-TEST_CASE("Window SQL export rejects a fitted RANGE offset its logical argument type does not hold",
-          "[sql_export][logical_plan_sql_export][window_sql_export]") {
-	DuckDB db(nullptr);
-	Connection connection(db);
-	connection.BeginTransaction();
-	// the call is bound with an INTEGER offset and holds it as a constant of its DECIMAL result type
-	auto plan = OptimizeLogicalPlanExportQuery(
-	    connection, "SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) "
-	                "FROM (VALUES (1.0),(2.0),(4.0)) t(x)");
-	auto op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
-	REQUIRE(op);
-	auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
-	auto &origin = *window.SQLRangeStartBoundary();
-	REQUIRE(origin.result_casts.empty());
-	REQUIRE(origin.LogicalOffsetType() == LogicalType::INTEGER);
-	REQUIRE(origin.offset_type.id() == LogicalTypeId::DECIMAL);
-	auto &offset = window.StartExprMutable()->Cast<BoundFunctionExpression>().GetChildrenMutable()[1];
-
-	// another offset the logical argument type holds is exported in that type
-	offset = make_uniq<BoundConstantExpression>(Value::INTEGER(2).DefaultCastAs(origin.offset_type));
+	// the offset is a child of the window: the endpoint arithmetic refers to it by position
+	REQUIRE(window.StartExpr()->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT);
+	window.StartExprMutable() = make_uniq<BoundConstantExpression>(Value::INTEGER(2));
 	auto changed = LogicalPlanSQLExporter::Export(*connection.context, *plan);
 	REQUIRE(changed.IsSuccess());
 	auto text = changed.GetValue().query->ToString();
 	REQUIRE(text.find("CAST(2 AS INTEGER) PRECEDING") != string::npos);
 	auto generated = connection.Query(text);
 	auto original = connection.Query("SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) "
-	                                 "FROM (VALUES (1.0),(2.0),(4.0)) t(x)");
+	                                 "FROM (VALUES (1),(2),(4)) t(x)");
 	REQUIRE_NO_FAIL(*generated);
 	REQUIRE_NO_FAIL(*original);
 	REQUIRE(SQLExportRows(*generated, false) == SQLExportRows(*original, false));
 
-	// 1.5 is not an INTEGER: no offset of the recorded type binds this call
-	offset = make_uniq<BoundConstantExpression>(Value::DOUBLE(1.5).DefaultCastAs(origin.offset_type));
-	auto exported = LogicalPlanSQLExporter::Export(*connection.context, *plan);
-	REQUIRE(exported.HasError());
-	REQUIRE(exported.GetIssues()[0].code == LogicalPlanVerificationIssueCode::UNSUPPORTED_EXPORT_FEATURE);
-	REQUIRE(exported.GetIssues()[0].construct->identifier == "window_range_offset");
-
-	// a column offset is held under the cast of the call. The cast of the key is a cast to the same type, from another
-	// type than the call was bound with for its offset
+	// a constant offset over a DECIMAL key keeps the type it was written in: the endpoint arithmetic fits it
 	plan = OptimizeLogicalPlanExportQuery(connection,
-	                                      "SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN y PRECEDING AND CURRENT ROW) "
-	                                      "FROM (VALUES (1.0, 1),(2.0, 1),(4.0, 1)) t(x, y)");
+	                                      "SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) "
+	                                      "FROM (VALUES (1.0),(2.0),(4.0)) t(x)");
 	op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
 	REQUIRE(op);
-	auto &column_window = op->expressions[0]->Cast<BoundWindowExpression>();
-	REQUIRE(column_window.SQLRangeStartBoundary()->LogicalOffsetType() == LogicalType::INTEGER);
-	REQUIRE(LogicalPlanSQLExporter::Export(*connection.context, *plan).IsSuccess());
-	auto &call = column_window.StartExprMutable()->Cast<BoundFunctionExpression>();
-	call.GetChildrenMutable()[1] = call.GetChildren()[0]->Copy();
-	exported = LogicalPlanSQLExporter::Export(*connection.context, *plan);
-	REQUIRE(exported.HasError());
-	REQUIRE(exported.GetIssues()[0].construct->identifier == "window_range_offset");
+	auto &decimal_window = op->expressions[0]->Cast<BoundWindowExpression>();
+	REQUIRE(decimal_window.StartExpr()->GetReturnType() == LogicalType::INTEGER);
+	REQUIRE(decimal_window.RangeStart()->GetReturnType().id() == LogicalTypeId::DECIMAL);
+	auto exported = LogicalPlanSQLExporter::Export(*connection.context, *plan);
+	REQUIRE(exported.IsSuccess());
+	REQUIRE(exported.GetValue().query->ToString().find("CAST(1 AS INTEGER) PRECEDING") != string::npos);
 	connection.Rollback();
 }
 

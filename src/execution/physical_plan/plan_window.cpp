@@ -221,14 +221,10 @@ bool ReplaceKey(unique_ptr<Expression> &expr, const Expression &key, const Expre
 	return replaced;
 }
 
-//	RANGE boundaries are bound as offsets from a copy of the ordering key
+//	The endpoints of a lowered RANGE frame are offsets from a copy of the ordering key
 void ReplaceRangeKey(const WindowBoundary boundary, unique_ptr<Expression> &expr, const Expression &key,
                      const Expression &ref) {
-	switch (boundary) {
-	case WindowBoundary::EXPR_PRECEDING_RANGE:
-	case WindowBoundary::EXPR_FOLLOWING_RANGE:
-		break;
-	default:
+	if (!BoundWindowExpression::IsRangeOffset(boundary)) {
 		return;
 	}
 	if (!ReplaceKey(expr, key, ref)) {
@@ -269,9 +265,10 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalWindow &op) {
 			HoistVolatileKey(partition, input_width, hoisted);
 		}
 		for (auto &order : wexpr.OrderByMutable()) {
-			if (!HoistVolatileKey(order.expression, input_width, hoisted)) {
+			if (!HoistVolatileKey(order.expression, input_width, hoisted) || wexpr.HasRangeOffsets()) {
 				continue;
 			}
+			//	A frame that arrives lowered (a plan written before v2.1.0) holds copies of the key in its endpoints
 			const auto &key = *hoisted.back();
 			ReplaceRangeKey(wexpr.WindowStart(), wexpr.StartExprMutable(), key, *order.expression);
 			ReplaceRangeKey(wexpr.WindowEnd(), wexpr.EndExprMutable(), key, *order.expression);
@@ -279,6 +276,8 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalWindow &op) {
 		for (auto &order : wexpr.ArgOrdersMutable()) {
 			HoistVolatileKey(order.expression, input_width, hoisted);
 		}
+		//	RANGE offsets become frame endpoints: offsets from the ordering key, which is hoisted by now
+		wexpr.LowerRangeFrame();
 	}
 	if (!hoisted.empty()) {
 		vector<unique_ptr<Expression>> select_list;

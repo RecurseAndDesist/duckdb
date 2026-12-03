@@ -113,26 +113,44 @@ public:
 	unique_ptr<Expression> &EndExprMutable() {
 		return end_expr;
 	}
-	void RetainSQLRange(const LogicalType &order_type);
+	//! Whether the boundary is the offset of a RANGE frame (<offset> PRECEDING or FOLLOWING)
+	static bool IsRangeOffset(WindowBoundary boundary) {
+		return boundary == WindowBoundary::EXPR_PRECEDING_RANGE || boundary == WindowBoundary::EXPR_FOLLOWING_RANGE;
+	}
+	const unique_ptr<Expression> &RangeOrder() const {
+		return range_order;
+	}
+	unique_ptr<Expression> &RangeOrderMutable() {
+		return range_order;
+	}
+	const unique_ptr<Expression> &RangeStart() const {
+		return range_start;
+	}
+	unique_ptr<Expression> &RangeStartMutable() {
+		return range_start;
+	}
+	const unique_ptr<Expression> &RangeEnd() const {
+		return range_end;
+	}
+	unique_ptr<Expression> &RangeEndMutable() {
+		return range_end;
+	}
+	//! Whether the boundaries of a RANGE frame hold its offsets, and not yet the frame endpoints
+	bool HasRangeOffsets() const {
+		return range_start || range_end;
+	}
+	//! Replaces the offsets of a RANGE frame by the frame endpoints, and casts the ordering key to their type
+	void LowerRangeFrame();
 	const LogicalType &SQLRangeOrderType() const {
 		return sql_range_order_type;
 	}
 	const unique_ptr<WindowRangeBoundary> &SQLRangeStartBoundary() const {
 		return sql_range_start_boundary;
 	}
-	unique_ptr<WindowRangeBoundary> &SQLRangeStartBoundaryMutable() {
-		return sql_range_start_boundary;
-	}
 	const unique_ptr<WindowRangeBoundary> &SQLRangeEndBoundary() const {
 		return sql_range_end_boundary;
 	}
-	unique_ptr<WindowRangeBoundary> &SQLRangeEndBoundaryMutable() {
-		return sql_range_end_boundary;
-	}
 	const vector<WindowRangeCast> &SQLRangeOrderCasts() const {
-		return sql_range_order_casts;
-	}
-	vector<WindowRangeCast> &SQLRangeOrderCastsMutable() {
 		return sql_range_order_casts;
 	}
 	const vector<BoundOrderByNode> &ArgOrders() const {
@@ -211,12 +229,20 @@ private:
 	//! The EXCLUDE clause
 	WindowExcludeMode exclude_clause = WindowExcludeMode::NO_OTHER;
 
+	//! The frame boundaries. The boundary of a RANGE offset is the offset until the frame is lowered
 	unique_ptr<Expression> start_expr;
 	unique_ptr<Expression> end_expr;
 
-	//! The type of the RANGE ordering operand before endpoint arithmetic
-	LogicalType sql_range_order_type = LogicalType::INVALID;
+	//! The frame endpoints of the RANGE offsets, ordering key -/+ offset, as the binder bound them. They are bound over
+	//! references to the ordering key (0) and to the offset (1), and are cast to one type: the frame type
+	unique_ptr<Expression> range_start;
+	unique_ptr<Expression> range_end;
+	//! The cast of the ordering key (0) to the frame type, if it has another type
+	unique_ptr<Expression> range_order;
 
+	//! The records of a lowered RANGE frame that a plan written before v2.1.0 holds: the SQL exporter matches the
+	//! endpoints against them
+	LogicalType sql_range_order_type = LogicalType::INVALID;
 	unique_ptr<WindowRangeBoundary> sql_range_start_boundary;
 	unique_ptr<WindowRangeBoundary> sql_range_end_boundary;
 	vector<WindowRangeCast> sql_range_order_casts;
