@@ -90,6 +90,31 @@ static optional_ptr<const Expression> RangeOffset(const BoundWindowExpression &e
 	return constant.get();
 }
 
+//! The SQL ordering operand of a RANGE frame
+static optional_ptr<const Expression> RangeOrder(const BoundWindowExpression &expression) {
+	if (expression.OrderBy().size() != 1) {
+		return nullptr;
+	}
+	auto &order = *expression.OrderBy()[0].expression;
+	auto operand = WindowRangeCast::Match(order, expression.SQLRangeOrderCasts());
+	if (operand && (!expression.SQLRangeOrderType().IsComplete() ||
+	                operand->GetReturnType().EqualsIncludingCollation(expression.SQLRangeOrderType()))) {
+		return operand;
+	}
+	// the optimizer rewrote the ordering key and its casts with it. The key itself binds the same frame when every
+	// endpoint call takes the ordering operand in the type of the key: the binder then selects the recorded call
+	// again and has no cast to add
+	auto takes_key_type = [&](WindowBoundary boundary, const unique_ptr<WindowRangeBoundary> &origin) {
+		return !IsRangeOffset(boundary) ||
+		       (origin && origin->order_type.EqualsIncludingCollation(order.GetReturnType()));
+	};
+	if (takes_key_type(expression.WindowStart(), expression.SQLRangeStartBoundary()) &&
+	    takes_key_type(expression.WindowEnd(), expression.SQLRangeEndBoundary())) {
+		return &order;
+	}
+	return nullptr;
+}
+
 static bool IsOrderDependentBoundary(WindowBoundary boundary) {
 	switch (boundary) {
 	case WindowBoundary::EXPR_PRECEDING_RANGE:
@@ -105,13 +130,7 @@ static bool IsOrderDependentBoundary(WindowBoundary boundary) {
 
 static WindowSQLFrame ReconstructWindowFrame(const BoundWindowExpression &expression) {
 	WindowSQLFrame frame;
-	if (expression.OrderBy().size() == 1) {
-		frame.order = WindowRangeCast::Match(*expression.OrderBy()[0].expression, expression.SQLRangeOrderCasts());
-		if (frame.order && expression.SQLRangeOrderType().IsComplete() &&
-		    !frame.order->GetReturnType().EqualsIncludingCollation(expression.SQLRangeOrderType())) {
-			frame.order = nullptr;
-		}
-	}
+	frame.order = RangeOrder(expression);
 	frame.start = RangeOffset(expression, frame, expression.StartExpr(), expression.WindowStart(),
 	                          expression.SQLRangeStartBoundary(), frame.start_constant);
 	frame.end = RangeOffset(expression, frame, expression.EndExpr(), expression.WindowEnd(),
