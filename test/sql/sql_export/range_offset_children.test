@@ -617,6 +617,99 @@ EXECUTE range_parameter(1, 2)
 8	8
 9	9
 
+# a constant ordering key over DECIMAL offsets: the endpoints stay as they were bound over the literal, so the frame
+# has the type that arithmetic has. Binding them again over the fitted key would add a digit
+statement ok
+CREATE TABLE range_decimals AS SELECT i::INTEGER AS id, (i * 1.5)::DECIMAL(4,1) AS c4, (i * 1.5)::DECIMAL(17,1) AS c17, (i * 1.5)::DECIMAL(37,1) AS c37, i::DECIMAL(38,0) AS c38 FROM range(5) r(i);
+
+statement ok
+SET max_decimal_width=39;
+
+foreach mode none explain_sql_strict
+
+statement ok
+SET debug_verify_statement='{mode}';
+
+query II
+SELECT id, count(*) OVER (ORDER BY 7 RANGE BETWEEN c38 PRECEDING AND CURRENT ROW) FROM range_decimals ORDER BY id
+----
+0	5
+1	5
+2	5
+3	5
+4	5
+
+query II
+SELECT id, count(*) OVER (ORDER BY 7 DESC RANGE BETWEEN CURRENT ROW AND c38 FOLLOWING) FROM range_decimals ORDER BY id
+----
+0	5
+1	5
+2	5
+3	5
+4	5
+
+query II
+SELECT id, count(*) OVER (ORDER BY 7 RANGE BETWEEN c17 PRECEDING AND c17 FOLLOWING) FROM range_decimals ORDER BY id
+----
+0	5
+1	5
+2	5
+3	5
+4	5
+
+query II
+SELECT id, count(*) OVER (ORDER BY 7 RANGE BETWEEN c37 PRECEDING AND CURRENT ROW) FROM range_decimals ORDER BY id
+----
+0	5
+1	5
+2	5
+3	5
+4	5
+
+# two DECIMAL offsets of different widths take the literal as the same INTEGER
+query II
+SELECT id, count(*) OVER (ORDER BY 7 RANGE BETWEEN c4 PRECEDING AND c37 FOLLOWING) FROM range_decimals ORDER BY id
+----
+0	5
+1	5
+2	5
+3	5
+4	5
+
+query II
+SELECT id, count(*) OVER (ORDER BY 7.5 RANGE BETWEEN c17 PRECEDING AND 1 FOLLOWING) FROM range_decimals ORDER BY id
+----
+0	5
+1	5
+2	5
+3	5
+4	5
+
+endloop
+
+statement ok
+SET debug_verify_statement='none';
+
+statement ok
+RESET max_decimal_width;
+
+# INTEGER - DECIMAL(17,1) is DECIMAL(18,1), which fits 64 bits
+statement ok
+SET explain_output='physical_only';
+
+query II
+EXPLAIN SELECT count(*) OVER (ORDER BY 7 RANGE BETWEEN c17 PRECEDING AND c17 FOLLOWING) FROM range_decimals
+----
+physical_plan	<REGEX>:.*AS DECIMAL\(18,1\)\) - c17\) PRECEDING AND \(.*AS DECIMAL\(18,1\)\) \+ c17\) FOLLOWING.*
+
+query II
+EXPLAIN SELECT count(*) OVER (ORDER BY 7 RANGE BETWEEN c17 PRECEDING AND c17 FOLLOWING) FROM range_decimals
+----
+physical_plan	<!REGEX>:.*DECIMAL\(19,1\).*
+
+statement ok
+RESET explain_output;
+
 # a serializer that targets a version before v2.1.0 writes the frame endpoints in place of the offsets, as those
 # versions hold them. The plan read back executes
 statement ok

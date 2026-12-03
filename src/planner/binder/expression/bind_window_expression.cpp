@@ -55,22 +55,21 @@ static bool IsRangeType(const LogicalType &type) {
 	}
 }
 
-//! Binds the frame endpoint of a RANGE offset: the ordering key minus or plus the offset. The window keeps the offset
-//! as its boundary, so the endpoint is returned over references to the ordering key (0) and to the offset (1)
+//! Binds the frame endpoint of a RANGE offset: the ordering key minus or plus the offset
 static unique_ptr<Expression> BindRangeEndpoint(ClientContext &context, const string &name, const Expression &order,
-                                                unique_ptr<Expression> &offset, vector<LogicalType> &order_types) {
-	QueryErrorContext error_context(offset->GetQueryLocation());
-	if (offset->GetReturnType() == LogicalType::SQLNULL) {
+                                                const Expression &offset) {
+	QueryErrorContext error_context(offset.GetQueryLocation());
+	if (offset.GetReturnType() == LogicalType::SQLNULL) {
 		throw BinderException(error_context, "Window RANGE expressions cannot be NULL");
 	}
 	// the function is selected for the operands themselves, as a constant binds to more types than its own. A
 	// subquery cannot be copied, and only its type takes part
 	vector<unique_ptr<Expression>> children;
 	children.emplace_back(order.Copy());
-	if (offset->HasSubquery()) {
-		children.emplace_back(make_uniq<BoundReferenceExpression>(offset->GetReturnType(), 1));
+	if (offset.HasSubquery()) {
+		children.emplace_back(make_uniq<BoundReferenceExpression>(offset.GetReturnType(), 1));
 	} else {
-		children.emplace_back(offset->Copy());
+		children.emplace_back(offset.Copy());
 	}
 
 	FunctionBinder function_binder(context);
@@ -88,28 +87,43 @@ static unique_ptr<Expression> BindRangeEndpoint(ClientContext &context, const st
 		// a NULL operand folds the endpoint
 		return endpoint;
 	}
-	auto &call = endpoint->Cast<BoundFunctionExpression>();
-	auto &operands = call.GetChildrenMutable();
-	if (operands.size() != 2) {
+	if (endpoint->Cast<BoundFunctionExpression>().GetChildren().size() != 2) {
 		throw BinderException(error_context, "Window RANGE expressions require a function of two operands");
 	}
-	// the function takes the operands under the casts it was bound with
+	return endpoint;
+}
+
+//! The type the window holds an operand without a type of its own in (a literal or a parameter), so that this type
+//! selects the function of the endpoint again: the type the function was called with, not the one its arithmetic
+//! fits the operand to
+static LogicalType RangeOperandType(const Expression &endpoint, idx_t operand) {
+	auto &call = endpoint.Cast<BoundFunctionExpression>();
+	auto &arguments = call.Function().GetLogicalArguments();
+	if (arguments.size() == 2 && arguments[operand].IsComplete()) {
+		return arguments[operand];
+	}
+	return call.GetChildren()[operand]->GetReturnType();
+}
+
+//! The window keeps the offset as its boundary, so the endpoint refers to the ordering key (0) and to the offset (1),
+//! under the casts its function was bound with
+static void ReferRangeOperands(ClientContext &context, unique_ptr<Expression> &endpoint, const Expression &order,
+                               unique_ptr<Expression> &offset) {
+	if (!endpoint || endpoint->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return;
+	}
+	auto &operands = endpoint->Cast<BoundFunctionExpression>().GetChildrenMutable();
 	const auto order_type = operands[0]->GetReturnType();
 	const auto offset_type = operands[1]->GetReturnType();
-	order_types.push_back(order_type);
 	if (ExpressionBinder::GetExpressionReturnType(*offset) != offset->GetReturnType() ||
 	    !offset->GetReturnType().IsComplete()) {
-		// a literal or a parameter has no type of its own: the function was selected for its value. The window holds
-		// it in the type the function was bound with for it, so that this type selects the function again
-		auto &arguments = call.Function().GetLogicalArguments();
-		const auto &logical_type = arguments.size() == 2 && arguments[1].IsComplete() ? arguments[1] : offset_type;
-		offset = BoundCastExpression::AddCastToType(context, std::move(offset), logical_type);
+		// the function was selected for the value of a literal or a parameter
+		offset = BoundCastExpression::AddCastToType(context, std::move(offset), RangeOperandType(*endpoint, 1));
 	}
 	operands[0] = BoundCastExpression::AddCastToType(
 	    context, make_uniq<BoundReferenceExpression>(order.GetReturnType(), 0), order_type);
 	operands[1] = BoundCastExpression::AddCastToType(
 	    context, make_uniq<BoundReferenceExpression>(offset->GetReturnType(), 1), offset_type);
-	return endpoint;
 }
 
 //! COUNT(*) FILTER (WHERE p) counts the rows where p holds, which is what COUNT(v) counts for a v
@@ -384,42 +398,51 @@ BindResult BaseSelectBinder::BindWindowExpression(WindowExpression &window, idx_
 		D_ASSERT(window.OrderBy().size() == 1);
 		auto &bound_order = bound_orders[0];
 		const auto range_sense = config.ResolveOrder(context, window.OrderByMutable()[0].type);
-		vector<LogicalType> order_types;
-		const auto bind_endpoint = [&](WindowBoundary boundary, unique_ptr<Expression> &offset) {
+		const auto bind_endpoint = [&](WindowBoundary boundary, const unique_ptr<Expression> &offset) {
 			if (!BoundWindowExpression::IsRangeOffset(boundary)) {
 				return unique_ptr<Expression>();
 			}
 			const bool preceding = boundary == WindowBoundary::EXPR_PRECEDING_RANGE;
 			const auto range_name = (range_sense == OrderType::ASCENDING) == preceding ? "-" : "+";
-			return BindRangeEndpoint(context, range_name, *bound_order, offset, order_types);
+			return BindRangeEndpoint(context, range_name, *bound_order, *offset);
 		};
-		result->RangeStartMutable() = bind_endpoint(window.WindowStart(), bound_start);
-		result->RangeEndMutable() = bind_endpoint(window.WindowEnd(), bound_end);
-		if (ExpressionBinder::GetExpressionReturnType(*bound_order) != bound_order->GetReturnType() &&
-		    !order_types.empty()) {
-			// a literal ordering key has no type of its own either
-			if (order_types.front() != order_types.back()) {
-				// the endpoints take it in two types, and no type of the key selects both functions again: the window
-				// holds the endpoints the binder bound, in place of the offsets
-				lower_range_frame = true;
-			} else if (order_types.front() != bound_order->GetReturnType()) {
-				// the window holds the key in the type the endpoints take it in
-				bound_order = BoundCastExpression::AddCastToType(context, std::move(bound_order), order_types.front());
-				result->RangeStartMutable() = bind_endpoint(window.WindowStart(), bound_start);
-				result->RangeEndMutable() = bind_endpoint(window.WindowEnd(), bound_end);
-			}
-		}
+		auto &range_start = result->RangeStartMutable();
+		auto &range_end = result->RangeEndMutable();
+		range_start = bind_endpoint(window.WindowStart(), bound_start);
+		range_end = bind_endpoint(window.WindowEnd(), bound_end);
 
 		// Cast ORDER and boundary expressions to the same type
 		auto frame_type = bound_order->GetReturnType();
-		if (result->RangeStart()) {
-			frame_type = LogicalType::MaxLogicalType(context, frame_type, result->RangeStart()->GetReturnType());
+		if (range_start) {
+			frame_type = LogicalType::MaxLogicalType(context, frame_type, range_start->GetReturnType());
 		}
-		if (result->RangeEnd()) {
-			frame_type = LogicalType::MaxLogicalType(context, frame_type, result->RangeEnd()->GetReturnType());
+		if (range_end) {
+			frame_type = LogicalType::MaxLogicalType(context, frame_type, range_end->GetReturnType());
 		}
-		result->RangeStartMutable() = CastWindowExpression(context, std::move(result->RangeStartMutable()), frame_type);
-		result->RangeEndMutable() = CastWindowExpression(context, std::move(result->RangeEndMutable()), frame_type);
+
+		if (ExpressionBinder::GetExpressionReturnType(*bound_order) != bound_order->GetReturnType()) {
+			// a literal ordering key has no type of its own either. The endpoints stay as they were bound over the
+			// literal, and the window holds the key in the type their functions were called with for it
+			vector<LogicalType> key_types;
+			for (auto endpoint : {range_start.get(), range_end.get()}) {
+				// a NULL offset folds its endpoint, which then takes no key
+				if (endpoint && endpoint->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+					key_types.push_back(RangeOperandType(*endpoint, 0));
+				}
+			}
+			if (!key_types.empty() && key_types.front() != key_types.back()) {
+				// the endpoints take it in two types, and no type of the key selects both functions again: the window
+				// holds the endpoints the binder bound, in place of the offsets
+				lower_range_frame = true;
+			} else if (!key_types.empty()) {
+				bound_order = BoundCastExpression::AddCastToType(context, std::move(bound_order), key_types.front());
+			}
+		}
+
+		ReferRangeOperands(context, range_start, *bound_order, bound_start);
+		ReferRangeOperands(context, range_end, *bound_order, bound_end);
+		range_start = CastWindowExpression(context, std::move(range_start), frame_type);
+		range_end = CastWindowExpression(context, std::move(range_end), frame_type);
 		if (bound_order->GetReturnType() != frame_type) {
 			result->RangeOrderMutable() = BoundCastExpression::AddCastToType(
 			    context, make_uniq<BoundReferenceExpression>(bound_order->GetReturnType(), 0), frame_type);
