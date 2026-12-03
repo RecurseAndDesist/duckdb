@@ -126,6 +126,42 @@ static void ReferRangeOperands(ClientContext &context, unique_ptr<Expression> &e
 	    context, make_uniq<BoundReferenceExpression>(offset->GetReturnType(), 1), offset_type);
 }
 
+//! Whether the function of the endpoint takes the ordering key in the given type
+static bool TakesRangeKeyAs(const unique_ptr<Expression> &endpoint, const LogicalType &type) {
+	if (!endpoint || endpoint->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return true;
+	}
+	return endpoint->Cast<BoundFunctionExpression>().GetChildren()[0]->GetReturnType() == type;
+}
+
+//! Whether the cast of the ordering key to the frame type keeps distinct keys distinct and in their order: rows are
+//! then sorted and grouped into peers by the key exactly as by its cast
+static bool FrameCastKeepsOrder(const LogicalType &key_type, const LogicalType &frame_type) {
+	if (BoundCastExpression::CastIsOrderPreserving(key_type, frame_type)) {
+		return true;
+	}
+	// a DATE is the TIMESTAMP of its midnight, and a TIMESTAMP is the same instant at a finer precision
+	switch (frame_type.id()) {
+	case LogicalTypeId::TIMESTAMP_SEC:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_NS:
+		break;
+	default:
+		return false;
+	}
+	switch (key_type.id()) {
+	case LogicalTypeId::DATE:
+		return true;
+	case LogicalTypeId::TIMESTAMP_SEC:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP:
+		return BoundCastExpression::CastIsInvertible(key_type, frame_type);
+	default:
+		return false;
+	}
+}
+
 //! COUNT(*) FILTER (WHERE p) counts the rows where p holds, which is what COUNT(v) counts for a v
 //! that is null exactly where p does not. Spelled that way the frame is answered by a segment tree;
 //! COUNT(*) has no argument for one to be built over, so it counts the rows a filter leaves in one at
@@ -439,6 +475,18 @@ BindResult BaseSelectBinder::BindWindowExpression(WindowExpression &window, idx_
 			}
 		}
 
+		if (bound_order->GetReturnType() != frame_type &&
+		    !FrameCastKeepsOrder(bound_order->GetReturnType(), frame_type)) {
+			// the cast to the frame type can merge ordering keys (BIGINT to DOUBLE), so it is not held back: the
+			// window orders by the cast key, which is what every reader of its ordering has to see
+			if (!lower_range_frame && TakesRangeKeyAs(range_start, frame_type) &&
+			    TakesRangeKeyAs(range_end, frame_type)) {
+				bound_order = BoundCastExpression::AddCastToType(context, std::move(bound_order), frame_type);
+			} else {
+				// an endpoint takes the key before that cast, which only the lowered frame can hold next to it
+				lower_range_frame = true;
+			}
+		}
 		ReferRangeOperands(context, range_start, *bound_order, bound_start);
 		ReferRangeOperands(context, range_end, *bound_order, bound_end);
 		range_start = CastWindowExpression(context, std::move(range_start), frame_type);

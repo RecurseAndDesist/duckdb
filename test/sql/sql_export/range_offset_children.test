@@ -710,6 +710,178 @@ physical_plan	<!REGEX>:.*DECIMAL\(19,1\).*
 statement ok
 RESET explain_output;
 
+# a BIGINT key over a DOUBLE offset has a DOUBLE frame, and the cast merges keys above 2^53: 2^53 and 2^53 + 1 are
+# peers. The window orders by the cast key, so no rule takes the ranks of a unique BIGINT column for unique
+statement ok
+CREATE TABLE range_rank(k BIGINT PRIMARY KEY);
+
+statement ok
+INSERT INTO range_rank SELECT 9007199254740992::BIGINT + i FROM range(10000) r(i);
+
+statement ok
+CREATE TABLE range_rank_parts AS SELECT i // 5000 AS p, k FROM (SELECT k, k - 9007199254740992 AS i FROM range_rank);
+
+foreach mode none explain_sql_strict
+
+statement ok
+SET debug_verify_statement='{mode}';
+
+query I
+SELECT count(*) FROM (SELECT rank() OVER (ORDER BY k RANGE BETWEEN 1::DOUBLE PRECEDING AND CURRENT ROW) AS r FROM range_rank) WHERE r = 1
+----
+2
+
+query I
+SELECT count(*) FROM (SELECT dense_rank() OVER (ORDER BY k RANGE BETWEEN 1::DOUBLE PRECEDING AND CURRENT ROW) AS r FROM range_rank) WHERE r = 1
+----
+2
+
+query I
+SELECT count(*) FROM (SELECT dense_rank() OVER (ORDER BY k DESC RANGE BETWEEN CURRENT ROW AND 1::DOUBLE FOLLOWING) AS r FROM range_rank) WHERE r <= 2
+----
+2
+
+query II
+SELECT k - 9007199254740992, r FROM (SELECT k, rank() OVER (ORDER BY k RANGE BETWEEN 1::DOUBLE PRECEDING AND CURRENT ROW) AS r FROM range_rank) WHERE r <= 3 ORDER BY ALL
+----
+0	1
+1	1
+2	3
+
+query II
+SELECT p, count(*) FROM (SELECT p, rank() OVER (PARTITION BY p ORDER BY k RANGE BETWEEN 1::DOUBLE PRECEDING AND CURRENT ROW) AS r FROM range_rank_parts) WHERE r = 1 GROUP BY p ORDER BY p
+----
+0	2
+1	2
+
+# the top-N form: the two smallest keys are the first peer group
+query I
+SELECT k - 9007199254740992 FROM range_rank QUALIFY row_number() OVER (ORDER BY k RANGE BETWEEN 1::DOUBLE PRECEDING AND CURRENT ROW) <= 2 ORDER BY ALL
+----
+0
+1
+
+query I
+SELECT k - 9007199254740992 FROM range_rank QUALIFY row_number() OVER (ORDER BY k DESC RANGE BETWEEN 1::DOUBLE PRECEDING AND CURRENT ROW) <= 2 ORDER BY ALL
+----
+9998
+9999
+
+query I
+SELECT count(*) FROM (SELECT p FROM range_rank_parts QUALIFY row_number() OVER (PARTITION BY p ORDER BY k RANGE BETWEEN 1::DOUBLE PRECEDING AND CURRENT ROW) = 1)
+----
+2
+
+# a cast that keeps the keys distinct and in their order is held back, and the ranks of the key stay unique
+query I
+SELECT count(*) FROM (SELECT rank() OVER (ORDER BY k RANGE BETWEEN 1::HUGEINT PRECEDING AND CURRENT ROW) AS r FROM range_rank) WHERE r = 1
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT rank() OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS r FROM range_rank) WHERE r = 1
+----
+1
+
+endloop
+
+statement ok
+SET debug_verify_statement='none';
+
+statement ok
+SET explain_output='physical_only';
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT rank() OVER (ORDER BY k RANGE BETWEEN 1::DOUBLE PRECEDING AND CURRENT ROW) AS r FROM range_rank) WHERE r = 1
+----
+physical_plan	<REGEX>:.*ORDER BY CAST\(k AS DOUBLE\).*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT rank() OVER (ORDER BY k RANGE BETWEEN 1::DOUBLE PRECEDING AND CURRENT ROW) AS r FROM range_rank) WHERE r = 1
+----
+physical_plan	<!REGEX>:.*Limit.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT dense_rank() OVER (ORDER BY k RANGE BETWEEN 1::DOUBLE PRECEDING AND CURRENT ROW) AS r FROM range_rank) WHERE r = 1
+----
+physical_plan	<!REGEX>:.*Limit.*
+
+query II
+EXPLAIN SELECT k FROM range_rank QUALIFY row_number() OVER (ORDER BY k RANGE BETWEEN 1::DOUBLE PRECEDING AND CURRENT ROW) <= 2
+----
+physical_plan	<REGEX>:.*arg_min_nulls_last.*CAST\(k AS DOUBLE\).*
+
+# window fusion still limits the window whose frame cast is held back
+query II
+EXPLAIN SELECT count(*) FROM (SELECT rank() OVER (ORDER BY k RANGE BETWEEN 1::HUGEINT PRECEDING AND CURRENT ROW) AS r FROM range_rank) WHERE r = 1
+----
+physical_plan	<REGEX>:.*Limit: 1.*
+
+statement ok
+RESET explain_output;
+
+# the exported ordering key carries the cast, and the DOUBLE key selects the function of the frame again
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY b RANGE BETWEEN 1::DOUBLE PRECEDING AND x::DOUBLE FOLLOWING) FROM range_rewrites
+----
+sql	<REGEX>:.*ORDER BY CAST\(.* AS DOUBLE\) ASC NULLS LAST RANGE BETWEEN CAST\(1\.0 AS DOUBLE\) PRECEDING AND .* FOLLOWING.*
+
+foreach mode none explain_sql_strict
+
+statement ok
+SET debug_verify_statement='{mode}';
+
+query II
+SELECT id, count(*) OVER (ORDER BY b RANGE BETWEEN 1::DOUBLE PRECEDING AND x::DOUBLE FOLLOWING) FROM range_rewrites ORDER BY id
+----
+1	5
+2	8
+3	8
+4	8
+5	5
+6	1
+7	8
+8	8
+9	8
+
+query II
+SELECT id, count(*) OVER (ORDER BY a DESC RANGE BETWEEN 0.5::FLOAT PRECEDING AND 1.5::FLOAT FOLLOWING) FROM range_rewrites ORDER BY id
+----
+1	1
+2	2
+3	2
+4	4
+5	4
+6	4
+7	4
+8	1
+9	1
+
+endloop
+
+statement ok
+SET debug_verify_statement='none';
+
+# an endpoint that takes the key before a cast that merges keys (b - 1 in BIGINT, b + 1.0 in DOUBLE): the window holds
+# the endpoints the binder bound. It executes as before and is not exported
+query II
+SELECT id, count(*) OVER (ORDER BY b RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) FROM range_rewrites ORDER BY id
+----
+1	8
+2	8
+3	8
+4	8
+5	8
+6	1
+7	8
+8	8
+9	8
+
+statement error
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY b RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) FROM range_rewrites
+----
+The RANGE endpoint does not retain its SQL offset and ordering operand
+
 # a serializer that targets a version before v2.1.0 writes the frame endpoints in place of the offsets, as those
 # versions hold them. The plan read back executes
 statement ok

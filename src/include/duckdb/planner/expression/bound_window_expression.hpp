@@ -225,7 +225,9 @@ private:
 	//! references to the ordering key (0) and to the offset (1), and are cast to one type: the frame type
 	unique_ptr<Expression> range_start;
 	unique_ptr<Expression> range_end;
-	//! The cast of the ordering key (0) to the frame type, if it has another type
+	//! The cast of the ordering key (0) to the frame type, if it has another type. It is held back only if it keeps
+	//! the order and the peers of the keys, so that the ordering key of the window is ordered as the lowered one is.
+	//! The binder applies any other cast to the ordering key itself
 	unique_ptr<Expression> range_order;
 
 	//! The set of argument ordering clauses
