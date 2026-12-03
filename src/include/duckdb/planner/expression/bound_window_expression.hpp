@@ -146,6 +146,9 @@ public:
 	}
 	//! Replaces the offsets of a RANGE frame by the frame endpoints, and casts the ordering key to their type
 	void LowerRangeFrame();
+	//! Whether the RANGE frame is one LowerRangeFrame can lower and the window operator can run. The binder builds
+	//! no other, so this is a check of a window that was read
+	bool RangeFrameIsValid() const;
 	const vector<BoundOrderByNode> &ArgOrders() const {
 		return arg_orders;
 	}

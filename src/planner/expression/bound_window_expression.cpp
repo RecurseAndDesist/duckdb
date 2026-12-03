@@ -7,6 +7,7 @@
 #include "duckdb/function/function_serialization.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 
@@ -218,6 +219,78 @@ void BoundWindowExpression::LowerRangeFrame() {
 		}
 	}
 	range_key.reset();
+}
+
+//! Whether a RANGE frame expression holds what LowerRangeFrame replaces and nothing else: functions and constants
+//! over a reference to the key (0) and, at most once, to the offset (1), each in the type of its operand
+static bool RangeExpressionIsValid(const Expression &expr, const LogicalType &key_type,
+                                   optional_ptr<const Expression> offset, idx_t &offset_count) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_CONSTANT:
+		return true;
+	case ExpressionClass::BOUND_REF: {
+		const auto index = expr.Cast<BoundReferenceExpression>().Index();
+		if (index == 0) {
+			return expr.GetReturnType() == key_type;
+		}
+		return index == 1 && offset && offset_count++ == 0 && expr.GetReturnType() == offset->GetReturnType();
+	}
+	case ExpressionClass::BOUND_FUNCTION: {
+		bool valid = true;
+		ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+			valid = valid && RangeExpressionIsValid(child, key_type, offset, offset_count);
+		});
+		return valid;
+	}
+	default:
+		return false;
+	}
+}
+
+bool BoundWindowExpression::RangeFrameIsValid() const {
+	const bool start_offset = IsRangeOffset(start);
+	const bool end_offset = IsRangeOffset(end);
+	if (!start_offset && !end_offset) {
+		return !range_start && !range_end && !range_order && !range_key;
+	}
+	// a RANGE offset is measured from one ordering key, and the boundary holds the offset or the endpoint
+	if (orders.size() != 1 || (start_offset && !start_expr) || (end_offset && !end_expr)) {
+		return false;
+	}
+	auto &order = *orders[0].expression;
+	if (!HasRangeOffsets()) {
+		// a lowered frame: the window operator looks the endpoints up among the ordering keys, in one type
+		return !range_order && !range_key && (!start_offset || start_expr->GetReturnType() == order.GetReturnType()) &&
+		       (!end_offset || end_expr->GetReturnType() == order.GetReturnType());
+	}
+	// every offset has its endpoint: a frame is lowered as a whole
+	if (start_offset != (range_start != nullptr) || end_offset != (range_end != nullptr)) {
+		return false;
+	}
+	auto &key_type = range_key ? range_key->GetReturnType() : order.GetReturnType();
+	auto &frame_type = range_order ? range_order->GetReturnType() : key_type;
+	const auto endpoint_is_valid = [&](const unique_ptr<Expression> &endpoint, const unique_ptr<Expression> &offset) {
+		idx_t offset_count = 0;
+		return !endpoint || (endpoint->GetReturnType() == frame_type &&
+		                     RangeExpressionIsValid(*endpoint, key_type, offset.get(), offset_count));
+	};
+	if (!endpoint_is_valid(range_start, start_expr) || !endpoint_is_valid(range_end, end_expr)) {
+		return false;
+	}
+	if (range_key) {
+		// the ordering key is that key cast to the frame type
+		return range_order && endpoint_is_valid(range_order, nullptr) && order.GetReturnType() == frame_type;
+	}
+	if (!range_order) {
+		return true;
+	}
+	// the cast is held back from the ordering key: it has to be one that the readers of the ordering can ignore
+	if (!BoundCastExpression::IsCast(*range_order) || !endpoint_is_valid(range_order, nullptr)) {
+		return false;
+	}
+	auto &cast = range_order->Cast<BoundFunctionExpression>();
+	return BoundCastExpression::Child(cast).GetExpressionClass() == ExpressionClass::BOUND_REF &&
+	       BoundCastExpression::CastIsOrderPreserving(key_type, frame_type);
 }
 
 unique_ptr<Expression> BoundWindowExpression::Copy() const {
@@ -441,15 +514,7 @@ unique_ptr<Expression> BoundWindowExpression::Deserialize(Deserializer &deserial
 	deserializer.ReadPropertyWithExplicitDefault(222, "range_end", result->range_end, unique_ptr<Expression>());
 	deserializer.ReadPropertyWithExplicitDefault(223, "range_order", result->range_order, unique_ptr<Expression>());
 	deserializer.ReadPropertyWithExplicitDefault(224, "range_key", result->range_key, unique_ptr<Expression>());
-	// a frame endpoint replaces the offset of a RANGE boundary, and it is an offset from the one ordering key
-	const auto unmatched = [](const unique_ptr<Expression> &endpoint, WindowBoundary boundary,
-	                          const unique_ptr<Expression> &offset) {
-		return endpoint && (!IsRangeOffset(boundary) || !offset);
-	};
-	if (unmatched(result->range_start, result->start, result->start_expr) ||
-	    unmatched(result->range_end, result->end, result->end_expr) ||
-	    (result->range_order && !result->HasRangeOffsets()) ||
-	    (result->HasRangeOffsets() && result->orders.size() != 1)) {
+	if (!result->RangeFrameIsValid()) {
 		throw SerializationException("Window RANGE frame endpoints do not match the frame boundaries");
 	}
 
