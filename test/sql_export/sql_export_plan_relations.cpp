@@ -420,6 +420,63 @@ TEST_CASE("Window expressions written for v2.0.0 hold no RANGE frame endpoint fi
 	connection.Rollback();
 }
 
+TEST_CASE("Window RANGE frame endpoints without their boundary are refused when read",
+          "[sql_export][logical_plan_sql_export][window_sql_export][serialization]") {
+	// the binder writes no such window: it is a plan that another writer built
+	DuckDB db(nullptr);
+	Connection connection(db);
+	connection.BeginTransaction();
+	const string query = "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 2::BIGINT FOLLOWING) "
+	                     "FROM (VALUES (1),(2)) t(x)";
+	for (idx_t defect = 0; defect < 5; defect++) {
+		CAPTURE(defect);
+		auto plan = OptimizeLogicalPlanExportQuery(connection, query);
+		auto op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
+		REQUIRE(op);
+		auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
+		REQUIRE(window.RangeStart());
+		REQUIRE(window.RangeEnd());
+		REQUIRE(window.RangeOrder());
+		switch (defect) {
+		case 0:
+			break;
+		case 1:
+			// an endpoint and no offset to compute it from
+			window.StartExprMutable().reset();
+			break;
+		case 2:
+			// an endpoint of a boundary that has none
+			window.EndExprMutable().reset();
+			window.WindowEndMutable() = WindowBoundary::CURRENT_ROW_RANGE;
+			break;
+		case 3:
+			// no ordering key to offset from
+			window.OrderByMutable().clear();
+			break;
+		default:
+			// the cast of the ordering key of a frame without endpoints
+			window.RangeStartMutable().reset();
+			window.RangeEndMutable().reset();
+			break;
+		}
+		Allocator allocator;
+		MemoryStream stream(allocator);
+		SerializationOptions options;
+		options.storage_compatibility = StorageCompatibility::Latest();
+		BinarySerializer::Serialize(*plan, stream, options);
+		stream.Rewind();
+		bound_parameter_map_t parameters;
+		if (defect == 0) {
+			REQUIRE_NOTHROW(BinaryDeserializer::Deserialize<LogicalOperator>(stream, *connection.context, parameters));
+		} else {
+			REQUIRE_THROWS_WITH(
+			    BinaryDeserializer::Deserialize<LogicalOperator>(stream, *connection.context, parameters),
+			    Catch::Matchers::Contains("Window RANGE frame endpoints do not match the frame boundaries"));
+		}
+	}
+	connection.Rollback();
+}
+
 TEST_CASE("Window SQL export writes the RANGE offset the window holds",
           "[sql_export][logical_plan_sql_export][window_sql_export]") {
 	DuckDB db(nullptr);

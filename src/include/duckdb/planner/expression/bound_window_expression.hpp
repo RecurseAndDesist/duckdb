@@ -166,6 +166,7 @@ public:
 		return false;
 	}
 	bool IsVolatile() const override;
+	bool IsConsistent() const override;
 	bool CanThrow() const override;
 
 	string ToString() const override;

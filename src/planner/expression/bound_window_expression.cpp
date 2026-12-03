@@ -25,6 +25,12 @@ bool BoundWindowExpression::IsVolatile() const {
 	return stability == FunctionStability::VOLATILE || Expression::IsVolatile();
 }
 
+bool BoundWindowExpression::IsConsistent() const {
+	// the endpoint arithmetic of a RANGE frame runs with the window: its casts and functions count as its children do
+	return Expression::IsConsistent() && (!range_start || range_start->IsConsistent()) &&
+	       (!range_end || range_end->IsConsistent()) && (!range_order || range_order->IsConsistent());
+}
+
 bool BoundWindowExpression::CanThrow() const {
 	auto errors = aggregate ? aggregate->GetErrorMode() : window->GetErrorMode();
 	if (errors == FunctionErrors::CAN_THROW_RUNTIME_ERROR || Expression::CanThrow()) {
@@ -429,6 +435,17 @@ unique_ptr<Expression> BoundWindowExpression::Deserialize(Deserializer &deserial
 	deserializer.ReadPropertyWithExplicitDefault(221, "range_start", result->range_start, unique_ptr<Expression>());
 	deserializer.ReadPropertyWithExplicitDefault(222, "range_end", result->range_end, unique_ptr<Expression>());
 	deserializer.ReadPropertyWithExplicitDefault(223, "range_order", result->range_order, unique_ptr<Expression>());
+	// a frame endpoint replaces the offset of a RANGE boundary, and it is an offset from the one ordering key
+	const auto unmatched = [](const unique_ptr<Expression> &endpoint, WindowBoundary boundary,
+	                          const unique_ptr<Expression> &offset) {
+		return endpoint && (!IsRangeOffset(boundary) || !offset);
+	};
+	if (unmatched(result->range_start, result->start, result->start_expr) ||
+	    unmatched(result->range_end, result->end, result->end_expr) ||
+	    (result->range_order && !result->HasRangeOffsets()) ||
+	    (result->HasRangeOffsets() && result->orders.size() != 1)) {
+		throw SerializationException("Window RANGE frame endpoints do not match the frame boundaries");
+	}
 
 	//	Builtin window functions didn't used to be serialized, so we need to look them up in the system catalog
 	if (!result->aggregate && !result->window) {
