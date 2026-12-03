@@ -296,6 +296,130 @@ TEST_CASE("Window SQL RANGE offsets survive copies and serialization, and a lowe
 	connection.Rollback();
 }
 
+//! Records the ids of the fields an object writes itself, which are the fields its reader has to know
+class WrittenFieldIds : public Serializer {
+public:
+	explicit WrittenFieldIds(SerializationOptions options_p) {
+		options = std::move(options_p);
+	}
+
+	bool Wrote(field_id_t field_id) const {
+		return fields.count(field_id) > 0;
+	}
+
+protected:
+	void OnPropertyBegin(const field_id_t field_id, const char *) override {
+		if (depth == 0) {
+			fields.insert(field_id);
+		}
+	}
+	void OnPropertyEnd() override {
+	}
+	void OnOptionalPropertyBegin(const field_id_t field_id, const char *, bool present) override {
+		if (present && depth == 0) {
+			fields.insert(field_id);
+		}
+	}
+	void OnOptionalPropertyEnd(bool) override {
+	}
+	void OnObjectBegin() override {
+		depth++;
+	}
+	void OnObjectEnd() override {
+		depth--;
+	}
+	void OnListBegin(idx_t) override {
+	}
+	void OnListEnd() override {
+	}
+	void OnNullableBegin(bool) override {
+	}
+	void OnNullableEnd() override {
+	}
+	void WriteNull() override {
+	}
+	void WriteValue(bool) override {
+	}
+	void WriteValue(uint8_t) override {
+	}
+	void WriteValue(int8_t) override {
+	}
+	void WriteValue(uint16_t) override {
+	}
+	void WriteValue(int16_t) override {
+	}
+	void WriteValue(uint32_t) override {
+	}
+	void WriteValue(int32_t) override {
+	}
+	void WriteValue(uint64_t) override {
+	}
+	void WriteValue(int64_t) override {
+	}
+	void WriteValue(hugeint_t) override {
+	}
+	void WriteValue(uhugeint_t) override {
+	}
+	void WriteValue(float) override {
+	}
+	void WriteValue(double) override {
+	}
+	void WriteValue(const string_t) override {
+	}
+	void WriteValue(const string &) override {
+	}
+	void WriteValue(const char *) override {
+	}
+	void WriteDataPtr(const_data_ptr_t, idx_t) override {
+	}
+
+private:
+	idx_t depth = 0;
+	set<field_id_t> fields;
+};
+
+TEST_CASE("Window expressions written for v2.0.0 hold no RANGE frame endpoint fields",
+          "[sql_export][logical_plan_sql_export][window_sql_export][serialization]") {
+	// no statement writes a plan for an older reader with its default values: json_serialize_plan targets the
+	// latest version, and the serializer verification reads with this build's reader, which knows the fields
+	DuckDB db(nullptr);
+	Connection connection(db);
+	connection.BeginTransaction();
+	const vector<string> queries {
+	    "SELECT row_number() OVER () FROM (VALUES (1),(2)) t(x)",
+	    "SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1),(2)) t(x)",
+	    "SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1),(2)) t(x)",
+	    "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 2::BIGINT FOLLOWING) FROM (VALUES (1),(2)) "
+	    "t(x)"};
+	const vector<field_id_t> range_fields {221, 222, 223};
+	for (auto &query : queries) {
+		auto plan = OptimizeLogicalPlanExportQuery(connection, query);
+		auto op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
+		REQUIRE(op);
+		auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
+		for (auto serialize_default_values : {false, true}) {
+			CAPTURE(query, serialize_default_values);
+			SerializationOptions options;
+			options.serialize_default_values = serialize_default_values;
+			// a reader before v2.1.0 ends a window after the fields it knows, whether a later one holds a value or not
+			options.storage_compatibility = StorageCompatibility::FromString("v2.0.0");
+			WrittenFieldIds legacy(options);
+			window.Serialize(legacy);
+			REQUIRE(legacy.Wrote(203));
+			for (auto field_id : range_fields) {
+				REQUIRE(!legacy.Wrote(field_id));
+			}
+			options.storage_compatibility = StorageCompatibility::Latest();
+			WrittenFieldIds latest(options);
+			window.Serialize(latest);
+			REQUIRE(latest.Wrote(221) == (serialize_default_values || window.RangeStart()));
+			REQUIRE(latest.Wrote(222) == (serialize_default_values || window.RangeEnd()));
+			REQUIRE(latest.Wrote(223) == (serialize_default_values || window.RangeOrder()));
+		}
+	}
+	connection.Rollback();
+}
+
 TEST_CASE("Window SQL export writes the RANGE offset the window holds",
           "[sql_export][logical_plan_sql_export][window_sql_export]") {
 	DuckDB db(nullptr);

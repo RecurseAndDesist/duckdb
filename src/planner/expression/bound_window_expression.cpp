@@ -343,9 +343,12 @@ void BoundWindowExpression::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(212, "exclude_clause", exclude_clause);
 	serializer.WriteProperty(213, "distinct", distinct);
 	serializer.WriteProperty(214, "arg_orders", arg_orders);
-	serializer.WritePropertyWithDefault(221, "range_start", range_start, unique_ptr<Expression>());
-	serializer.WritePropertyWithDefault(222, "range_end", range_end, unique_ptr<Expression>());
-	serializer.WritePropertyWithDefault(223, "range_order", range_order, unique_ptr<Expression>());
+	if (serializer.ShouldSerialize(StorageVersion::V2_1_0)) {
+		// older readers do not know these fields, whether they hold a value or not
+		serializer.WritePropertyWithDefault(221, "range_start", range_start, unique_ptr<Expression>());
+		serializer.WritePropertyWithDefault(222, "range_end", range_end, unique_ptr<Expression>());
+		serializer.WritePropertyWithDefault(223, "range_order", range_order, unique_ptr<Expression>());
+	}
 }
 
 //! The RANGE frame records v2.0 wrote next to the lowered frame. They are read and dropped
