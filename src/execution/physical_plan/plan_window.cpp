@@ -211,6 +211,7 @@ bool HoistVolatileKey(unique_ptr<Expression> &key, const idx_t input_width, vect
 	return true;
 }
 
+//	Replaces the first copy of the key in the expression
 bool ReplaceKey(unique_ptr<Expression> &expr, const Expression &key, const Expression &ref) {
 	if (expr->Equals(key)) {
 		expr = ref.Copy();
@@ -218,7 +219,7 @@ bool ReplaceKey(unique_ptr<Expression> &expr, const Expression &key, const Expre
 	}
 	bool replaced = false;
 	ExpressionIterator::EnumerateChildren(
-	    *expr, [&](unique_ptr<Expression> &child) { replaced = ReplaceKey(child, key, ref) || replaced; });
+	    *expr, [&](unique_ptr<Expression> &child) { replaced = replaced || ReplaceKey(child, key, ref); });
 	return replaced;
 }
 
@@ -232,6 +233,12 @@ bool HoldsKey(const Expression &expr, const Expression &key) {
 	return holds;
 }
 
+//	Whether the endpoint of a lowered RANGE frame is an offset from the volatile ordering key. One that folded to a
+//	constant (a NULL offset) holds no key
+bool IsVolatileRangeEndpoint(const WindowBoundary boundary, const unique_ptr<Expression> &expr) {
+	return BoundWindowExpression::IsRangeOffset(boundary) && expr->IsVolatile();
+}
+
 //	The endpoints of a lowered RANGE frame are offsets from a copy of the ordering key, which their functions take
 //	in a type of their own (DATE - INTERVAL). The ordering key is that key cast to the frame type (TIMESTAMP),
 //	so the key the endpoints share with it can lie below its casts.
@@ -240,7 +247,7 @@ unique_ptr<Expression> &LoweredRangeKey(BoundWindowExpression &wexpr, unique_ptr
 		return order;
 	}
 	const auto holds_key = [&](WindowBoundary boundary, const unique_ptr<Expression> &expr, const Expression &key) {
-		return !BoundWindowExpression::IsRangeOffset(boundary) || HoldsKey(*expr, key);
+		return !IsVolatileRangeEndpoint(boundary, expr) || HoldsKey(*expr, key);
 	};
 	reference<unique_ptr<Expression>> key(order);
 	while (!holds_key(wexpr.WindowStart(), wexpr.StartExpr(), *key.get()) ||
@@ -253,10 +260,12 @@ unique_ptr<Expression> &LoweredRangeKey(BoundWindowExpression &wexpr, unique_ptr
 	return key.get();
 }
 
-//	The endpoints of a lowered RANGE frame are offsets from a copy of the ordering key
+//	The endpoints of a lowered RANGE frame are offsets from a copy of the ordering key. The key is the first operand
+//	of the endpoint, so its copy is the first one: an offset that is written as the key is (nextval of the same
+//	sequence) is a call of its own
 void ReplaceRangeKey(const WindowBoundary boundary, unique_ptr<Expression> &expr, const Expression &key,
                      const Expression &ref) {
-	if (!BoundWindowExpression::IsRangeOffset(boundary)) {
+	if (!IsVolatileRangeEndpoint(boundary, expr)) {
 		return;
 	}
 	if (!ReplaceKey(expr, key, ref)) {
@@ -296,20 +305,27 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalWindow &op) {
 		for (auto &partition : wexpr.PartitionsMutable()) {
 			HoistVolatileKey(partition, input_width, hoisted);
 		}
-		for (auto &order : wexpr.OrderByMutable()) {
-			//	A frame that arrives lowered (a plan written before v2.1.0) holds copies of the key in its endpoints
-			auto &key = wexpr.HasRangeOffsets() ? order.expression : LoweredRangeKey(wexpr, order.expression);
-			if (!HoistVolatileKey(key, input_width, hoisted) || wexpr.HasRangeOffsets()) {
-				continue;
+		if (wexpr.HasRangeOffsets()) {
+			//	RANGE offsets become frame endpoints: offsets from the key, which the window holds once
+			auto &key = wexpr.RangeKeyMutable() ? wexpr.RangeKeyMutable() : wexpr.OrderByMutable()[0].expression;
+			HoistVolatileKey(key, input_width, hoisted);
+			wexpr.LowerRangeFrame();
+		} else {
+			for (auto &order : wexpr.OrderByMutable()) {
+				//	A lowered RANGE frame holds copies of the key in its endpoints. The window holds no record of
+				//	where: such a frame is a plan written for a reader before v2.1.0, which has no field for one
+				//	(the binder lowers a frame only over a literal key, which is not volatile)
+				auto &key = LoweredRangeKey(wexpr, order.expression);
+				if (!HoistVolatileKey(key, input_width, hoisted)) {
+					continue;
+				}
+				ReplaceRangeKey(wexpr.WindowStart(), wexpr.StartExprMutable(), *hoisted.back(), *key);
+				ReplaceRangeKey(wexpr.WindowEnd(), wexpr.EndExprMutable(), *hoisted.back(), *key);
 			}
-			ReplaceRangeKey(wexpr.WindowStart(), wexpr.StartExprMutable(), *hoisted.back(), *key);
-			ReplaceRangeKey(wexpr.WindowEnd(), wexpr.EndExprMutable(), *hoisted.back(), *key);
 		}
 		for (auto &order : wexpr.ArgOrdersMutable()) {
 			HoistVolatileKey(order.expression, input_width, hoisted);
 		}
-		//	RANGE offsets become frame endpoints: offsets from the ordering key, which is hoisted by now
-		wexpr.LowerRangeFrame();
 	}
 	if (!hoisted.empty()) {
 		vector<unique_ptr<Expression>> select_list;

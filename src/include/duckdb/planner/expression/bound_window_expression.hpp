@@ -134,6 +134,12 @@ public:
 	unique_ptr<Expression> &RangeEndMutable() {
 		return range_end;
 	}
+	const unique_ptr<Expression> &RangeKey() const {
+		return range_key;
+	}
+	unique_ptr<Expression> &RangeKeyMutable() {
+		return range_key;
+	}
 	//! Whether the boundaries of a RANGE frame hold its offsets, and not yet the frame endpoints
 	bool HasRangeOffsets() const {
 		return range_start || range_end;
@@ -221,14 +227,19 @@ private:
 	unique_ptr<Expression> start_expr;
 	unique_ptr<Expression> end_expr;
 
-	//! The frame endpoints of the RANGE offsets, ordering key -/+ offset, as the binder bound them. They are bound over
-	//! references to the ordering key (0) and to the offset (1), and are cast to one type: the frame type
+	//! The frame endpoints of the RANGE offsets, key -/+ offset, as the binder bound them. They are bound over
+	//! references to the key (0) and to the offset (1), and are cast to one type: the frame type. The key is the
+	//! ordering key, or range_key if the window holds one
 	unique_ptr<Expression> range_start;
 	unique_ptr<Expression> range_end;
-	//! The cast of the ordering key (0) to the frame type, if it has another type. It is held back only if it keeps
-	//! the order and the peers of the keys, so that the ordering key of the window is ordered as the lowered one is.
-	//! The binder applies any other cast to the ordering key itself
+	//! The cast of the key (0) to the frame type, if it has another type: the ordering key of the lowered frame
 	unique_ptr<Expression> range_order;
+	//! The key before its cast to the frame type, a child of the window. The cast is held back from the ordering key
+	//! (which is then the key, and this is empty) only if it keeps the order and the peers of the keys and cannot
+	//! fail, so that every reader of the ordering sees the keys ordered as the window operator sorts them and no
+	//! rule that drops the window drops an error with it. Any other cast is part of the ordering key, and the window
+	//! holds the key before it here: the functions of the endpoints were selected for that key
+	unique_ptr<Expression> range_key;
 
 	//! The set of argument ordering clauses
 	//! These are distinct from the frame ordering clauses e.g., the "x" in

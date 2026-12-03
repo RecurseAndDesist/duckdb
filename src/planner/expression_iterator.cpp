@@ -78,6 +78,9 @@ void ExpressionIterator::EnumerateChildren(Expression &expr,
 		for (auto &order : window_expr.OrderByMutable()) {
 			callback(order.expression);
 		}
+		if (window_expr.RangeKeyMutable()) {
+			callback(window_expr.RangeKeyMutable());
+		}
 		for (auto &child : window_expr.GetChildrenMutable()) {
 			callback(child);
 		}

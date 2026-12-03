@@ -237,9 +237,10 @@ TEST_CASE("Window SQL RANGE offsets survive copies and serialization, and a lowe
 	    "SELECT count(*) OVER (ORDER BY CAST(x AS TIMESTAMP) RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) "
 	    "FROM (VALUES (DATE '2024-02-28'),(DATE '2024-02-29')) t(x)",
 	    "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1),(2)) t(x)"};
-	// the ordering key keeps its type, the endpoints have the frame type
-	const vector<LogicalType> order_types {LogicalType::INTEGER, LogicalType::DATE, LogicalType::TIMESTAMP,
-	                                       LogicalType::INTEGER};
+	// the key keeps its type, the endpoints have the frame type. The cast of a DATE to the TIMESTAMP frame can fail,
+	// so the window orders by the cast key and holds the DATE next to it
+	const vector<LogicalType> key_types {LogicalType::INTEGER, LogicalType::DATE, LogicalType::TIMESTAMP,
+	                                     LogicalType::INTEGER};
 	const vector<LogicalType> frame_types {LogicalType::INTEGER, LogicalType::TIMESTAMP, LogicalType::TIMESTAMP,
 	                                       LogicalType::INTEGER};
 	for (idx_t i = 0; i < queries.size(); i++) {
@@ -256,14 +257,18 @@ TEST_CASE("Window SQL RANGE offsets survive copies and serialization, and a lowe
 			}
 			auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
 			REQUIRE(window.HasRangeOffsets());
-			REQUIRE(window.OrderBy()[0].expression->GetReturnType() == order_types[i]);
+			auto &key = window.RangeKey() ? *window.RangeKey() : *window.OrderBy()[0].expression;
+			REQUIRE(key.GetReturnType() == key_types[i]);
+			REQUIRE((window.RangeKey() != nullptr) == (i == 1));
+			REQUIRE(window.OrderBy()[0].expression->GetReturnType() == (i == 1 ? frame_types[i] : key_types[i]));
 			REQUIRE(window.RangeStart()->GetReturnType() == frame_types[i]);
-			REQUIRE((window.RangeOrder() != nullptr) == (order_types[i] != frame_types[i]));
+			REQUIRE((window.RangeOrder() != nullptr) == (key_types[i] != frame_types[i]));
 			auto exported = LogicalPlanSQLExporter::Export(*connection.context, *plan);
 			REQUIRE(exported.IsSuccess());
 			// the lowered frame holds the endpoint in place of the offset, as a plan written before v2.1.0 does
 			window.LowerRangeFrame();
 			REQUIRE(!window.HasRangeOffsets());
+			REQUIRE(!window.RangeKey());
 			REQUIRE(window.OrderBy()[0].expression->GetReturnType() == frame_types[i]);
 			REQUIRE(window.StartExpr()->GetReturnType() == frame_types[i]);
 			auto lowered = plan->Copy(*connection.context);
@@ -415,6 +420,7 @@ TEST_CASE("Window expressions written for v2.0.0 hold no RANGE frame endpoint fi
 			REQUIRE(latest.Wrote(221) == (serialize_default_values || window.RangeStart()));
 			REQUIRE(latest.Wrote(222) == (serialize_default_values || window.RangeEnd()));
 			REQUIRE(latest.Wrote(223) == (serialize_default_values || window.RangeOrder()));
+			REQUIRE(latest.Wrote(224) == (serialize_default_values || window.RangeKey()));
 		}
 	}
 	connection.Rollback();

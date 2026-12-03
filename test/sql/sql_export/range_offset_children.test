@@ -820,11 +820,11 @@ physical_plan	<REGEX>:.*Limit: 1.*
 statement ok
 RESET explain_output;
 
-# the exported ordering key carries the cast, and the DOUBLE key selects the function of the frame again
+# the frame is exported from the key before the cast, for which the functions of the frame were selected
 query TT
 EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY b RANGE BETWEEN 1::DOUBLE PRECEDING AND x::DOUBLE FOLLOWING) FROM range_rewrites
 ----
-sql	<REGEX>:.*ORDER BY CAST\(.* AS DOUBLE\) ASC NULLS LAST RANGE BETWEEN CAST\(1\.0 AS DOUBLE\) PRECEDING AND .* FOLLOWING.*
+sql	<REGEX>:.*ORDER BY r0\.column3 ASC NULLS LAST RANGE BETWEEN CAST\(1\.0 AS DOUBLE\) PRECEDING AND .* FOLLOWING.*
 
 foreach mode none explain_sql_strict
 
@@ -863,7 +863,12 @@ statement ok
 SET debug_verify_statement='none';
 
 # an endpoint that takes the key before a cast that merges keys (b - 1 in BIGINT, b + 1.0 in DOUBLE): the window holds
-# the endpoints the binder bound. It executes as before and is not exported
+# that key next to the ordering key, and the frame is exported from it
+foreach mode none explain_sql_strict
+
+statement ok
+SET debug_verify_statement='{mode}';
+
 query II
 SELECT id, count(*) OVER (ORDER BY b RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) FROM range_rewrites ORDER BY id
 ----
@@ -877,10 +882,15 @@ SELECT id, count(*) OVER (ORDER BY b RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOL
 8	8
 9	8
 
-statement error
+endloop
+
+statement ok
+SET debug_verify_statement='none';
+
+query TT
 EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY b RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) FROM range_rewrites
 ----
-The RANGE endpoint does not retain its SQL offset and ordering operand
+sql	<REGEX>:.*ORDER BY r0\.column3 ASC NULLS LAST RANGE BETWEEN CAST\(1 AS BIGINT\) PRECEDING AND CAST\(1\.0 AS DOUBLE\) FOLLOWING.*
 
 # an offset parameter is bound again for other values and for values of another type
 query II

@@ -113,7 +113,7 @@ bool BoundWindowExpression::Equals(const BaseExpression &other_p) const {
 	}
 	// equal offsets can be bound to different endpoints: a constant offset is fitted to the ordering key
 	if (!Expression::Equals(range_start, other.range_start) || !Expression::Equals(range_end, other.range_end) ||
-	    !Expression::Equals(range_order, other.range_order)) {
+	    !Expression::Equals(range_order, other.range_order) || !Expression::Equals(range_key, other.range_key)) {
 		return false;
 	}
 
@@ -174,20 +174,20 @@ bool BoundWindowExpression::KeysAreCompatible(const BoundWindowExpression &other
 	return true;
 }
 
-//! Replaces the references of a RANGE frame expression: the ordering key (0) and the offset (1), which it holds once
-static void BindRangeOperands(unique_ptr<Expression> &expr, const Expression &order, unique_ptr<Expression> &offset) {
+//! Replaces the references of a RANGE frame expression: the key (0) and the offset (1), which it holds once
+static void BindRangeOperands(unique_ptr<Expression> &expr, const Expression &key, unique_ptr<Expression> &offset) {
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_REF) {
-		const bool is_order = expr->Cast<BoundReferenceExpression>().Index() == 0;
-		auto &operand = is_order ? order : *offset;
+		const bool is_key = expr->Cast<BoundReferenceExpression>().Index() == 0;
+		auto &operand = is_key ? key : *offset;
 		if (operand.GetReturnType() != expr->GetReturnType()) {
 			throw InternalException("RANGE frame operand of type %s was bound as %s",
 			                        operand.GetReturnType().ToString(), expr->GetReturnType().ToString());
 		}
-		expr = is_order ? order.Copy() : std::move(offset);
+		expr = is_key ? key.Copy() : std::move(offset);
 		return;
 	}
 	ExpressionIterator::EnumerateChildren(
-	    *expr, [&](unique_ptr<Expression> &child) { BindRangeOperands(child, order, offset); });
+	    *expr, [&](unique_ptr<Expression> &child) { BindRangeOperands(child, key, offset); });
 }
 
 void BoundWindowExpression::LowerRangeFrame() {
@@ -196,25 +196,28 @@ void BoundWindowExpression::LowerRangeFrame() {
 	}
 	D_ASSERT(orders.size() == 1);
 	auto &order = orders[0];
+	// the endpoints and the ordering key of the lowered frame are computed from one key
+	auto &key = range_key ? *range_key : *order.expression;
 	if (range_start) {
-		BindRangeOperands(range_start, *order.expression, start_expr);
+		BindRangeOperands(range_start, key, start_expr);
 		start_expr = std::move(range_start);
 	}
 	if (range_end) {
-		BindRangeOperands(range_end, *order.expression, end_expr);
+		BindRangeOperands(range_end, key, end_expr);
 		end_expr = std::move(range_end);
 	}
 	if (range_order) {
 		unique_ptr<Expression> no_offset;
-		BindRangeOperands(range_order, *order.expression, no_offset);
+		BindRangeOperands(range_order, key, no_offset);
 		order.expression = std::move(range_order);
-		if (order.stats) {
+		if (order.stats && !range_key) {
 			// the statistics are those of the key before the cast, which keeps NULL and nothing else of them
 			auto stats = BaseStatistics::CreateUnknown(order.expression->GetReturnType());
 			stats.CopyValidity(*order.stats);
 			order.stats = stats.ToUnique();
 		}
 	}
+	range_key.reset();
 }
 
 unique_ptr<Expression> BoundWindowExpression::Copy() const {
@@ -264,6 +267,7 @@ unique_ptr<Expression> BoundWindowExpression::Copy() const {
 	new_window->range_start = range_start ? range_start->Copy() : nullptr;
 	new_window->range_end = range_end ? range_end->Copy() : nullptr;
 	new_window->range_order = range_order ? range_order->Copy() : nullptr;
+	new_window->range_key = range_key ? range_key->Copy() : nullptr;
 	new_window->ignore_nulls = ignore_nulls;
 	new_window->distinct = distinct;
 
@@ -354,6 +358,7 @@ void BoundWindowExpression::Serialize(Serializer &serializer) const {
 		serializer.WritePropertyWithDefault(221, "range_start", range_start, unique_ptr<Expression>());
 		serializer.WritePropertyWithDefault(222, "range_end", range_end, unique_ptr<Expression>());
 		serializer.WritePropertyWithDefault(223, "range_order", range_order, unique_ptr<Expression>());
+		serializer.WritePropertyWithDefault(224, "range_key", range_key, unique_ptr<Expression>());
 	}
 }
 
@@ -435,6 +440,7 @@ unique_ptr<Expression> BoundWindowExpression::Deserialize(Deserializer &deserial
 	deserializer.ReadPropertyWithExplicitDefault(221, "range_start", result->range_start, unique_ptr<Expression>());
 	deserializer.ReadPropertyWithExplicitDefault(222, "range_end", result->range_end, unique_ptr<Expression>());
 	deserializer.ReadPropertyWithExplicitDefault(223, "range_order", result->range_order, unique_ptr<Expression>());
+	deserializer.ReadPropertyWithExplicitDefault(224, "range_key", result->range_key, unique_ptr<Expression>());
 	// a frame endpoint replaces the offset of a RANGE boundary, and it is an offset from the one ordering key
 	const auto unmatched = [](const unique_ptr<Expression> &endpoint, WindowBoundary boundary,
 	                          const unique_ptr<Expression> &offset) {

@@ -20,7 +20,8 @@ static bool IsOrderDependentBoundary(WindowBoundary boundary) {
 }
 
 //! Whether a boundary holds the frame endpoint of a RANGE offset in place of the offset: the frame was lowered for
-//! execution, or the plan was written before v2.1.0. The SQL offset cannot be read back from the endpoint
+//! execution or for a reader before v2.1.0, or the binder lowered it over a literal ordering key. The SQL offset
+//! cannot be read back from the endpoint
 static bool IsLoweredRangeOffset(WindowBoundary boundary, const unique_ptr<Expression> &endpoint) {
 	return BoundWindowExpression::IsRangeOffset(boundary) && !endpoint;
 }
@@ -78,8 +79,10 @@ BoundExpressionSQLExportState::ExportWindowFunction(const BoundWindowExpression 
 	for (auto &partition : expression.Partitions()) {
 		source_children.emplace_back(partition.get());
 	}
+	// the functions of a RANGE frame are selected for the key before a cast that only the ordering key shows
+	auto &range_key = expression.RangeKey();
 	for (auto &order : expression.OrderBy()) {
-		source_children.emplace_back(order.expression.get());
+		source_children.emplace_back(range_key ? range_key.get() : order.expression.get());
 	}
 	for (idx_t i = 0; i < expression.GetChildren().size(); i++) {
 		source_children.emplace_back(expression.GetChildren()[i].get());
@@ -120,12 +123,12 @@ BoundExpressionSQLExportState::ExportWindowFunction(const BoundWindowExpression 
 	}
 	for (auto &order : expression.OrderBy()) {
 		auto &child = children[ordinal++];
-		if (!needs_order && SQLExportHelpers::IsConstantOrderKey(*order.expression, *child)) {
+		auto &key = range_key ? *range_key : *order.expression;
+		if (!needs_order && SQLExportHelpers::IsConstantOrderKey(key, *child)) {
 			continue;
 		}
-		window->OrderByMutable().emplace_back(
-		    order.type, order.null_order,
-		    SQLExportHelpers::OrderExpression(order.expression->GetReturnType(), std::move(child)));
+		window->OrderByMutable().emplace_back(order.type, order.null_order,
+		                                      SQLExportHelpers::OrderExpression(key.GetReturnType(), std::move(child)));
 	}
 	auto &named_arguments = function.GetNamedArguments();
 	auto positional_count = function.GetPositionalArgumentCount();
