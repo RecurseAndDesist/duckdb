@@ -1,0 +1,81 @@
+# name: test/sql/collate/collate_pushed_filter_serialization.test
+# description: A pushed filter keeps the collation it was bound under when its plan is serialized
+# group: [collate]
+
+statement ok
+CREATE TABLE words(k INTEGER, c VARCHAR COLLATE nocase);
+
+statement ok
+INSERT INTO words VALUES (1, 'a'), (2, 'A'), (3, 'b'), (4, NULL), (5, 'B');
+
+# the function is pushed into the scan
+query II
+EXPLAIN SELECT k FROM words WHERE contains(c COLLATE "C", 'A') ORDER BY k;
+----
+physical_plan	<REGEX>:.*Filters: contains\(c, 'A'\).*
+
+foreach serializer false true
+
+statement ok
+SET debug_verify_serializer={serializer};
+
+query I
+SELECT k FROM words WHERE c COLLATE "C" LIKE '%A%' ORDER BY k;
+----
+2
+
+query I
+SELECT k FROM words WHERE contains(c COLLATE "C", 'A') ORDER BY k;
+----
+2
+
+query I
+SELECT k FROM words WHERE suffix(c COLLATE "C", 'b') ORDER BY k;
+----
+3
+
+query I
+SELECT k FROM words WHERE instr(c COLLATE "C", 'B') > 0 ORDER BY k;
+----
+5
+
+# two filters on one column, bound under different collations
+query I
+SELECT k FROM words WHERE contains(c COLLATE "C", 'A') AND contains(c, 'a') ORDER BY k;
+----
+2
+
+query I
+SELECT k FROM words WHERE contains(c, 'A') AND contains(c COLLATE "C", 'a') ORDER BY k;
+----
+1
+
+query I
+SELECT k FROM words WHERE contains(c COLLATE "C", 'A') OR contains(c, 'b') ORDER BY k;
+----
+2
+3
+5
+
+# the declared collation still applies
+query I
+SELECT k FROM words WHERE contains(c, 'A') ORDER BY k;
+----
+1
+2
+
+query I
+SELECT k FROM words WHERE c = 'A' ORDER BY k;
+----
+1
+2
+
+query I
+SELECT k FROM words WHERE c COLLATE "C" = 'A' ORDER BY k;
+----
+2
+
+endloop
+
+statement ok
+RESET debug_verify_serializer;

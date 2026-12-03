@@ -43,13 +43,26 @@ FilterPropagateResult StatisticsPropagator::PropagateTableFilter(ColumnBinding s
 	// Save original expression for stats update (HandleFilter may modify filter_expr)
 	auto original_expr = expr_filter.expr->Copy();
 
-	auto column_ref = make_uniq<BoundColumnRefExpression>(column_alias, stats.GetType(), stats_binding);
-	auto filter_expr = expr_filter.ToExpression(*column_ref);
+	// A filter can be bound under another collation than its column declares (c COLLATE "C"), and one filter can hold
+	// references bound under different collations. Every reference keeps the collation it was bound under: a function
+	// without a serialize callback is bound again from the types of its arguments when the plan is deserialized.
+	auto reference_type = [&](const Expression &reference) {
+		// type equality ignores collations, any other type than the column's is replaced by the column's as before
+		return reference.GetReturnType() == stats.GetType() ? reference.GetReturnType() : stats.GetType();
+	};
+	D_ASSERT(expr_filter.column_indexes.empty());
+	auto filter_expr = expr_filter.expr->Copy();
+	ExpressionIterator::VisitExpressionMutable<BoundReferenceExpression>(
+	    filter_expr, [&](BoundReferenceExpression &reference, unique_ptr<Expression> &child) {
+		    child = make_uniq<BoundColumnRefExpression>(column_alias, reference_type(reference), stats_binding);
+	    });
 	auto propagate_result = HandleFilter(filter_expr);
-	auto colref = make_uniq<BoundReferenceExpression>(column_alias, stats.GetType(), physical_index);
 
 	// replace BoundColumnRefs with BoundRefs
-	ExpressionFilter::ReplaceExpressionRecursive(filter_expr, *colref, ExpressionType::BOUND_COLUMN_REF);
+	ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(
+	    filter_expr, [&](BoundColumnRefExpression &reference, unique_ptr<Expression> &child) {
+		    child = make_uniq<BoundReferenceExpression>(column_alias, reference_type(reference), physical_index);
+	    });
 	expr_filter.expr = std::move(filter_expr);
 
 	if (propagate_result != FilterPropagateResult::NO_PRUNING_POSSIBLE) {

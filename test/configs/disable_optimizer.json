@@ -23,6 +23,12 @@
       ]
     },
     {
+      "reason": "Checks that the optimizer pushes a function over a re-collated column into the scan.",
+      "paths": [
+        "test/sql/collate/collate_pushed_filter_serialization.test"
+      ]
+    },
+    {
       "reason": "Checks MARK conversion plan shapes and its optimizer gate.",
       "paths": [
         "test/optimizer/mark_join_simplifier.test",
