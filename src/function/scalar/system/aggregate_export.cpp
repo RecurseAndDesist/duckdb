@@ -797,6 +797,12 @@ unique_ptr<FunctionData> BindToAggregateState(INPUT &input) {
 		ParseConstantParameters(constants_val, argument_types.size(), constant_parameters);
 	}
 	for (auto &entry : constant_parameters) {
+		if (entry.second.type().id() == LogicalTypeId::VARIANT) {
+			// a VARIANT holds the constant under the type the aggregate was bound with, which is how StateToSQL writes
+			// the constants of a state type - keep that type, as ParseStateParameters does
+			entry.second = VariantValue::GetValue(entry.second);
+			continue;
+		}
 		// cast each constant to the argument type declared in the signature
 		entry.second = entry.second.CastAs(context, argument_types[entry.first]);
 	}

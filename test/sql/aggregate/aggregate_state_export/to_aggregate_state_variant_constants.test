@@ -1,0 +1,76 @@
+# name: test/sql/aggregate/aggregate_state_export/to_aggregate_state_variant_constants.test
+# description: to_aggregate_state keeps the type of a constant parameter that is given as a VARIANT
+# group: [aggregate_state_export]
+
+statement ok
+CREATE TABLE numbers AS SELECT i, i % 5 AS g FROM range(40) r(i);
+
+# the fraction is a DECIMAL(17,16): the state of the same fraction as a DOUBLE finalizes to another quantile
+statement ok
+CREATE TABLE states AS SELECT g, quantile_disc(i, 0.5000000000000001) EXPORT_STATE AS st FROM numbers GROUP BY g;
+
+query II
+SELECT g, finalize(st) FROM states ORDER BY g;
+----
+0	20
+1	21
+2	22
+3	23
+4	24
+
+# a VARIANT holds the constant under its own type
+query II
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, 0.5000000000000001::VARIANT])) FROM states ORDER BY g;
+----
+0	20
+1	21
+2	22
+3	23
+4	24
+
+query II
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, 0.5000000000000001::DOUBLE::VARIANT])) FROM states ORDER BY g;
+----
+0	15
+1	16
+2	17
+3	18
+4	19
+
+# any other constant is cast to the argument type of the signature
+query II
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, 0.5000000000000001])) FROM states ORDER BY g;
+----
+0	15
+1	16
+2	17
+3	18
+4	19
+
+# a UNION ALL takes the state type of its left side: the bytes of the right side are read as that state
+query II
+SELECT g, finalize(st)
+FROM (SELECT NULL::BIGINT AS g, to_aggregate_state(NULL::BIGINT[], 'quantile_disc', [get_type(NULL::BIGINT), get_type(NULL::DOUBLE)], [NULL::VARIANT, 0.5000000000000001::VARIANT]) AS st WHERE false
+      UNION ALL
+      SELECT g, st FROM states)
+ORDER BY g;
+----
+0	20
+1	21
+2	22
+3	23
+4	24
+
+# a constant of the argument type is the same with and without a VARIANT
+query II
+SELECT finalize(to_aggregate_state(string_agg(s, '-') EXPORT_STATE, 'string_agg', ['VARCHAR', 'VARCHAR'], [NULL, '-'::VARIANT])),
+       finalize(to_aggregate_state(string_agg(s, '-') EXPORT_STATE, 'string_agg', ['VARCHAR', 'VARCHAR'], [NULL, '-']))
+FROM (VALUES ('a'), ('a'), ('a')) strings(s);
+----
+a-a-a	a-a-a
+
+# a VARIANT that is NULL leaves the argument unbound
+query I
+SELECT finalize(to_aggregate_state(sum(i) EXPORT_STATE, 'sum', ['BIGINT'], [NULL::VARIANT])) FROM numbers;
+----
+780
