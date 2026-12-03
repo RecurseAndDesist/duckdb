@@ -11,7 +11,6 @@
 #include "duckdb/parser/expression/window_expression.hpp"
 #include "duckdb/function/function.hpp"
 #include "duckdb/planner/expression.hpp"
-#include "duckdb/planner/expression/window_range_info.hpp"
 #include "duckdb/parser/parsed_expression.hpp"
 #include "duckdb/planner/bound_result_modifier.hpp"
 
@@ -141,18 +140,6 @@ public:
 	}
 	//! Replaces the offsets of a RANGE frame by the frame endpoints, and casts the ordering key to their type
 	void LowerRangeFrame();
-	const LogicalType &SQLRangeOrderType() const {
-		return sql_range_order_type;
-	}
-	const unique_ptr<WindowRangeBoundary> &SQLRangeStartBoundary() const {
-		return sql_range_start_boundary;
-	}
-	const unique_ptr<WindowRangeBoundary> &SQLRangeEndBoundary() const {
-		return sql_range_end_boundary;
-	}
-	const vector<WindowRangeCast> &SQLRangeOrderCasts() const {
-		return sql_range_order_casts;
-	}
 	const vector<BoundOrderByNode> &ArgOrders() const {
 		return arg_orders;
 	}
@@ -239,13 +226,6 @@ private:
 	unique_ptr<Expression> range_end;
 	//! The cast of the ordering key (0) to the frame type, if it has another type
 	unique_ptr<Expression> range_order;
-
-	//! The records of a lowered RANGE frame that a plan written before v2.1.0 holds: the SQL exporter matches the
-	//! endpoints against them
-	LogicalType sql_range_order_type = LogicalType::INVALID;
-	unique_ptr<WindowRangeBoundary> sql_range_start_boundary;
-	unique_ptr<WindowRangeBoundary> sql_range_end_boundary;
-	vector<WindowRangeCast> sql_range_order_casts;
 
 	//! The set of argument ordering clauses
 	//! These are distinct from the frame ordering clauses e.g., the "x" in

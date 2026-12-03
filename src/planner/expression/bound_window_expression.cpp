@@ -258,12 +258,6 @@ unique_ptr<Expression> BoundWindowExpression::Copy() const {
 	new_window->range_start = range_start ? range_start->Copy() : nullptr;
 	new_window->range_end = range_end ? range_end->Copy() : nullptr;
 	new_window->range_order = range_order ? range_order->Copy() : nullptr;
-	new_window->sql_range_order_type = sql_range_order_type;
-	new_window->sql_range_start_boundary =
-	    sql_range_start_boundary ? make_uniq<WindowRangeBoundary>(*sql_range_start_boundary) : nullptr;
-	new_window->sql_range_end_boundary =
-	    sql_range_end_boundary ? make_uniq<WindowRangeBoundary>(*sql_range_end_boundary) : nullptr;
-	new_window->sql_range_order_casts = sql_range_order_casts;
 	new_window->ignore_nulls = ignore_nulls;
 	new_window->distinct = distinct;
 
@@ -349,17 +343,36 @@ void BoundWindowExpression::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(212, "exclude_clause", exclude_clause);
 	serializer.WriteProperty(213, "distinct", distinct);
 	serializer.WriteProperty(214, "arg_orders", arg_orders);
-	serializer.WritePropertyWithDefault<LogicalType>(217, "sql_range_order_type", sql_range_order_type,
-	                                                 LogicalType::INVALID);
-	serializer.WritePropertyWithDefault(218, "sql_range_start_boundary", sql_range_start_boundary,
-	                                    unique_ptr<WindowRangeBoundary>());
-	serializer.WritePropertyWithDefault(219, "sql_range_end_boundary", sql_range_end_boundary,
-	                                    unique_ptr<WindowRangeBoundary>());
-	serializer.WritePropertyWithDefault<vector<WindowRangeCast>>(220, "sql_range_order_casts", sql_range_order_casts);
 	serializer.WritePropertyWithDefault(221, "range_start", range_start, unique_ptr<Expression>());
 	serializer.WritePropertyWithDefault(222, "range_end", range_end, unique_ptr<Expression>());
 	serializer.WritePropertyWithDefault(223, "range_order", range_order, unique_ptr<Expression>());
 }
+
+//! The RANGE frame records v2.0 wrote next to the lowered frame. They are read and dropped
+struct DeletedWindowRangeCast {
+	static DeletedWindowRangeCast Deserialize(Deserializer &deserializer) {
+		deserializer.ReadDeletedProperty<LogicalType>(100, "source_type");
+		deserializer.ReadDeletedProperty<LogicalType>(101, "target_type");
+		deserializer.ReadDeletedProperty<bool>(102, "try_cast");
+		deserializer.ReadDeletedProperty<bool>(103, "default_cast");
+		return DeletedWindowRangeCast();
+	}
+};
+
+struct DeletedWindowRangeBoundary {
+	static unique_ptr<DeletedWindowRangeBoundary> Deserialize(Deserializer &deserializer) {
+		deserializer.ReadDeletedProperty<QualifiedName>(100, "function_name");
+		deserializer.ReadDeletedProperty<vector<LogicalType>>(101, "arguments");
+		deserializer.ReadDeletedProperty<LogicalType>(102, "return_type");
+		deserializer.ReadDeletedProperty<LogicalType>(103, "order_type");
+		deserializer.ReadDeletedProperty<LogicalType>(104, "offset_type");
+		deserializer.ReadDeletedProperty<vector<DeletedWindowRangeCast>>(105, "order_casts");
+		deserializer.ReadDeletedProperty<vector<DeletedWindowRangeCast>>(106, "result_casts");
+		deserializer.ReadDeletedProperty<WindowBoundary>(107, "boundary");
+		deserializer.ReadDeletedProperty<OrderType>(108, "direction");
+		return make_uniq<DeletedWindowRangeBoundary>();
+	}
+};
 
 unique_ptr<Expression> BoundWindowExpression::Deserialize(Deserializer &deserializer) {
 	auto expression_type = deserializer.Get<ExpressionType>();
@@ -406,14 +419,10 @@ unique_ptr<Expression> BoundWindowExpression::Deserialize(Deserializer &deserial
 	deserializer.ReadPropertyWithExplicitDefault(214, "arg_orders", result->arg_orders, vector<BoundOrderByNode>());
 	deserializer.ReadDeletedProperty<unique_ptr<ParsedExpression>>(215, "sql_range_start");
 	deserializer.ReadDeletedProperty<unique_ptr<ParsedExpression>>(216, "sql_range_end");
-	deserializer.ReadPropertyWithExplicitDefault<LogicalType>(217, "sql_range_order_type", result->sql_range_order_type,
-	                                                          LogicalType::INVALID);
-	deserializer.ReadPropertyWithExplicitDefault(218, "sql_range_start_boundary", result->sql_range_start_boundary,
-	                                             unique_ptr<WindowRangeBoundary>());
-	deserializer.ReadPropertyWithExplicitDefault(219, "sql_range_end_boundary", result->sql_range_end_boundary,
-	                                             unique_ptr<WindowRangeBoundary>());
-	deserializer.ReadPropertyWithExplicitDefault<vector<WindowRangeCast>>(220, "sql_range_order_casts",
-	                                                                      result->sql_range_order_casts, {});
+	deserializer.ReadDeletedProperty<LogicalType>(217, "sql_range_order_type");
+	deserializer.ReadDeletedProperty<unique_ptr<DeletedWindowRangeBoundary>>(218, "sql_range_start_boundary");
+	deserializer.ReadDeletedProperty<unique_ptr<DeletedWindowRangeBoundary>>(219, "sql_range_end_boundary");
+	deserializer.ReadDeletedProperty<vector<DeletedWindowRangeCast>>(220, "sql_range_order_casts");
 	deserializer.ReadPropertyWithExplicitDefault(221, "range_start", result->range_start, unique_ptr<Expression>());
 	deserializer.ReadPropertyWithExplicitDefault(222, "range_end", result->range_end, unique_ptr<Expression>());
 	deserializer.ReadPropertyWithExplicitDefault(223, "range_order", result->range_order, unique_ptr<Expression>());
