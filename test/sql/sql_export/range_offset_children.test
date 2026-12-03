@@ -1092,3 +1092,23 @@ SELECT count(*) OVER (ORDER BY random() RANGE BETWEEN 0 PRECEDING AND 0 FOLLOWIN
 1
 1
 1
+
+# a volatile key of another type than its frame: the lowered frame orders by the key cast to TIMESTAMP, and its
+# endpoint takes the DATE. The key is hoisted below that cast, where both find it
+query I
+SELECT count(*) OVER (ORDER BY DATE '2024-01-01' + CAST(i * 1000 + random() * 100 AS INTEGER) RANGE BETWEEN INTERVAL 0 DAY PRECEDING AND INTERVAL 0 DAY FOLLOWING) FROM range(5) r(i)
+----
+1
+1
+1
+1
+1
+
+query I
+SELECT count(*) OVER (ORDER BY CAST(i * 10 + random() * 5 AS TINYINT) RANGE BETWEEN 0::BIGINT PRECEDING AND 0::DOUBLE FOLLOWING) FROM range(5) r(i)
+----
+1
+1
+1
+1
+1

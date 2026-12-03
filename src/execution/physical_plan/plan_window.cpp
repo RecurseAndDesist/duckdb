@@ -6,6 +6,7 @@
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/function/window_function.hpp"
 #include "duckdb/optimizer/apply_functional_dependencies.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression_binder/base_select_binder.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -221,6 +222,37 @@ bool ReplaceKey(unique_ptr<Expression> &expr, const Expression &key, const Expre
 	return replaced;
 }
 
+bool HoldsKey(const Expression &expr, const Expression &key) {
+	if (expr.Equals(key)) {
+		return true;
+	}
+	bool holds = false;
+	ExpressionIterator::EnumerateChildren(expr,
+	                                      [&](const Expression &child) { holds = holds || HoldsKey(child, key); });
+	return holds;
+}
+
+//	The endpoints of a lowered RANGE frame are offsets from a copy of the ordering key, which their functions take
+//	in a type of their own (DATE - INTERVAL). The ordering key is that key cast to the frame type (TIMESTAMP),
+//	so the key the endpoints share with it can lie below its casts.
+unique_ptr<Expression> &LoweredRangeKey(BoundWindowExpression &wexpr, unique_ptr<Expression> &order) {
+	if (!order->IsVolatile()) {
+		return order;
+	}
+	const auto holds_key = [&](WindowBoundary boundary, const unique_ptr<Expression> &expr, const Expression &key) {
+		return !BoundWindowExpression::IsRangeOffset(boundary) || HoldsKey(*expr, key);
+	};
+	reference<unique_ptr<Expression>> key(order);
+	while (!holds_key(wexpr.WindowStart(), wexpr.StartExpr(), *key.get()) ||
+	       !holds_key(wexpr.WindowEnd(), wexpr.EndExpr(), *key.get())) {
+		if (!BoundCastExpression::IsCast(*key.get())) {
+			return order;
+		}
+		key = BoundCastExpression::ChildMutable(key.get()->Cast<BoundFunctionExpression>());
+	}
+	return key.get();
+}
+
 //	The endpoints of a lowered RANGE frame are offsets from a copy of the ordering key
 void ReplaceRangeKey(const WindowBoundary boundary, unique_ptr<Expression> &expr, const Expression &key,
                      const Expression &ref) {
@@ -265,13 +297,13 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalWindow &op) {
 			HoistVolatileKey(partition, input_width, hoisted);
 		}
 		for (auto &order : wexpr.OrderByMutable()) {
-			if (!HoistVolatileKey(order.expression, input_width, hoisted) || wexpr.HasRangeOffsets()) {
+			//	A frame that arrives lowered (a plan written before v2.1.0) holds copies of the key in its endpoints
+			auto &key = wexpr.HasRangeOffsets() ? order.expression : LoweredRangeKey(wexpr, order.expression);
+			if (!HoistVolatileKey(key, input_width, hoisted) || wexpr.HasRangeOffsets()) {
 				continue;
 			}
-			//	A frame that arrives lowered (a plan written before v2.1.0) holds copies of the key in its endpoints
-			const auto &key = *hoisted.back();
-			ReplaceRangeKey(wexpr.WindowStart(), wexpr.StartExprMutable(), key, *order.expression);
-			ReplaceRangeKey(wexpr.WindowEnd(), wexpr.EndExprMutable(), key, *order.expression);
+			ReplaceRangeKey(wexpr.WindowStart(), wexpr.StartExprMutable(), *hoisted.back(), *key);
+			ReplaceRangeKey(wexpr.WindowEnd(), wexpr.EndExprMutable(), *hoisted.back(), *key);
 		}
 		for (auto &order : wexpr.ArgOrdersMutable()) {
 			HoistVolatileKey(order.expression, input_width, hoisted);
