@@ -465,6 +465,9 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 	// a DATE key in a TIMESTAMP frame, whose endpoint takes the DATE
 	const string date_key = "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) "
 	                        "FROM (VALUES (DATE '2024-02-28'),(DATE '2024-02-29')) t(x)";
+	// an INTEGER key in an INTEGER frame: no cast
+	const string no_cast = "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING) "
+	                       "FROM (VALUES (1),(2)) t(x)";
 	struct Defect {
 		string name;
 		string query;
@@ -572,6 +575,10 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 		                             window.OrderByMutable()[0].expression = window.RangeKey()->Copy();
 	                             }});
 	defects.emplace_back(
+	    Defect {"the key before the cast of a frame without a cast", no_cast, [](BoundWindowExpression &window) {
+		            window.RangeKeyMutable() = window.OrderBy()[0].expression->Copy();
+	            }});
+	defects.emplace_back(
 	    Defect {"the key before the cast of a lowered frame", with_key, [](BoundWindowExpression &window) {
 		            auto key = window.RangeKey()->Copy();
 		            window.LowerRangeFrame();
@@ -608,7 +615,7 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 		return BinaryDeserializer::Deserialize<LogicalOperator>(stream, context, parameters);
 	};
 	// the windows the binder builds are read, as they are and lowered
-	for (auto &query : {held_back, with_key, double_key, date_key}) {
+	for (auto &query : {held_back, with_key, double_key, date_key, no_cast}) {
 		for (auto lowered : {false, true}) {
 			CAPTURE(query, lowered);
 			auto plan = OptimizeLogicalPlanExportQuery(connection, query);
@@ -616,8 +623,8 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 			REQUIRE(op);
 			auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
 			REQUIRE(window.HasRangeOffsets());
-			REQUIRE((window.RangeKey() != nullptr) == (query != held_back));
-			REQUIRE(window.RangeOrder());
+			REQUIRE((window.RangeKey() != nullptr) == (query != held_back && query != no_cast));
+			REQUIRE((window.RangeOrder() != nullptr) == (query != no_cast));
 			if (lowered) {
 				window.LowerRangeFrame();
 			}
@@ -672,6 +679,21 @@ TEST_CASE("The endpoints of a RANGE frame count for what the window is and are c
 	REQUIRE(Expression::Equals(window.StartExpr(), other.StartExpr()));
 	REQUIRE(window.OrderBy()[0].Equals(other.OrderBy()[0]));
 	REQUIRE(!window.Equals(other));
+
+	// one key before the cast to the DOUBLE frame, and another under the same ordering key
+	auto key_plan = OptimizeLogicalPlanExportQuery(
+	    connection, "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) "
+	                "FROM (VALUES (1::BIGINT),(2)) t(x)");
+	auto key_op = FindLogicalPlanExportOperator(*key_plan, LogicalOperatorType::LOGICAL_WINDOW);
+	REQUIRE(key_op);
+	auto &key_window = key_op->expressions[0]->Cast<BoundWindowExpression>();
+	REQUIRE(key_window.RangeKey());
+	auto key_copy = key_window.Copy();
+	REQUIRE(key_window.Equals(*key_copy));
+	auto &other_key = key_copy->Cast<BoundWindowExpression>();
+	other_key.RangeKeyMutable() = make_uniq<BoundConstantExpression>(Value::BIGINT(1));
+	REQUIRE(key_window.OrderBy()[0].Equals(other_key.OrderBy()[0]));
+	REQUIRE(!key_window.Equals(other_key));
 
 	// a volatile endpoint
 	auto volatile_plan = OptimizeLogicalPlanExportQuery(connection, "SELECT (random() * 10)::INTEGER FROM range(2)");
