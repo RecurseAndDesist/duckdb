@@ -81,7 +81,14 @@ ClientContext &Optimizer::GetContext() {
 }
 
 bool Optimizer::OptimizerDisabled(OptimizerType type) {
+	if (disabled_optimizers.find(type) != disabled_optimizers.end()) {
+		return true;
+	}
 	return OptimizerDisabled(context, type);
+}
+
+void Optimizer::DisableOptimizer(OptimizerType type) {
+	disabled_optimizers.insert(type);
 }
 
 bool Optimizer::OptimizerDisabled(ClientContext &context_p, OptimizerType type) {

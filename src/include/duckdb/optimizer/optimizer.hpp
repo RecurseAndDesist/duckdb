@@ -12,6 +12,7 @@
 #include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/common/enums/optimizer_type.hpp"
+#include "duckdb/common/set.hpp"
 
 #include <functional>
 
@@ -34,6 +35,8 @@ public:
 	//! Whether the specific optimizer is disabled
 	bool OptimizerDisabled(OptimizerType type);
 	static bool OptimizerDisabled(ClientContext &context, OptimizerType type);
+	//! Disable an optimizer for this Optimizer only, in addition to the disabled_optimizers setting
+	void DisableOptimizer(OptimizerType type);
 
 	//! Pre-binder statement-level optimization pass
 	void OptimizeStatement(unique_ptr<SQLStatement> &statement);
@@ -62,6 +65,8 @@ public:
 
 private:
 	unique_ptr<LogicalOperator> plan;
+	//! The optimizers disabled for this Optimizer only (DisableOptimizer)
+	set<OptimizerType> disabled_optimizers;
 
 private:
 	unique_ptr<Expression> BindScalarFunction(const Identifier &name, vector<unique_ptr<Expression>> children,
