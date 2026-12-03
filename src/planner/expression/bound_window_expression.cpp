@@ -21,25 +21,33 @@ BoundWindowExpression::BoundWindowExpression(LogicalType return_type, unique_ptr
       distinct(false) {
 }
 
+//! Whether one of the expressions the window holds apart from its children satisfies the predicate: the frame
+//! endpoints of a RANGE frame and the cast of its key run with the window
+template <class PREDICATE>
+static bool AnyRangeExpression(const BoundWindowExpression &window, PREDICATE predicate) {
+	for (auto &expr : {&window.RangeStart(), &window.RangeEnd(), &window.RangeOrder()}) {
+		if (*expr && predicate(**expr)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 bool BoundWindowExpression::IsVolatile() const {
 	auto stability = aggregate ? aggregate->GetStability() : window->GetStability();
-	return stability == FunctionStability::VOLATILE || Expression::IsVolatile();
+	return stability == FunctionStability::VOLATILE || Expression::IsVolatile() ||
+	       AnyRangeExpression(*this, [](const Expression &expr) { return expr.IsVolatile(); });
 }
 
 bool BoundWindowExpression::IsConsistent() const {
-	// the endpoint arithmetic of a RANGE frame runs with the window: its casts and functions count as its children do
-	return Expression::IsConsistent() && (!range_start || range_start->IsConsistent()) &&
-	       (!range_end || range_end->IsConsistent()) && (!range_order || range_order->IsConsistent());
+	return Expression::IsConsistent() &&
+	       !AnyRangeExpression(*this, [](const Expression &expr) { return !expr.IsConsistent(); });
 }
 
 bool BoundWindowExpression::CanThrow() const {
 	auto errors = aggregate ? aggregate->GetErrorMode() : window->GetErrorMode();
-	if (errors == FunctionErrors::CAN_THROW_RUNTIME_ERROR || Expression::CanThrow()) {
-		return true;
-	}
-	// the endpoint arithmetic of a RANGE frame runs with the window
-	return (range_start && range_start->CanThrow()) || (range_end && range_end->CanThrow()) ||
-	       (range_order && range_order->CanThrow());
+	return errors == FunctionErrors::CAN_THROW_RUNTIME_ERROR || Expression::CanThrow() ||
+	       AnyRangeExpression(*this, [](const Expression &expr) { return expr.CanThrow(); });
 }
 
 string BoundWindowExpression::ToString() const {

@@ -20,6 +20,7 @@
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
+#include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
@@ -636,6 +637,95 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 		REQUIRE_THROWS_WITH(
 		    read(*plan), Catch::Matchers::Contains("Window RANGE frame endpoints do not match the frame boundaries"));
 	}
+	connection.Rollback();
+}
+
+TEST_CASE("The endpoints of a RANGE frame count for what the window is and are compared",
+          "[sql_export][logical_plan_sql_export][window_sql_export]") {
+	// SQL cannot reach these: no + or - in the tree is volatile or inconsistent, no rule asks a window with boundary
+	// expressions whether it can throw, and no rule compares two windows of one operator that differ only in their
+	// endpoints. The members are Expression overrides and are read through that interface
+	DuckDB db(nullptr);
+	Connection connection(db);
+	connection.BeginTransaction();
+	const string query = "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) "
+	                     "FROM (VALUES (1),(2)) t(x)";
+	auto plan = OptimizeLogicalPlanExportQuery(connection, query);
+	auto op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
+	REQUIRE(op);
+	auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
+	// the children are a column and two constants. The endpoint arithmetic is checked for overflow
+	REQUIRE(!window.OrderBy()[0].expression->CanThrow());
+	REQUIRE(!window.StartExpr()->CanThrow());
+	REQUIRE(!window.EndExpr()->CanThrow());
+	REQUIRE(window.RangeStart()->CanThrow());
+	REQUIRE(window.CanThrow());
+	REQUIRE(!window.IsVolatile());
+	REQUIRE(window.IsConsistent());
+
+	// x - 1 and x + 1 over the same children
+	auto copy = window.Copy();
+	REQUIRE(window.Equals(*copy));
+	auto &other = copy->Cast<BoundWindowExpression>();
+	REQUIRE(!Expression::Equals(window.RangeStart(), window.RangeEnd()));
+	other.RangeStartMutable() = window.RangeEnd()->Copy();
+	REQUIRE(Expression::Equals(window.StartExpr(), other.StartExpr()));
+	REQUIRE(window.OrderBy()[0].Equals(other.OrderBy()[0]));
+	REQUIRE(!window.Equals(other));
+
+	// a volatile endpoint
+	auto volatile_plan = OptimizeLogicalPlanExportQuery(connection, "SELECT (random() * 10)::INTEGER FROM range(2)");
+	auto projection = FindLogicalPlanExportOperator(*volatile_plan, LogicalOperatorType::LOGICAL_PROJECTION);
+	REQUIRE(projection);
+	REQUIRE(projection->expressions[0]->IsVolatile());
+	REQUIRE(projection->expressions[0]->GetReturnType() == window.RangeEnd()->GetReturnType());
+	other.RangeEndMutable() = projection->expressions[0]->Copy();
+	REQUIRE(other.IsVolatile());
+	REQUIRE(!other.IsConsistent());
+	connection.Rollback();
+}
+
+TEST_CASE("Lowering a RANGE frame keeps the statistics that describe its ordering key",
+          "[sql_export][logical_plan_sql_export][window_sql_export]") {
+	// SQL cannot reach these: the statistics of an ordering key are read by the sort layout, which takes only whether
+	// the key can be NULL. Statistics of another type than their expression are a defect all the same
+	DuckDB db(nullptr);
+	Connection connection(db);
+	REQUIRE_NO_FAIL(
+	    connection.Query("CREATE TABLE range_stats AS SELECT i::INTEGER AS x, i::BIGINT AS b FROM range(10) r(i)"));
+	connection.BeginTransaction();
+	// the cast of the INTEGER key is held back: the statistics of the key do not describe the BIGINT
+	auto plan = OptimizeLogicalPlanExportQuery(connection, "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING "
+	                                                       "AND 2::BIGINT FOLLOWING) FROM range_stats");
+	auto op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
+	REQUIRE(op);
+	auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
+	auto &order = window.OrderByMutable()[0];
+	REQUIRE(order.stats);
+	REQUIRE(order.stats->GetType() == LogicalType::INTEGER);
+	REQUIRE(NumericStats::HasMinMax(*order.stats));
+	const auto can_have_null = order.stats->CanHaveNull();
+	window.LowerRangeFrame();
+	REQUIRE(order.expression->GetReturnType() == LogicalType::BIGINT);
+	REQUIRE(order.stats->GetType() == LogicalType::BIGINT);
+	REQUIRE(!NumericStats::HasMinMax(*order.stats));
+	REQUIRE(order.stats->CanHaveNull() == can_have_null);
+
+	// the window orders by the cast key, whose statistics stay those of the lowered key
+	plan = OptimizeLogicalPlanExportQuery(connection, "SELECT count(*) OVER (ORDER BY b RANGE BETWEEN 1 PRECEDING AND "
+	                                                  "2::DOUBLE FOLLOWING) FROM range_stats");
+	op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
+	REQUIRE(op);
+	auto &cast_window = op->expressions[0]->Cast<BoundWindowExpression>();
+	auto &cast_order = cast_window.OrderByMutable()[0];
+	REQUIRE(cast_window.RangeKey());
+	REQUIRE(cast_order.stats);
+	REQUIRE(cast_order.stats->GetType() == LogicalType::DOUBLE);
+	REQUIRE(NumericStats::HasMinMax(*cast_order.stats));
+	cast_window.LowerRangeFrame();
+	REQUIRE(cast_order.expression->GetReturnType() == LogicalType::DOUBLE);
+	REQUIRE(cast_order.stats->GetType() == LogicalType::DOUBLE);
+	REQUIRE(NumericStats::HasMinMax(*cast_order.stats));
 	connection.Rollback();
 }
 
