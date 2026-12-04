@@ -1,0 +1,316 @@
+# name: test/sql/window/test_window_range_frame_cast_rules.test
+# description: Window fusion and top-N window elimination read the ordering key of the lowered RANGE frame
+# group: [window]
+
+# the calls of a sequence are counted
+statement ok
+SET threads=1
+
+statement ok
+CREATE TABLE keys_integer(k INTEGER PRIMARY KEY, x DOUBLE, f FLOAT)
+
+statement ok
+CREATE TABLE keys_bigint(k BIGINT PRIMARY KEY, x DOUBLE, f FLOAT)
+
+statement ok
+CREATE TABLE keys_smallint(k SMALLINT PRIMARY KEY, x DOUBLE, f FLOAT)
+
+statement ok
+CREATE TABLE keys_float(k FLOAT PRIMARY KEY, x DOUBLE, f FLOAT)
+
+statement ok
+CREATE TABLE keys_hugeint(k HUGEINT PRIMARY KEY, x DOUBLE, f FLOAT)
+
+foreach keys keys_integer keys_bigint keys_smallint keys_float keys_hugeint
+
+statement ok
+INSERT INTO {keys} SELECT i, i, i FROM range(3000) r(i)
+
+endloop
+
+# The window operator sorts a RANGE frame by the cast of its key to the frame type and computes the frame boundaries
+# for every row it reads. A window may hold that cast back from its ordering key until the frame is lowered. The two
+# rules decide over the cast key all the same, so the rows the window reads, and with them the calls of a volatile
+# offset and the errors of the frame arithmetic, do not depend on where the window holds the cast.
+
+# rank() and dense_rank(): window fusion limits the window if the ordering key is a unique column. The frame of the
+# BIGINT key over the BIGINT offset has no cast and is limited to its first row. The frames of the INTEGER and the
+# SMALLINT key are sorted by CAST(k AS BIGINT), which is no column: the window reads every row
+foreach function rank dense_rank
+
+statement ok
+CREATE OR REPLACE SEQUENCE frame_seq START 1
+
+query I
+SELECT count(*) FROM (SELECT {function}() OVER (ORDER BY k RANGE BETWEEN nextval('frame_seq') PRECEDING AND CURRENT ROW) AS r FROM keys_bigint) WHERE r = 1
+----
+1
+
+query I
+SELECT nextval('frame_seq') - 1
+----
+1
+
+statement ok
+CREATE OR REPLACE SEQUENCE frame_seq START 1
+
+query I
+SELECT count(*) FROM (SELECT {function}() OVER (ORDER BY k RANGE BETWEEN nextval('frame_seq') PRECEDING AND CURRENT ROW) AS r FROM keys_integer) WHERE r = 1
+----
+1
+
+query I
+SELECT nextval('frame_seq') - 1
+----
+3000
+
+statement ok
+CREATE OR REPLACE SEQUENCE frame_seq START 1
+
+query I
+SELECT count(*) FROM (SELECT {function}() OVER (ORDER BY k DESC RANGE BETWEEN UNBOUNDED PRECEDING AND nextval('frame_seq') FOLLOWING) AS r FROM keys_smallint) WHERE r <= 3
+----
+3
+
+query I
+SELECT nextval('frame_seq') - 1
+----
+3000
+
+endloop
+
+# row_number(): top-N window elimination replaces the window by an aggregate over the cast key, for a key of a numeric
+# physical type. The BIGINT frame of the INTEGER key is one, and no boundary is computed
+statement ok
+CREATE OR REPLACE SEQUENCE frame_seq START 1
+
+query I
+SELECT count(*) FROM (SELECT row_number() OVER (ORDER BY k RANGE BETWEEN nextval('frame_seq') PRECEDING AND CURRENT ROW) AS r FROM keys_integer) WHERE r = 1
+----
+1
+
+query I
+SELECT k FROM (SELECT k, row_number() OVER (ORDER BY k RANGE BETWEEN nextval('frame_seq') PRECEDING AND CURRENT ROW) AS r FROM keys_integer) WHERE r <= 3 ORDER BY k
+----
+0
+1
+2
+
+query I
+SELECT nextval('frame_seq') - 1
+----
+0
+
+# The frame of the HUGEINT key over a DECIMAL(18,2) offset is DECIMAL(41,2), which is not of a numeric physical type,
+# although the key is: the rule leaves the window to window fusion, which limits it to one row
+statement ok
+CREATE OR REPLACE SEQUENCE frame_seq START 1
+
+query I
+SELECT count(*) FROM (SELECT row_number() OVER (ORDER BY k RANGE BETWEEN nextval('frame_seq')::DECIMAL(18,2) PRECEDING AND CURRENT ROW) AS r FROM keys_hugeint) WHERE r = 1
+----
+1
+
+query I
+SELECT nextval('frame_seq') - 1
+----
+1
+
+# The aggregate takes the cast key as its second argument, also where it returns the key. Whether it keeps the sign
+# of a FLOAT or DOUBLE zero is asked of that aggregate: it does for a DOUBLE value under a BIGINT or DOUBLE key and
+# does not for a FLOAT value, where the rule gives up and window fusion limits the window
+foreach keys keys_smallint keys_float
+
+statement ok
+CREATE OR REPLACE SEQUENCE frame_seq START 1
+
+query R
+SELECT x FROM (SELECT x, row_number() OVER (ORDER BY k RANGE BETWEEN nextval('frame_seq')::DOUBLE PRECEDING AND CURRENT ROW) AS r FROM {keys}) WHERE r = 1
+----
+0.0
+
+query I
+SELECT nextval('frame_seq') - 1
+----
+0
+
+statement ok
+CREATE OR REPLACE SEQUENCE frame_seq START 1
+
+query R
+SELECT f FROM (SELECT f, row_number() OVER (ORDER BY k RANGE BETWEEN nextval('frame_seq')::DOUBLE PRECEDING AND CURRENT ROW) AS r FROM {keys}) WHERE r = 1
+----
+0.0
+
+query I
+SELECT nextval('frame_seq') - 1
+----
+1
+
+endloop
+
+# the FLOAT key itself is such a FLOAT value
+statement ok
+CREATE OR REPLACE SEQUENCE frame_seq START 1
+
+query R
+SELECT k FROM (SELECT k, row_number() OVER (ORDER BY k RANGE BETWEEN nextval('frame_seq')::DOUBLE PRECEDING AND CURRENT ROW) AS r FROM keys_float) WHERE r = 1
+----
+0.0
+
+query I
+SELECT count(*) FROM (SELECT row_number() OVER (ORDER BY k RANGE BETWEEN nextval('frame_seq')::DOUBLE PRECEDING AND CURRENT ROW) AS r FROM keys_float) WHERE r = 1
+----
+1
+
+query I
+SELECT nextval('frame_seq') - 1
+----
+2
+
+# with both rules disabled the window reads every row, whatever the key
+statement ok
+SET disabled_optimizers='window_fusion,top_n_window_elimination'
+
+foreach keys keys_integer keys_bigint
+
+statement ok
+CREATE OR REPLACE SEQUENCE frame_seq START 1
+
+query I
+SELECT count(*) FROM (SELECT rank() OVER (ORDER BY k RANGE BETWEEN nextval('frame_seq') PRECEDING AND CURRENT ROW) AS r FROM {keys}) WHERE r = 1
+----
+1
+
+query I
+SELECT nextval('frame_seq') - 1
+----
+3000
+
+endloop
+
+statement ok
+RESET disabled_optimizers
+
+# The plans. A frame without a volatile offset is treated the same way
+statement ok
+SET explain_output='physical_only'
+
+query II
+EXPLAIN SELECT k FROM keys_bigint QUALIFY rank() OVER (ORDER BY k RANGE BETWEEN 1::BIGINT PRECEDING AND CURRENT ROW) = 1
+----
+physical_plan	<REGEX>:.*rank\(\) OVER.*Limit: 1.*
+
+query II
+EXPLAIN SELECT k FROM keys_integer QUALIFY rank() OVER (ORDER BY k RANGE BETWEEN 1::BIGINT PRECEDING AND CURRENT ROW) = 1
+----
+physical_plan	<REGEX>:.*rank\(\) OVER \(ORDER BY CAST\(k AS BIGINT\).*
+
+query II
+EXPLAIN SELECT k FROM keys_integer QUALIFY rank() OVER (ORDER BY k RANGE BETWEEN 1::BIGINT PRECEDING AND CURRENT ROW) = 1
+----
+physical_plan	<!REGEX>:.*Limit.*
+
+# a ROWS frame and a RANGE frame without an offset hold no cast: the INTEGER key is limited
+query II
+EXPLAIN SELECT k FROM keys_integer QUALIFY rank() OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = 1
+----
+physical_plan	<REGEX>:.*rank\(\) OVER.*Limit: 1.*
+
+query II
+EXPLAIN SELECT k FROM keys_integer QUALIFY rank() OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) = 1
+----
+physical_plan	<REGEX>:.*rank\(\) OVER.*Limit: 1.*
+
+# the aggregate over the cast key, with the key as its value
+query II
+EXPLAIN SELECT k FROM keys_integer QUALIFY row_number() OVER (ORDER BY k RANGE BETWEEN 1::BIGINT PRECEDING AND CURRENT ROW) <= 2
+----
+physical_plan	<REGEX>:.*arg_min_nulls_last\(#0, #1, #2\).*CAST\(k AS BIGINT\).*
+
+query II
+EXPLAIN SELECT k FROM keys_integer QUALIFY row_number() OVER (ORDER BY k RANGE BETWEEN 1::BIGINT PRECEDING AND CURRENT ROW) <= 2
+----
+physical_plan	<!REGEX>:.*row_number\(\) OVER.*
+
+query II
+EXPLAIN SELECT x FROM keys_smallint QUALIFY row_number() OVER (ORDER BY k RANGE BETWEEN 1::BIGINT PRECEDING AND CURRENT ROW) = 1
+----
+physical_plan	<REGEX>:.*arg_min_nulls_last.*CAST\(k AS BIGINT\).*
+
+# a key of the frame type that is the only value returned is the aggregate's only argument, a key under a cast is not
+query II
+EXPLAIN SELECT k FROM keys_bigint QUALIFY row_number() OVER (ORDER BY k RANGE BETWEEN 1::BIGINT PRECEDING AND CURRENT ROW) = 1
+----
+physical_plan	<REGEX>:.*Aggregates: min\(#1\).*
+
+query II
+EXPLAIN SELECT k FROM keys_integer QUALIFY row_number() OVER (ORDER BY k RANGE BETWEEN 1::BIGINT PRECEDING AND CURRENT ROW) = 1
+----
+physical_plan	<REGEX>:.*Aggregates: arg_min_nulls_last\(#1, #2\).*CAST\(k AS BIGINT\).*
+
+# the window stays, limited, where the frame type is not numeric or the aggregate would drop the sign of a zero
+query II
+EXPLAIN SELECT k FROM keys_hugeint QUALIFY row_number() OVER (ORDER BY k RANGE BETWEEN 1::DECIMAL(18,2) PRECEDING AND CURRENT ROW) = 1
+----
+physical_plan	<REGEX>:.*row_number\(\) OVER \(ORDER BY CAST\(k AS DECIMAL\(41,2\)\).*Limit: 1.*
+
+query II
+EXPLAIN SELECT k FROM keys_float QUALIFY row_number() OVER (ORDER BY k RANGE BETWEEN 1::DOUBLE PRECEDING AND CURRENT ROW) = 1
+----
+physical_plan	<REGEX>:.*row_number\(\) OVER \(ORDER BY CAST\(k AS DOUBLE\).*Limit: 1.*
+
+# A cast that is part of the ordering key (BIGINT to DOUBLE merges keys) is read where it is
+query II
+EXPLAIN SELECT k FROM keys_bigint QUALIFY rank() OVER (ORDER BY k RANGE BETWEEN 1::DOUBLE PRECEDING AND CURRENT ROW) = 1
+----
+physical_plan	<!REGEX>:.*Limit.*
+
+query II
+EXPLAIN SELECT k FROM keys_bigint QUALIFY row_number() OVER (ORDER BY k RANGE BETWEEN 1::DOUBLE PRECEDING AND CURRENT ROW) <= 2
+----
+physical_plan	<REGEX>:.*arg_min_nulls_last.*CAST\(k AS DOUBLE\).*
+
+statement ok
+RESET explain_output
+
+# the rows of the rewritten statements, natively, through the exporter round trip and through the serializer
+foreach mode none explain_sql_strict
+
+statement ok
+SET debug_verify_statement='{mode}'
+
+foreach verify_serializer false true
+
+statement ok
+SET debug_verify_serializer={verify_serializer}
+
+query I
+SELECT k FROM keys_integer QUALIFY rank() OVER (ORDER BY k RANGE BETWEEN 1::BIGINT PRECEDING AND CURRENT ROW) = 1
+----
+0
+
+query I
+SELECT k FROM keys_integer QUALIFY row_number() OVER (ORDER BY k DESC RANGE BETWEEN 1::BIGINT PRECEDING AND CURRENT ROW) <= 2 ORDER BY k
+----
+2998
+2999
+
+query R
+SELECT x FROM keys_smallint QUALIFY row_number() OVER (ORDER BY k RANGE BETWEEN 1::BIGINT PRECEDING AND CURRENT ROW) = 1
+----
+0.0
+
+query R
+SELECT k FROM keys_float QUALIFY row_number() OVER (ORDER BY k DESC RANGE BETWEEN 1::DOUBLE PRECEDING AND CURRENT ROW) = 1
+----
+2999.0
+
+query I
+SELECT k FROM keys_hugeint QUALIFY row_number() OVER (ORDER BY k RANGE BETWEEN 1::DECIMAL(18,2) PRECEDING AND CURRENT ROW) = 1
+----
+0
+
+endloop
+
+endloop

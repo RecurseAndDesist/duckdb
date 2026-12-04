@@ -811,9 +811,15 @@ EXPLAIN SELECT k FROM range_rank QUALIFY row_number() OVER (ORDER BY k RANGE BET
 ----
 physical_plan	<REGEX>:.*arg_min_nulls_last.*CAST\(k AS DOUBLE\).*
 
-# window fusion still limits the window whose frame cast is held back
+# Window fusion reads the ordering key of the lowered frame, also where the window holds the frame cast back: the
+# cast key is no column, and the window is not limited. A key of the frame type is limited
 query II
 EXPLAIN SELECT count(*) FROM (SELECT rank() OVER (ORDER BY k RANGE BETWEEN 1::HUGEINT PRECEDING AND CURRENT ROW) AS r FROM range_rank) WHERE r = 1
+----
+physical_plan	<!REGEX>:.*Limit.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT rank() OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS r FROM range_rank) WHERE r = 1
 ----
 physical_plan	<REGEX>:.*Limit: 1.*
 

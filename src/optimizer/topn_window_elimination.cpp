@@ -369,7 +369,7 @@ bool TopNWindowElimination::AggregateKeepsZeroSign(const LogicalWindow &window,
 	if (payload.size() > 1) {
 		return true;
 	}
-	auto &order_key = window.expressions[0]->Cast<BoundWindowExpression>().OrderBy()[0].expression;
+	const auto order_key = window.expressions[0]->Cast<BoundWindowExpression>().LoweredOrderKey();
 	const auto returned_type = payload.empty() ? order_key->GetReturnType() : payload[0]->GetReturnType();
 	if (returned_type.id() != LogicalTypeId::FLOAT && returned_type.id() != LogicalTypeId::DOUBLE) {
 		return true;
@@ -405,7 +405,8 @@ TopNWindowElimination::CreateAggregateOperator(LogicalWindow &window, vector<uni
 		aggregate_params.push_back(BindBuiltinScalarFunction(context, "struct_pack", std::move(args)));
 	}
 
-	aggregate_params.push_back(std::move(window_expr.OrderByMutable()[0].expression));
+	//	The aggregate orders by what the window sorts by
+	aggregate_params.push_back(window_expr.LoweredOrderKey());
 	if (params.limit > 1) {
 		aggregate_params.push_back(std::move(make_uniq<BoundConstantExpression>(Value::BIGINT(params.limit))));
 	}
@@ -725,7 +726,10 @@ optional_idx TopNWindowElimination::CanOptimize(LogicalOperator &op, ClientConte
 	}
 
 	//	Fusion is better for non-numeric keys
-	if (!TypeIsNumeric(order.expression->GetReturnType().InternalType())) {
+	//	The key is the one the window sorts by: a RANGE frame may hold the cast to the frame type back
+	const auto &order_type = window_expr.HoldsBackRangeCast() ? window_expr.RangeOrder()->GetReturnType()
+	                                                          : order.expression->GetReturnType();
+	if (!TypeIsNumeric(order_type.InternalType())) {
 		return cant_optimize;
 	}
 
@@ -808,7 +812,8 @@ vector<unique_ptr<Expression>> TopNWindowElimination::GenerateAggregatePayload(c
 		const auto aggregate_value_binding = column_references.begin()->first;
 		column_references.clear();
 
-		if (window_expr.OrderBy()[0].expression->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
+		if (!window_expr.HoldsBackRangeCast() &&
+		    window_expr.OrderBy()[0].expression->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
 		    aggregate_args[0]->Cast<BoundColumnRefExpression>().Binding() == aggregate_value_binding) {
 			return {};
 		}

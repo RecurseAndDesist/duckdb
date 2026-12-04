@@ -224,6 +224,18 @@ static void BindRangeOperands(unique_ptr<Expression> &expr, const Expression &ke
 	    *expr, [&](unique_ptr<Expression> &child) { BindRangeOperands(child, key, offset); });
 }
 
+unique_ptr<Expression> BoundWindowExpression::LoweredOrderKey() const {
+	D_ASSERT(orders.size() == 1);
+	auto &key = *orders[0].expression;
+	if (!HoldsBackRangeCast()) {
+		return key.Copy();
+	}
+	auto result = range_order->Copy();
+	unique_ptr<Expression> no_offset;
+	BindRangeOperands(result, key, no_offset);
+	return result;
+}
+
 void BoundWindowExpression::LowerRangeFrame() {
 	if (!HasRangeOffsets()) {
 		return;

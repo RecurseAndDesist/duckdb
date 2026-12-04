@@ -640,11 +640,12 @@ EXPLAIN SELECT d FROM range_far QUALIFY row_number() OVER (ORDER BY d RANGE BETW
 ----
 physical_plan	<REGEX>:.*arg_min_nulls_last.*CAST\(d AS TIMESTAMP\).*
 
-# a cast that keeps the keys apart and cannot fail stays held back: the ranks of the unique key are unique
+# A cast that keeps the keys apart and cannot fail stays held back. Window fusion reads the ordering key of the
+# lowered frame, which is the cast key and no column: the window is not limited either
 query II
 EXPLAIN SELECT count(*) FROM (SELECT rank() OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1::HUGEINT FOLLOWING) AS r FROM range_unique) WHERE r = 1
 ----
-physical_plan	<REGEX>:.*Limit: 1.*
+physical_plan	<!REGEX>:.*Limit.*
 
 statement ok
 RESET explain_output;
