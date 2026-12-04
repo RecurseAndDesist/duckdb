@@ -1,5 +1,8 @@
 #include "duckdb/planner/sql_export/bound_expression_sql_exporter_internal.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/sql_export_helpers.hpp"
 #include "duckdb/function/window_function.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
@@ -20,10 +23,43 @@ static bool IsOrderDependentBoundary(WindowBoundary boundary) {
 }
 
 //! Whether a boundary holds the frame endpoint of a RANGE offset in place of the offset: the frame was lowered for
-//! execution or for a reader before v2.1.0, or the binder lowered it over a literal or a NULL ordering key. The SQL
-//! offset cannot be read back from the endpoint
+//! execution or for a reader before v2.1.0, or it was lowered over a literal or a NULL ordering key. The SQL offset
+//! cannot be read back from the endpoint
 static bool IsLoweredRangeOffset(WindowBoundary boundary, const unique_ptr<Expression> &endpoint) {
 	return BoundWindowExpression::IsRangeOffset(boundary) && !endpoint;
+}
+
+//! The offset a lowered RANGE boundary is written as, if there is one: a NULL endpoint is what a NULL offset binds
+//! to over any key, and the frame does not depend on the type of that offset. It is written in a type that the
+//! ordering key of a lowered frame, which has the type of the endpoint, takes an offset in. The frame types are
+//! those the binder gives a frame: a key of another TIMESTAMP unit is in a TIMESTAMP frame under an INTERVAL offset
+static unique_ptr<Expression> LoweredRangeOffset(const unique_ptr<Expression> &boundary) {
+	if (!boundary) {
+		return nullptr;
+	}
+	reference<const Expression> endpoint(*boundary);
+	while (BoundCastExpression::IsCast(endpoint.get())) {
+		endpoint = BoundCastExpression::Child(endpoint.get().Cast<BoundFunctionExpression>());
+	}
+	if (endpoint.get().GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+	    !endpoint.get().Cast<BoundConstantExpression>().GetValue().IsNull()) {
+		return nullptr;
+	}
+	auto &frame_type = boundary->GetReturnType();
+	switch (frame_type.id()) {
+	case LogicalTypeId::DATE:
+		return make_uniq<BoundConstantExpression>(Value(LogicalType::INTEGER));
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::INTERVAL:
+		return make_uniq<BoundConstantExpression>(Value(LogicalType::INTERVAL));
+	default:
+		if (!frame_type.IsNumeric()) {
+			return nullptr;
+		}
+		return make_uniq<BoundConstantExpression>(Value(frame_type));
+	}
 }
 
 BoundExpressionSQLExportResult BoundExpressionSQLExportState::ExportWindow(const BoundWindowExpression &expression,
@@ -69,8 +105,12 @@ BoundExpressionSQLExportState::ExportWindowFunction(const BoundWindowExpression 
 		return BoundExpressionSQLExportResult::Failure({BoundExpressionSQLExportState::UnsupportedFunction(
 		    path, std::move(identity), "The window function no longer represents its logical SQL signature")});
 	}
-	if (IsLoweredRangeOffset(expression.WindowStart(), expression.RangeStart()) ||
-	    IsLoweredRangeOffset(expression.WindowEnd(), expression.RangeEnd())) {
+	// a lowered frame is written if each of its endpoints stands for an offset
+	const bool start_is_lowered = IsLoweredRangeOffset(expression.WindowStart(), expression.RangeStart());
+	const bool end_is_lowered = IsLoweredRangeOffset(expression.WindowEnd(), expression.RangeEnd());
+	auto lowered_start = start_is_lowered ? LoweredRangeOffset(expression.StartExpr()) : nullptr;
+	auto lowered_end = end_is_lowered ? LoweredRangeOffset(expression.EndExpr()) : nullptr;
+	if ((start_is_lowered && !lowered_start) || (end_is_lowered && !lowered_end)) {
 		return BoundExpressionSQLExportResult::Failure({BoundExpressionSQLExportState::UnsupportedFeature(
 		    path, "window_range_offset", "The RANGE endpoint does not retain its SQL offset and ordering operand")});
 	}
@@ -91,10 +131,10 @@ BoundExpressionSQLExportState::ExportWindowFunction(const BoundWindowExpression 
 		source_children.emplace_back(expression.Filter().get(), LogicalType::BOOLEAN);
 	}
 	if (expression.StartExpr()) {
-		source_children.emplace_back(expression.StartExpr().get());
+		source_children.emplace_back(lowered_start ? lowered_start.get() : expression.StartExpr().get());
 	}
 	if (expression.EndExpr()) {
-		source_children.emplace_back(expression.EndExpr().get());
+		source_children.emplace_back(lowered_end ? lowered_end.get() : expression.EndExpr().get());
 	}
 	for (auto &order : expression.ArgOrders()) {
 		source_children.emplace_back(order.expression.get());

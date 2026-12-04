@@ -94,10 +94,36 @@ Could not convert string '1x' to INT32
 statement ok
 RESET disabled_optimizers;
 
-# such a frame holds endpoints in place of its offsets, as the frame the binder lowers over a NULL key, and is not
-# exported
+# such a frame is exported as the frame the binder lowers over a NULL key is: a NULL offset for each
+# endpoint that folded
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY CASE WHEN TRUE THEN NULL::BIGINT ELSE y END RANGE BETWEEN x PRECEDING AND nextval('late_seq') FOLLOWING) FROM range_folded
+----
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS BIGINT\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS BIGINT\) PRECEDING AND CAST\(NULL AS BIGINT\) FOLLOWING.*
+
+statement ok
+SET debug_verify_statement='explain_sql_strict';
+
+query II
+SELECT id, count(*) OVER (ORDER BY CASE WHEN TRUE THEN NULL::BIGINT ELSE y END RANGE BETWEEN x PRECEDING AND nextval('late_seq') FOLLOWING) FROM range_folded ORDER BY id
+----
+1	3
+2	3
+3	3
+
+query I
+SELECT id FROM range_folded QUALIFY rank() OVER (ORDER BY CASE WHEN FALSE THEN y END DESC RANGE BETWEEN x PRECEDING AND 1.5::DOUBLE FOLLOWING) = 1 ORDER BY id
+----
+1
+2
+3
+
+statement ok
+SET debug_verify_statement='none';
+
+# and not where an endpoint stays that no rule folds
 statement error
-EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY CASE WHEN TRUE THEN NULL::BIGINT ELSE y END RANGE BETWEEN x PRECEDING AND CURRENT ROW) FROM range_folded
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY CASE WHEN TRUE THEN NULL::DATE ELSE DATE '2024-01-01' + id END RANGE BETWEEN to_days(x) PRECEDING AND CURRENT ROW) FROM range_folded
 ----
 The RANGE endpoint does not retain its SQL offset and ordering operand
 
