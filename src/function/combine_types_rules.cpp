@@ -15,6 +15,10 @@ static bool CombineNoAliasTypes(LogicalTypeResolver &logical_type_resolver, cons
 	if (left.IsAggregateState() != right.IsAggregateState()) {
 		return false;
 	}
+	// nor can a state become the state of another aggregate, or of the same aggregate bound with other arguments
+	if (left.IsAggregateState() && left != right) {
+		return false;
+	}
 	// we always prefer aliased types
 	if (!left.GetAlias().empty()) {
 		result = left;

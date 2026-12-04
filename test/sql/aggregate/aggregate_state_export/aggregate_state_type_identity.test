@@ -20,6 +20,21 @@ SELECT finalize(dec.st), finalize(dbl.st) FROM dec, dbl;
 20	15
 
 statement error
+SELECT list(finalize(st) ORDER BY o) FROM (SELECT 1 AS o, st FROM dec UNION ALL SELECT 2, st FROM dbl);
+----
+Cannot cast between the states of different aggregates, or of one aggregate with different arguments
+
+statement error
+SELECT list(finalize(st) ORDER BY o) FROM (SELECT 1 AS o, st FROM dbl UNION ALL SELECT 2, st FROM dec);
+----
+Cannot cast between the states of different aggregates, or of one aggregate with different arguments
+
+statement error
+SELECT finalize(CASE WHEN o = 1 THEN dec.st ELSE dbl.st END) FROM dec, dbl, (VALUES (1), (2)) v(o);
+----
+Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in CASE expression
+
+statement error
 SELECT finalize(combine(dec.st, dbl.st)) FROM dec, dbl;
 ----
 Cannot COMBINE aggregate states of "quantile_disc" that were created with different parameters
@@ -28,6 +43,21 @@ statement error
 SELECT finalize(combine(dbl.st, dec.st)) FROM dec, dbl;
 ----
 Cannot COMBINE aggregate states of "quantile_disc" that were created with different parameters
+
+statement error
+SELECT finalize(combine_aggr(st)) FROM (SELECT st FROM dec UNION ALL SELECT st FROM dbl);
+----
+Cannot cast between the states of different aggregates, or of one aggregate with different arguments
+
+statement error
+INSERT INTO dec SELECT st FROM dbl;
+----
+Cannot cast between the states of different aggregates, or of one aggregate with different arguments
+
+statement error
+UPDATE dec SET st = (SELECT st FROM dbl);
+----
+Cannot cast between the states of different aggregates, or of one aggregate with different arguments
 
 query I
 SELECT finalize(st) FROM dec;
@@ -47,11 +77,138 @@ SELECT finalize(zero_asc.st), finalize(zero_desc.st) FROM zero_asc, zero_desc;
 0	39
 
 statement error
+SELECT finalize(st) FROM (SELECT st FROM zero_asc UNION ALL SELECT st FROM zero_desc);
+----
+Cannot cast between the states of different aggregates, or of one aggregate with different arguments
+
+statement error
+SELECT finalize(CASE WHEN o = 1 THEN zero_asc.st ELSE zero_desc.st END) FROM zero_asc, zero_desc, (VALUES (1), (2)) v(o);
+----
+Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in CASE expression
+
+statement error
 SELECT finalize(combine(zero_asc.st, zero_desc.st)) FROM zero_asc, zero_desc;
 ----
 Cannot COMBINE aggregate states of "quantile_disc" that were created with different parameters
 
+statement error
+INSERT INTO zero_asc SELECT st FROM zero_desc;
+----
+Cannot cast between the states of different aggregates, or of one aggregate with different arguments
+
+# two fractions: the types already differed, and every expression over both read one state as the other
+statement ok
+CREATE TEMP TABLE quartiles AS
+SELECT quantile_disc(i, 0.25) EXPORT_STATE AS a, quantile_disc(i, 0.75) EXPORT_STATE AS b FROM range(8) t(i);
+
+query II
+SELECT finalize(a), finalize(b) FROM quartiles;
+----
+1	5
+
+statement error
+SELECT o, finalize(CASE WHEN o = 1 THEN a ELSE b END) FROM quartiles, (VALUES (1), (2)) v(o) ORDER BY o;
+----
+Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in CASE expression
+
+statement error
+SELECT finalize(coalesce(a, b)) FROM quartiles;
+----
+Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in COALESCE operator
+
+statement error
+SELECT [finalize(x) FOR x IN [a, b]] FROM quartiles;
+----
+No function matches the given name and argument types 'list_value(AGGREGATE_STATE, AGGREGATE_STATE)'
+
+statement error
+SELECT finalize(if(o = 1, a, b)) FROM quartiles, (VALUES (1), (2)) v(o);
+----
+Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in CASE expression
+
+statement error
+SELECT a = b FROM quartiles;
+----
+Cannot cast between the states of different aggregates, or of one aggregate with different arguments
+
+statement error
+SELECT finalize(st) FROM (SELECT a AS st FROM quartiles INTERSECT SELECT b FROM quartiles);
+----
+Cannot cast between the states of different aggregates, or of one aggregate with different arguments
+
+statement error
+SELECT finalize(st) FROM (SELECT a AS st FROM quartiles UNION ALL BY NAME SELECT b AS st FROM quartiles);
+----
+Cannot cast between the states of different aggregates, or of one aggregate with different arguments
+
+statement error
+SELECT finalize(x.v) FROM (SELECT unnest([{'v': a}, {'v': b}]) AS x FROM quartiles);
+----
+AGGREGATE_STATE
+
+# states of two aggregates with one layout
+statement ok
+CREATE TEMP TABLE deviations AS
+SELECT stddev_pop(i) EXPORT_STATE AS pop, stddev_samp(i) EXPORT_STATE AS samp, approx_quantile(i, 0.25) EXPORT_STATE AS q1,
+       approx_quantile(i, 0.75) EXPORT_STATE AS q3
+FROM numbers WHERE i BETWEEN 3 AND 9;
+
+query RRII
+SELECT finalize(pop), finalize(samp), finalize(q1), finalize(q3) FROM deviations;
+----
+2.0	2.160246899469287	4	8
+
+statement error
+SELECT finalize(st) FROM (SELECT pop AS st FROM deviations UNION ALL SELECT samp FROM deviations);
+----
+Cannot cast between the states of different aggregates, or of one aggregate with different arguments
+
+statement error
+SELECT finalize(CASE WHEN o = 1 THEN pop ELSE samp END) FROM deviations, (VALUES (1), (2)) v(o);
+----
+Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in CASE expression
+
+statement error
+SELECT finalize(st) FROM (SELECT q1 AS st FROM deviations UNION ALL SELECT q3 FROM deviations);
+----
+Cannot cast between the states of different aggregates, or of one aggregate with different arguments
+
+statement error
+SELECT finalize(CASE WHEN o = 1 THEN q1 ELSE q3 END) FROM deviations, (VALUES (1), (2)) v(o);
+----
+Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in CASE expression
+
+statement error
+SELECT finalize(combine(pop, samp)) FROM deviations;
+----
+Cannot COMBINE aggregate states from different functions
+
+# one aggregate over two argument types: the sum of a DECIMAL(10,2) holds the scaled integer
+statement ok
+CREATE TEMP TABLE sums AS SELECT sum(i) EXPORT_STATE AS whole, sum(i::DECIMAL(10,2)) EXPORT_STATE AS scaled FROM numbers;
+
+query IR
+SELECT finalize(whole), finalize(scaled) FROM sums;
+----
+780	780.00
+
+statement error
+SELECT finalize(st) FROM (SELECT whole AS st FROM sums UNION ALL SELECT scaled FROM sums);
+----
+Cannot cast between the states of different aggregates, or of one aggregate with different arguments
+
+statement error
+SELECT finalize(CASE WHEN o = 1 THEN whole ELSE scaled END) FROM sums, (VALUES (1), (2)) v(o);
+----
+Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in CASE expression
+
 # a constant is compared as it was bound: two DECIMAL types of one value are two bindings
+statement error
+SELECT finalize(st) FROM (SELECT quantile_disc(i, 0.5) EXPORT_STATE AS st FROM numbers
+                          UNION ALL SELECT quantile_disc(i, 0.50) EXPORT_STATE FROM numbers);
+----
+Cannot cast between the states of different aggregates, or of one aggregate with different arguments
+
 statement error
 SELECT finalize(combine(x.st, y.st))
 FROM (SELECT quantile_disc(i, 0.5) EXPORT_STATE AS st FROM numbers) x,
@@ -122,3 +279,14 @@ SELECT finalize(st) FROM (SELECT sum(i) EXPORT_STATE AS st FROM numbers UNION AL
 ----
 780
 820
+
+# a state can still be read through its layout, which is an explicit choice
+query R
+SELECT finalize(cast_to_type(samp::STRUCT(count UBIGINT, mean DOUBLE, dsquared DOUBLE), pop)) FROM deviations;
+----
+2.0
+
+statement error
+SELECT finalize(cast_to_type(samp, pop)) FROM deviations;
+----
+Cannot cast between the states of different aggregates, or of one aggregate with different arguments
