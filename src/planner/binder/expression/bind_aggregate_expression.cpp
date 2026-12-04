@@ -119,6 +119,28 @@ static void NegatePercentileFractions(ClientContext &context, unique_ptr<Express
 	}
 }
 
+//! Whether the single ORDER BY term of a quantile sorts its values: it supplies them (WITHIN GROUP) or repeats the
+//! value argument. Any other term sorts the input of an aggregate that does not depend on its order. The parsed
+//! expressions are compared, so the answer depends neither on the value of a parameter nor on how a subquery is
+//! bound.
+static bool OrderBySortsQuantileValues(Binder &binder, const FunctionExpression &aggr) {
+	if (aggr.GetArguments().size() < 2) {
+		return true;
+	}
+	auto &values = aggr.GetArguments()[0].GetExpression();
+	auto &order = *aggr.OrderBy()->orders[0].expression;
+	if (order.Equals(values)) {
+		return true;
+	}
+	// the same column can be written qualified in one place and unqualified in the other: compare them as the keys
+	// of a GROUP BY are compared, by qualifying both against this scope
+	auto qualified_values = values.Copy();
+	auto qualified_order = order.Copy();
+	ExpressionBinder::QualifyColumnNames(binder, qualified_values);
+	ExpressionBinder::QualifyColumnNames(binder, qualified_order);
+	return qualified_order->Equals(*qualified_values);
+}
+
 BindResult BaseSelectBinder::BindAggregate(FunctionExpression &aggr, AggregateFunctionCatalogEntry &func, idx_t depth) {
 	unique_ptr<Expression> presence;
 	auto count_star = TryRewriteQualifiedCountStar(aggr, presence);
@@ -184,7 +206,7 @@ BindResult BaseSelectBinder::BindAggregate(FunctionExpression &aggr, AggregateFu
 			auto &config = DBConfig::GetConfig(context);
 			const auto &order = aggr.OrderBy()->orders[0];
 			const auto sense = config.ResolveOrder(context, order.type);
-			negate_fractions = (sense == OrderType::DESCENDING);
+			negate_fractions = (sense == OrderType::DESCENDING) && OrderBySortsQuantileValues(binder, aggr);
 		}
 	}
 
@@ -197,6 +219,10 @@ BindResult BaseSelectBinder::BindAggregate(FunctionExpression &aggr, AggregateFu
 			auto &child = aggr.GetArgumentsMutable()[i];
 			// arguments are aliased by their name, if any (see BindFunction for the rationale)
 			bound_arguments.push_back(BindChild(child.GetExpressionMutable(), 0, error, child.GetName()));
+			// We have to negate the fractions for PERCENTILE_XXXX DESC
+			if (!error.HasError() && ordered_set_agg == 2 && i == aggr.GetArguments().size() - 1) {
+				NegatePercentileFractions(context, bound_arguments.back(), negate_fractions);
+			}
 		}
 	}
 
@@ -227,18 +253,6 @@ BindResult BaseSelectBinder::BindAggregate(FunctionExpression &aggr, AggregateFu
 	if (error.HasError()) {
 		// the arguments decided that this level owns the aggregate, so a child that does not bind here is an error
 		return BindResult(std::move(error));
-	}
-
-	if (ordered_set_agg == 2) {
-		// The ORDER BY is the ordered-set clause of the quantile if it sorts the values: it either supplies them
-		// (WITHIN GROUP) or repeats the value argument. Any other ORDER BY sorts the input of an aggregate that does
-		// not depend on its order, and is bound like an ORDER BY with several terms.
-		if (bound_arguments.size() >= ordered_set_agg && !bound_orders[0]->Equals(*bound_arguments[0])) {
-			ordered_set_agg = 0;
-		} else if (!bound_arguments.empty()) {
-			// We have to negate the fractions for PERCENTILE_XXXX DESC
-			NegatePercentileFractions(context, bound_arguments.back(), negate_fractions);
-		}
 	}
 
 	if (aggr.Filter()) {
