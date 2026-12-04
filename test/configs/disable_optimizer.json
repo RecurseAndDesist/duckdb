@@ -230,6 +230,12 @@
       ]
     },
     {
+      "reason": "Counts the calls of a volatile RANGE offset, which follow from what window fusion and top-N window elimination do.",
+      "paths": [
+        "test/sql/window/test_window_range_frame_cast_rules.test"
+      ]
+    },
+    {
       "reason": "Without the window self-join the window operator evaluates the aggregates, which fit in the memory limit.",
       "paths": [
         "test/sql/aggregate/aggregates/arena_states_memory_limit.test"
