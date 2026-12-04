@@ -1,6 +1,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/window_function_catalog_entry.hpp"
+#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_macro_catalog_entry.hpp"
@@ -15,6 +16,7 @@
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
@@ -130,6 +132,24 @@ static void ReferRangeOperands(ClientContext &context, unique_ptr<Expression> &e
 	}
 	operands[0] = BoundCastExpression::AddCastToType(context, RangeOperandReference(order, 0), order_type);
 	operands[1] = BoundCastExpression::AddCastToType(context, RangeOperandReference(*offset, 1), offset_type);
+}
+
+//! A NULL operand folds the endpoint, which then takes neither the key nor the offset. Returns whether the window can
+//! hold the offset of such an endpoint: only a NULL offset, as the constant it is. Over a NULL key the offset is
+//! dead, and an expression the window held for it would still run: a subquery is planned, a column is read
+static bool HoldFoldedRangeOffset(ClientContext &context, const unique_ptr<Expression> &endpoint,
+                                  unique_ptr<Expression> &offset) {
+	if (!endpoint || endpoint->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		return true;
+	}
+	Value value;
+	if (!offset->IsFoldable() || !ExpressionExecutor::TryEvaluateScalar(context, *offset, value) || !value.IsNull()) {
+		return false;
+	}
+	auto null_offset = make_uniq<BoundConstantExpression>(Value(offset->GetReturnType()));
+	null_offset->SetQueryLocation(offset->GetQueryLocation());
+	offset = std::move(null_offset);
+	return true;
 }
 
 //! COUNT(*) FILTER (WHERE p) counts the rows where p holds, which is what COUNT(v) counts for a v
@@ -416,6 +436,11 @@ BindResult BaseSelectBinder::BindWindowExpression(WindowExpression &window, idx_
 		auto &range_end = result->RangeEndMutable();
 		range_start = bind_endpoint(window.WindowStart(), bound_start);
 		range_end = bind_endpoint(window.WindowEnd(), bound_end);
+		if (!HoldFoldedRangeOffset(context, range_start, bound_start) ||
+		    !HoldFoldedRangeOffset(context, range_end, bound_end)) {
+			// the frame of a NULL key holds the endpoints the binder bound, in place of the offsets
+			lower_range_frame = true;
+		}
 
 		// Cast ORDER and boundary expressions to the same type
 		auto frame_type = bound_order->GetReturnType();

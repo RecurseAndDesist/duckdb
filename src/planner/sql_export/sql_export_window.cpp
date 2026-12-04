@@ -20,8 +20,8 @@ static bool IsOrderDependentBoundary(WindowBoundary boundary) {
 }
 
 //! Whether a boundary holds the frame endpoint of a RANGE offset in place of the offset: the frame was lowered for
-//! execution or for a reader before v2.1.0, or the binder lowered it over a literal ordering key. The SQL offset
-//! cannot be read back from the endpoint
+//! execution or for a reader before v2.1.0, or the binder lowered it over a literal or a NULL ordering key. The SQL
+//! offset cannot be read back from the endpoint
 static bool IsLoweredRangeOffset(WindowBoundary boundary, const unique_ptr<Expression> &endpoint) {
 	return BoundWindowExpression::IsRangeOffset(boundary) && !endpoint;
 }

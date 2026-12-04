@@ -314,7 +314,7 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalWindow &op) {
 			for (auto &order : wexpr.OrderByMutable()) {
 				//	A lowered RANGE frame holds copies of the key in its endpoints. The window holds no record of
 				//	where: such a frame is a plan written for a reader before v2.1.0, which has no field for one
-				//	(the binder lowers a frame only over a literal key, which is not volatile)
+				//	(the binder lowers a frame only over a literal or a NULL key, which are not volatile)
 				auto &key = LoweredRangeKey(wexpr, order.expression);
 				if (!HoistVolatileKey(key, input_width, hoisted)) {
 					continue;

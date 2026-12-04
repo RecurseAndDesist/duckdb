@@ -1,0 +1,165 @@
+# name: test/sql/sql_export/range_null_key.test
+# description: The offset of a RANGE frame over a NULL ordering key is dead and does not run
+# group: [sql_export]
+
+require skip_reload
+
+# the calls of a sequence are counted
+statement ok
+SET threads=1
+
+statement ok
+CREATE TABLE range_null AS SELECT i::INTEGER AS id, (i % 3)::INTEGER AS x, (i * 10)::BIGINT AS y FROM range(1, 4) r(i)
+
+foreach serializer false true
+
+statement ok
+SET debug_verify_serializer={serializer};
+
+# A NULL operand folds the frame endpoint when it is bound: NULL - offset is NULL whatever the offset is. The frame
+# does not use the offset, so the window does not hold it: a scalar subquery of two rows is not planned and does not
+# raise
+foreach key NULL::INTEGER NULL NULL::INTEGER+1 NULL::BIGINT
+
+query I
+SELECT count(*) OVER (ORDER BY {key} RANGE BETWEEN (SELECT i FROM range(2) r(i)) PRECEDING AND CURRENT ROW) FROM range(3)
+----
+3
+3
+3
+
+query I
+SELECT count(*) OVER (ORDER BY {key} DESC RANGE BETWEEN UNBOUNDED PRECEDING AND (SELECT i FROM range(2) r(i)) FOLLOWING) FROM range(3)
+----
+3
+3
+3
+
+# a subquery that fails
+query I
+SELECT count(*) OVER (ORDER BY {key} RANGE BETWEEN (SELECT 'x'::INTEGER) PRECEDING AND CURRENT ROW) FROM range(3)
+----
+3
+3
+3
+
+# a volatile subquery is not called, and neither is a volatile offset
+statement ok
+CREATE OR REPLACE SEQUENCE null_seq START 1
+
+query I
+SELECT count(*) OVER (ORDER BY {key} RANGE BETWEEN (SELECT nextval('null_seq')) PRECEDING AND nextval('null_seq') FOLLOWING) FROM range(3)
+----
+3
+3
+3
+
+query I
+SELECT nextval('null_seq')
+----
+1
+
+# a column offset, next to an offset that is NULL itself
+query II
+SELECT id, count(*) OVER (ORDER BY {key} RANGE BETWEEN x PRECEDING AND NULL::BIGINT FOLLOWING) FROM range_null ORDER BY id
+----
+1	3
+2	3
+3	3
+
+# a parameter
+statement ok
+PREPARE range_null_parameter AS SELECT count(*) OVER (ORDER BY {key} RANGE BETWEEN ? PRECEDING AND CURRENT ROW) FROM range(3)
+
+query I
+EXECUTE range_null_parameter(1)
+----
+3
+3
+3
+
+statement ok
+DEALLOCATE range_null_parameter
+
+endloop
+
+# The window holds the endpoints in place of the offsets, so the column of the offset is not read
+statement ok
+SET explain_output='optimized_only';
+
+query II
+EXPLAIN SELECT id, count(*) OVER (ORDER BY NULL::INTEGER RANGE BETWEEN y PRECEDING AND CURRENT ROW) FROM range_null
+----
+logical_opt	<!REGEX>:.*y PRECEDING.*
+
+statement ok
+RESET explain_output;
+
+# and the frame is not exported: its text would have to hold an offset
+statement error
+EXPLAIN (SQL) SELECT id, count(*) OVER (ORDER BY NULL::INTEGER RANGE BETWEEN x PRECEDING AND CURRENT ROW) FROM range_null
+----
+The RANGE endpoint does not retain its SQL offset and ordering operand
+
+statement error
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::INTEGER RANGE BETWEEN (SELECT 1) PRECEDING AND CURRENT ROW) FROM range(3)
+----
+The RANGE endpoint does not retain its SQL offset and ordering operand
+
+statement error
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::INTEGER RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
+----
+The RANGE endpoint does not retain its SQL offset and ordering operand
+
+# A key that only the optimizer finds to be NULL is bound as any other key, and its offset runs
+statement error
+SELECT count(*) OVER (ORDER BY n RANGE BETWEEN (SELECT i FROM range(2) r(i)) PRECEDING AND CURRENT ROW) FROM (SELECT NULL::INTEGER AS n FROM range(3))
+----
+More than one row returned by a subquery used as an expression
+
+# A NULL offset folds its endpoint as well. The window holds it as the NULL constant it is, and the frame is exported
+foreach mode none explain_sql_strict
+
+statement ok
+SET debug_verify_statement='{mode}';
+
+query II
+SELECT id, count(*) OVER (ORDER BY x RANGE BETWEEN NULL::BIGINT PRECEDING AND 1 FOLLOWING) FROM range_null ORDER BY id
+----
+1	2
+2	1
+3	2
+
+query II
+SELECT id, count(*) OVER (ORDER BY x RANGE BETWEEN CASE WHEN false THEN 1 END PRECEDING AND 1 FOLLOWING) FROM range_null ORDER BY id
+----
+1	2
+2	1
+3	2
+
+query II
+SELECT id, count(*) OVER (ORDER BY y DESC RANGE BETWEEN 10 PRECEDING AND NULL::INTEGER + 1 FOLLOWING) FROM range_null ORDER BY id
+----
+1	2
+2	2
+3	1
+
+# over a NULL key too
+query II
+SELECT id, count(*) OVER (ORDER BY NULL::INTEGER RANGE BETWEEN NULL::BIGINT PRECEDING AND NULL::INTEGER FOLLOWING) FROM range_null ORDER BY id
+----
+1	3
+2	3
+3	3
+
+endloop
+
+statement ok
+SET debug_verify_statement='none';
+
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY x RANGE BETWEEN CASE WHEN false THEN 1 END PRECEDING AND 1 FOLLOWING) FROM range_null
+----
+sql	<REGEX>:.*ORDER BY r0\.column1 ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS INTEGER\) PRECEDING AND CAST\(1 AS INTEGER\) FOLLOWING.*
+
+endloop
