@@ -31,6 +31,13 @@ BoundStatement Binder::Bind(LogicalPlanStatement &stmt) {
 	if (parent) {
 		throw InternalException("LogicalPlanStatement should be bound in root binder");
 	}
+	// the plan was planned by another binder, and this one does not know which optimizers that plan relies on
+	auto &optimizers = GetQueryOptimizers();
+	if (optimizers.disabled.any()) {
+		throw InvalidInputException(
+		    "Optimizers cannot be disabled for a LogicalPlanStatement: its plan was planned by another binder");
+	}
+	optimizers.used.set();
 	global_binder_state->bound_tables = GetMaxTableIndex(*result.plan).index + 1;
 	return result;
 }

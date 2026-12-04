@@ -84,6 +84,15 @@ string OptimizerTypeToString(OptimizerType type) {
 	throw InternalException("Invalid optimizer type");
 }
 
+bool OptimizerTypeIsValid(OptimizerType type) {
+	for (idx_t i = 0; internal_optimizer_types[i].name; i++) {
+		if (internal_optimizer_types[i].type == type) {
+			return true;
+		}
+	}
+	return false;
+}
+
 vector<string> ListAllOptimizers() {
 	vector<string> result;
 	for (idx_t i = 0; internal_optimizer_types[i].name; i++) {

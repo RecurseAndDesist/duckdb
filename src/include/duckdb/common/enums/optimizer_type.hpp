@@ -78,6 +78,8 @@ enum class OptimizerType : uint32_t {
 };
 
 string OptimizerTypeToString(OptimizerType type);
+//! Whether the value is an optimizer: OptimizerType::INVALID and values outside of the enum are not
+bool OptimizerTypeIsValid(OptimizerType type);
 OptimizerType OptimizerTypeFromString(const string &str);
 vector<string> ListAllOptimizers();
 

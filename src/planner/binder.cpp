@@ -434,8 +434,48 @@ BindingMode Binder::GetBindingMode() {
 	return global_binder_state->mode;
 }
 
-bool Binder::OptimizerDisabled(OptimizerType type) const {
-	return Optimizer::OptimizerDisabled(context, type);
+QueryOptimizers &Binder::GetQueryOptimizers() {
+	auto &state = *global_binder_state;
+	return state.outer_query ? state.outer_query->optimizers : state.optimizers;
+}
+
+void Binder::ShareQueryOptimizers(Binder &nested_binder) {
+	auto &state = global_binder_state;
+	nested_binder.global_binder_state->outer_query = state->outer_query ? state->outer_query : state;
+}
+
+bool Binder::OptimizerDisabled(OptimizerType type) {
+	auto index = static_cast<idx_t>(type);
+	if (index >= QueryOptimizers::CAPACITY) {
+		// not an optimizer: DisableOptimizer refuses it, so there is nothing to record
+		return Optimizer::OptimizerDisabled(context, type);
+	}
+	auto &optimizers = GetQueryOptimizers();
+	if (optimizers.disabled[index] || Optimizer::OptimizerDisabled(context, type)) {
+		return true;
+	}
+	optimizers.used[index] = true;
+	return false;
+}
+
+void Binder::DisableOptimizer(OptimizerType type) {
+	auto index = static_cast<idx_t>(type);
+	if (!OptimizerTypeIsValid(type)) {
+		throw InvalidInputException("Optimizer type %d cannot be disabled: it is not an optimizer", index);
+	}
+	auto name = OptimizerTypeToString(type);
+	if (index >= QueryOptimizers::CAPACITY) {
+		throw InternalException("Optimizer \"%s\" does not fit into QueryOptimizers::CAPACITY", name);
+	}
+	auto &optimizers = GetQueryOptimizers();
+	if (optimizers.used[index]) {
+		// e.g. the lateral unnest that was planned over its left rows needs the filter pushdown that follows
+		throw InvalidInputException(
+		    "Optimizer \"%s\" can no longer be disabled for this query: a part of it was planned with the optimizer "
+		    "enabled",
+		    name);
+	}
+	optimizers.disabled[index] = true;
 }
 
 void Binder::SetCanContainNulls(bool can_contain_nulls_p) {
