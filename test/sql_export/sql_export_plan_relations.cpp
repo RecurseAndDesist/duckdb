@@ -1006,6 +1006,52 @@ TEST_CASE("Window SQL export retains logical signatures and context boundaries",
 	connection.Rollback();
 }
 
+TEST_CASE("The readers of a RANGE ordering take the key the window operator sorts by",
+          "[sql_export][logical_plan_sql_export][window_sql_export][serialization]") {
+	// SQL cannot reach this window: the binder casts the key itself into the ordering key. A plan of another writer
+	// can hold an ordering key of another order there, since the read check relates the ordering key to the key before
+	// the cast by the columns they read. The window operator sorts by the cast of the key before the cast, and a rule
+	// that reads the ordering has to take that key as well
+	DuckDB db(nullptr);
+	Connection connection(db);
+	REQUIRE_NO_FAIL(connection.Query("CREATE TABLE range_keys AS SELECT * FROM (VALUES (1::BIGINT), (2)) t(k)"));
+	const string query = "SELECT k FROM range_keys QUALIFY row_number() OVER (ORDER BY k RANGE BETWEEN 1::DOUBLE "
+	                     "PRECEDING AND CURRENT ROW) = 1";
+	for (auto &disabled : {"", "top_n_window_elimination"}) {
+		CAPTURE(disabled);
+		REQUIRE_NO_FAIL(connection.Query("SET disabled_optimizers='" + string(disabled) + "'"));
+		connection.BeginTransaction();
+		auto &context = *connection.context;
+		Parser parser(context);
+		parser.ParseQuery(query);
+		Planner planner(context);
+		planner.CreatePlan(std::move(parser.statements[0]));
+		auto plan = std::move(planner.plan);
+		auto op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
+		REQUIRE(op);
+		auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
+		REQUIRE(window.RangeKey());
+		// the ordering key in the reverse order of the key before the cast
+		auto &order = window.OrderByMutable()[0].expression;
+		vector<unique_ptr<Expression>> negated;
+		negated.emplace_back(std::move(order));
+		FunctionBinder function_binder(context);
+		order =
+		    function_binder.BindScalarFunction(Identifier::DefaultSchema(), Identifier("-"), std::move(negated), true);
+		REQUIRE(window.RangeFrameIsValid());
+		auto lowered = window.Copy();
+		auto &lowered_window = lowered->Cast<BoundWindowExpression>();
+		lowered_window.LowerRangeFrame();
+		CHECK(window.LoweredOrderKey()->Equals(*lowered_window.OrderBy()[0].expression));
+		plan->ResolveOperatorTypes();
+		auto result = connection.Query(make_uniq<LogicalPlanStatement>(std::move(plan)));
+		REQUIRE_NO_FAIL(*result);
+		CAPTURE(result->ToString());
+		CHECK(CHECK_COLUMN(result, 0, {1}));
+		connection.Rollback();
+	}
+}
+
 TEST_CASE("Copied UNION SQL outlives its plan and original exported AST",
           "[sql_export][logical_plan_sql_export][set_operation_sql_export]") {
 	DuckDB db(nullptr);

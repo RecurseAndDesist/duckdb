@@ -55,8 +55,8 @@ bool CanRank(const BoundWindowExpression &wexpr, LogicalOperator &op) {
 
 	//	For the other rankers to apply, we must have a UCC in play
 	//	A RANGE frame is sorted by the cast of its key to the frame type, which is not a column,
-	//	also where the window holds that cast back until the frame is lowered.
-	const auto cast_key = wexpr.HoldsBackRangeCast();
+	//	whatever ordering key the window holds until the frame is lowered.
+	const auto cast_key = wexpr.RangeOrder() != nullptr;
 	const auto uccs = ApplyFunctionalDependencies::GetUniqueColumnCombinations(op);
 	const auto bindings = op.GetColumnBindings();
 	for (const auto &ucc : uccs) {

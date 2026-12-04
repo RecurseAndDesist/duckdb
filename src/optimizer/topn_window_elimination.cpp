@@ -726,9 +726,9 @@ optional_idx TopNWindowElimination::CanOptimize(LogicalOperator &op, ClientConte
 	}
 
 	//	Fusion is better for non-numeric keys
-	//	The key is the one the window sorts by: a RANGE frame may hold the cast to the frame type back
-	const auto &order_type = window_expr.HoldsBackRangeCast() ? window_expr.RangeOrder()->GetReturnType()
-	                                                          : order.expression->GetReturnType();
+	//	The key is the one the window sorts by: a RANGE frame is sorted by the cast of its key to the frame type
+	const auto &order_type =
+	    window_expr.RangeOrder() ? window_expr.RangeOrder()->GetReturnType() : order.expression->GetReturnType();
 	if (!TypeIsNumeric(order_type.InternalType())) {
 		return cant_optimize;
 	}
@@ -812,7 +812,7 @@ vector<unique_ptr<Expression>> TopNWindowElimination::GenerateAggregatePayload(c
 		const auto aggregate_value_binding = column_references.begin()->first;
 		column_references.clear();
 
-		if (!window_expr.HoldsBackRangeCast() &&
+		if (!window_expr.RangeOrder() &&
 		    window_expr.OrderBy()[0].expression->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
 		    aggregate_args[0]->Cast<BoundColumnRefExpression>().Binding() == aggregate_value_binding) {
 			return {};

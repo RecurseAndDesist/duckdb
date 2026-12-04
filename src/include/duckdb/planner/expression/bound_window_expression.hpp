@@ -146,14 +146,10 @@ public:
 	bool HasRangeOffsets() const {
 		return range_start || range_end;
 	}
-	//! Whether the window holds the cast of its RANGE key to the frame type back from the ordering key
-	bool HoldsBackRangeCast() const {
-		return range_order && !range_key;
-	}
-	//! The ordering key of the lowered frame, which is what the window operator sorts by: the cast of the key to the
-	//! frame type where the window holds that cast back, and the ordering key otherwise. A rule whose decision
-	//! changes how many rows the window reads, and with that how often its boundaries are computed, takes this key,
-	//! so that the decision does not depend on where the window holds the cast
+	//! The ordering key of the lowered frame, which is what the window operator sorts by: the cast to the frame type
+	//! (range_order) of the key before that cast, or of the ordering key where the window holds the cast back, and the
+	//! ordering key of a frame without a cast. A rule that reads the ordering takes this key, so that it agrees with
+	//! the window operator and its decision does not depend on where the window holds the cast
 	unique_ptr<Expression> LoweredOrderKey() const;
 	//! Replaces the offsets of a RANGE frame by the frame endpoints, and casts the ordering key to their type
 	void LowerRangeFrame();

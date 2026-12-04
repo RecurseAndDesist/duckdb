@@ -228,8 +228,9 @@ static void BindRangeOperands(unique_ptr<Expression> &expr, const Expression &ke
 
 unique_ptr<Expression> BoundWindowExpression::LoweredOrderKey() const {
 	D_ASSERT(orders.size() == 1);
-	auto &key = *orders[0].expression;
-	if (!HoldsBackRangeCast()) {
+	// what LowerRangeFrame makes the ordering key: the readers of the ordering agree with the window operator
+	auto &key = range_key ? *range_key : *orders[0].expression;
+	if (!range_order) {
 		return key.Copy();
 	}
 	auto result = range_order->Copy();
