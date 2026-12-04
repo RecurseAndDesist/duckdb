@@ -12,9 +12,11 @@
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/enums/join_type.hpp"
 #include "duckdb/common/enums/merge_action_type.hpp"
+#include "duckdb/common/enums/optimizer_type.hpp"
 #include "duckdb/common/enums/statement_type.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/reference_map.hpp"
+#include "duckdb/common/set.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/common/types/decimal.hpp"
@@ -213,6 +215,8 @@ struct GlobalBinderState {
 	StatementProperties prop;
 	//! Binding mode
 	BindingMode mode = BindingMode::STANDARD_BINDING;
+	//! The optimizers disabled for this query only, in addition to the disabled_optimizers setting
+	set<OptimizerType> disabled_optimizers;
 	//! Table names extracted for BindingMode::EXTRACT_NAMES or BindingMode::EXTRACT_QUALIFIED_NAMES.
 	unordered_set<string> table_names;
 	//! Replacement Scans extracted for BindingMode::EXTRACT_REPLACEMENT_SCANS
@@ -417,6 +421,12 @@ public:
 
 	void SetBindingMode(BindingMode mode);
 	BindingMode GetBindingMode();
+	//! Whether the optimizer is disabled for the query of this binder: by DisableOptimizer or by the settings.
+	//! Rewrites that are applied while binding and the Optimizer that runs on the bound plan both ask this
+	DUCKDB_API bool OptimizerDisabled(OptimizerType type) const;
+	//! Disable an optimizer for the query of this binder only, in addition to the disabled_optimizers setting.
+	//! Called before the statement is bound this also covers the rewrites that are applied while binding
+	DUCKDB_API void DisableOptimizer(OptimizerType type);
 	void AddTableName(string table_name);
 	void AddReplacementScan(const Identifier &table_name, unique_ptr<TableRef> replacement);
 	const unordered_set<string> &GetTableNames();

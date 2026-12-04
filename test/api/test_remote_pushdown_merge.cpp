@@ -5,10 +5,13 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/parsed_data/attach_info.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/emptytableref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/planner.hpp"
 #include "duckdb/storage/storage_extension.hpp"
 #include "duckdb/transaction/duck_transaction_manager.hpp"
 
@@ -144,6 +147,48 @@ TEST_CASE("Every VALUES cell and select list entry is checked by the remote cata
 	result = con.Query("SELECT count(*) FROM (VALUES (1), (2)) t(x)");
 	REQUIRE(CHECK_COLUMN(result, 0, {2}));
 	REQUIRE(pushed_nodes.empty());
+}
+
+TEST_CASE("A statement whose binder has the remote pushdown disabled is not pushed", "[api]") {
+	DBConfig config;
+	StorageExtension::Register(config, "test_pushdown", make_shared_ptr<TestPushdownStorageExtension>());
+	DuckDB db(nullptr, &config);
+	Connection con(db);
+	Connection other_con(db);
+
+	REQUIRE_NO_FAIL(con.Query("ATTACH 'test' AS s (TYPE test_pushdown)"));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE s.tbl AS SELECT range AS i FROM range(5)"));
+	const string query = "SELECT 1, 2, 3, (SELECT count(*) FROM s.tbl)";
+
+	// the pushdown rewrites the statement before it is bound, through an Optimizer that Planner::CreatePlan creates
+	auto plan_statement = [&](bool disable_pushdown) {
+		Parser parser(*con.context);
+		parser.ParseQuery(query);
+		Planner planner(*con.context);
+		if (disable_pushdown) {
+			planner.binder->DisableOptimizer(OptimizerType::REMOTE_PUSHDOWN);
+		}
+		planner.CreatePlan(std::move(parser.statements[0]));
+	};
+
+	con.BeginTransaction();
+	pushed_nodes.clear();
+	plan_statement(false);
+	REQUIRE(pushed_nodes.size() == 1);
+	pushed_nodes.clear();
+	plan_statement(true);
+	REQUIRE(pushed_nodes.empty());
+
+	// the setting is untouched, and the next statement of this and of another connection is pushed
+	REQUIRE(DBConfig::GetConfig(*con.context).GetDisabledOptimizers().empty());
+	plan_statement(false);
+	REQUIRE(pushed_nodes.size() == 1);
+	con.Rollback();
+	pushed_nodes.clear();
+	auto result = other_con.Query(query);
+	REQUIRE(CHECK_COLUMN(result, 0, {"pushed"}));
+	REQUIRE(pushed_nodes.size() == 1);
+	REQUIRE_NO_FAIL(con.Query("DETACH s"));
 }
 
 TEST_CASE("Planning a long VALUES list with a remote catalog attached is linear", "[api][.]") {

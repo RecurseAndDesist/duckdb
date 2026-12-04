@@ -12,7 +12,6 @@
 #include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/common/enums/optimizer_type.hpp"
-#include "duckdb/common/set.hpp"
 
 #include <functional>
 
@@ -32,10 +31,12 @@ public:
 	unique_ptr<LogicalOperator> LowerMandatoryAggregateRewrites(unique_ptr<LogicalOperator> plan);
 	//! Return a reference to the client context of this optimizer
 	ClientContext &GetContext();
-	//! Whether the specific optimizer is disabled
+	//! Whether the specific optimizer is disabled for the query of this Optimizer's binder
 	bool OptimizerDisabled(OptimizerType type);
+	//! Whether the specific optimizer is disabled by the settings. For code that asks without a Binder or Optimizer
 	static bool OptimizerDisabled(ClientContext &context, OptimizerType type);
-	//! Disable an optimizer for this Optimizer only, in addition to the disabled_optimizers setting
+	//! Disable an optimizer for the query of this Optimizer's binder (Binder::DisableOptimizer). The statement is
+	//! bound by then: to cover the rewrites that are applied while binding, disable it on the binder before
 	void DisableOptimizer(OptimizerType type);
 
 	//! Pre-binder statement-level optimization pass
@@ -65,8 +66,6 @@ public:
 
 private:
 	unique_ptr<LogicalOperator> plan;
-	//! The optimizers disabled for this Optimizer only (DisableOptimizer)
-	set<OptimizerType> disabled_optimizers;
 
 private:
 	unique_ptr<Expression> BindScalarFunction(const Identifier &name, vector<unique_ptr<Expression>> children,
