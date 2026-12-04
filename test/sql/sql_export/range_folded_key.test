@@ -16,9 +16,10 @@ foreach serializer false true
 statement ok
 SET debug_verify_serializer={serializer};
 
-# A key that holds a column is not folded when it is bound. The expression rewriter folds it to NULL, and lowers the
-# frame as the binder does over a NULL key. The rules then fold NULL - offset, so the offset is gone: a window that
-# nothing reads is not kept for its volatile offset, and its failing argument does not run
+# The binder folds a key that is a NULL constant or a function of one (NULL::INTEGER + 1, y + NULL::BIGINT). It does
+# not fold a CASE over a column. The expression rewriter folds that key to NULL, and lowers the frame as the binder
+# does over a NULL key. The rules then fold NULL - offset, so the offset is gone: a window that nothing reads is not
+# kept for its volatile offset, and its failing argument does not run
 statement ok
 CREATE OR REPLACE SEQUENCE late_seq START 1
 
