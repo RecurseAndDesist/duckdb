@@ -9,9 +9,7 @@
 #include "duckdb/planner/subquery/delim_join_cte_rewriter.hpp"
 
 #include "duckdb/common/enums/optimizer_type.hpp"
-#include "duckdb/main/config.hpp"
 #include "duckdb/main/query_profiler.hpp"
-#include "duckdb/main/settings.hpp"
 #include "duckdb/optimizer/column_binding_replacer.hpp"
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -2148,9 +2146,7 @@ static bool CanRestrictCorrelationDomain(LogicalOperator &op, unordered_set<Tabl
 }
 
 DelimJoinCTERewriter::DelimJoinCTERewriter(Binder &binder) : binder(binder) {
-	auto &config = DBConfig::GetConfig(binder.context);
-	cte_deliminator_enabled = Settings::Get<EnableOptimizerSetting>(binder.context) &&
-	                          !config.IsOptimizerDisabled(OptimizerType::DELIMINATOR);
+	cte_deliminator_enabled = !binder.OptimizerDisabled(OptimizerType::DELIMINATOR);
 }
 
 BindingReplacementGraph DelimJoinCTERewriter::MaterializeDelimJoinAsCTE(unique_ptr<LogicalOperator> &plan,

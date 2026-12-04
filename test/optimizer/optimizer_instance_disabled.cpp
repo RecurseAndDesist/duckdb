@@ -1,11 +1,13 @@
 #include "catch.hpp"
 #include "duckdb.hpp"
+#include "duckdb/common/enum_util.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/planner.hpp"
 #include "test_helpers.hpp"
 
@@ -75,6 +77,53 @@ unique_ptr<LogicalOperator> BinderDisabledPlan(Connection &con, const string &qu
 	}
 	Optimizer optimizer(*planner.binder, *con.context);
 	return optimizer.Optimize(std::move(planner.plan));
+}
+
+//! Whether the RIGHT join of the statement is planned as a LEFT join with its children swapped
+bool BinderDisabledRightJoinIsLeft(LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		return op.Cast<LogicalComparisonJoin>().join_type == JoinType::LEFT;
+	}
+	for (auto &child : op.children) {
+		if (BinderDisabledRightJoinIsLeft(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Whether the correlated subquery of the statement is planned without a materialized domain of the outer rows
+bool BinderDisabledNoDomain(LogicalOperator &op) {
+	return !InstanceDisabledHasOperator(op, LogicalOperatorType::LOGICAL_MATERIALIZED_CTE);
+}
+
+struct BindTimeRewrite {
+	OptimizerType type;
+	string query;
+	//! Whether the bound plan shows the rewrite
+	bool (*rewritten)(LogicalOperator &plan);
+};
+
+vector<BindTimeRewrite> BindTimeRewrites() {
+	const string right_join = "SELECT t.a, u.b FROM u RIGHT JOIN t ON t.a = u.a";
+	const string lateral_unnest = "SELECT l.a, x FROM l, LATERAL (SELECT unnest(l.xs) AS x) WHERE l.a > 5";
+	const string exists_subquery = "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a)";
+	return {
+	    // a RIGHT join is bound as a LEFT join with swapped children
+	    {OptimizerType::BUILD_SIDE_PROBE_SIDE, right_join, BinderDisabledRightJoinIsLeft},
+	    // an inner lateral join over an unnest is bound as an UNNEST over its left side ...
+	    {OptimizerType::UNNEST_REWRITER, lateral_unnest, BinderDisabledNoDomain},
+	    // ... which relies on the filter pushdown to move the filter on the left side below the UNNEST
+	    {OptimizerType::FILTER_PUSHDOWN, lateral_unnest, BinderDisabledNoDomain},
+	    // the domain of a correlated subquery is eliminated while its dependent join is planned
+	    {OptimizerType::DELIMINATOR, exists_subquery, BinderDisabledNoDomain},
+	};
+}
+
+void CreateBindTimeTables(Connection &con) {
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE t AS SELECT i::BIGINT a, (i % 100)::BIGINT b FROM range(10000) t(i)"));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE u AS SELECT i::BIGINT a, (i % 10)::BIGINT b FROM range(100) t(i)"));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE l AS SELECT i::BIGINT a, [i, i + 1]::BIGINT[] xs FROM range(50) t(i)"));
 }
 
 } // namespace
@@ -184,5 +233,57 @@ TEST_CASE("The Optimizers of a binder share the optimizers disabled on it", "[op
 	}
 	config.SetDisabledOptimizers({});
 
+	con.Rollback();
+}
+
+TEST_CASE("An optimizer disabled on a binder is disabled while its statement is bound", "[optimizer]") {
+	DuckDB db;
+	Connection con(db);
+	Connection other_con(db);
+	CreateBindTimeTables(con);
+	auto &config = DBConfig::GetConfig(*con.context);
+
+	con.BeginTransaction();
+	other_con.BeginTransaction();
+
+	for (auto &rewrite : BindTimeRewrites()) {
+		// the bound plan shows the rewrite, and does not with the optimizer disabled on the binder
+		INFO(EnumUtil::ToString(rewrite.type) + ": " + rewrite.query);
+		auto bound = BinderDisabledPlan(con, rewrite.query, {}, false);
+		REQUIRE(rewrite.rewritten(*bound));
+		auto disabled_bound = BinderDisabledPlan(con, rewrite.query, {rewrite.type}, false);
+		REQUIRE(!rewrite.rewritten(*disabled_bound));
+		auto disabled_optimized = BinderDisabledPlan(con, rewrite.query, {rewrite.type}, true);
+
+		// disabled on the Optimizer after the statement was bound, the rewrite was applied already
+		auto late = InstanceDisabledOptimize(con, rewrite.query, {rewrite.type});
+		REQUIRE(late->ToString() != disabled_optimized->ToString());
+
+		// while that binder exists the setting is untouched, and another connection binds with the rewrite
+		{
+			Planner planner(*con.context);
+			planner.binder->DisableOptimizer(rewrite.type);
+			REQUIRE(config.GetDisabledOptimizers().empty());
+			REQUIRE(!Optimizer::OptimizerDisabled(*con.context, rewrite.type));
+			auto result = other_con.Query("SELECT current_setting('disabled_optimizers')");
+			REQUIRE(CHECK_COLUMN(result, 0, {""}));
+			auto other_bound = BinderDisabledPlan(other_con, rewrite.query, {}, false);
+			REQUIRE(rewrite.rewritten(*other_bound));
+		}
+		// and so does the next statement of this connection
+		auto next_bound = BinderDisabledPlan(con, rewrite.query, {}, false);
+		REQUIRE(rewrite.rewritten(*next_bound));
+		REQUIRE(next_bound->ToString() == bound->ToString());
+
+		// the plans are those of the disabled_optimizers setting, bound and optimized
+		config.SetDisabledOptimizers({rewrite.type});
+		auto setting_bound = BinderDisabledPlan(con, rewrite.query, {}, false);
+		auto setting_optimized = BinderDisabledPlan(con, rewrite.query, {}, true);
+		config.SetDisabledOptimizers({});
+		REQUIRE(disabled_bound->ToString() == setting_bound->ToString());
+		REQUIRE(disabled_optimized->ToString() == setting_optimized->ToString());
+	}
+
+	other_con.Rollback();
 	con.Rollback();
 }

@@ -1,6 +1,5 @@
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -464,7 +463,7 @@ unique_ptr<LogicalOperator> Binder::CreatePlan(BoundJoinRef &ref) {
 		has_dependent_condition = IsDependentCondition(*ref.condition);
 	}
 	if (!has_dependent_condition && ref.type == JoinType::RIGHT && ref.ref_type != JoinRefType::ASOF &&
-	    !Optimizer::OptimizerDisabled(context, OptimizerType::BUILD_SIDE_PROBE_SIDE)) {
+	    !OptimizerDisabled(OptimizerType::BUILD_SIDE_PROBE_SIDE)) {
 		// Binding follows the syntactic order. Normalize finalized RIGHT joins only after both sides and ON are bound.
 		ref.type = JoinType::LEFT;
 		std::swap(left, right);
