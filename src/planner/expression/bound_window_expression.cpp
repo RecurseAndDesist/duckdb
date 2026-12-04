@@ -40,10 +40,6 @@ bool BoundWindowExpression::IsVolatile() const {
 	       AnyRangeExpression(*this, [](const Expression &expr) { return expr.IsVolatile(); });
 }
 
-bool BoundWindowExpression::HasVolatileBoundary() const {
-	return (start_expr && start_expr->IsVolatile()) || (end_expr && end_expr->IsVolatile());
-}
-
 bool BoundWindowExpression::IsConsistent() const {
 	return Expression::IsConsistent() &&
 	       !AnyRangeExpression(*this, [](const Expression &expr) { return !expr.IsConsistent(); });

@@ -201,11 +201,6 @@ optional_idx WindowFusion::CanOptimize(LogicalOperator &op) {
 		return cant_optimize;
 	}
 
-	//	The limit keeps rows from the window, and with them the calls of a volatile frame boundary
-	if (window_expr.HasVolatileBoundary()) {
-		return cant_optimize;
-	}
-
 	return can_optimize;
 }
 

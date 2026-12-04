@@ -705,10 +705,6 @@ optional_idx TopNWindowElimination::CanOptimize(LogicalOperator &op, ClientConte
 	if (!window_expr.ArgOrders().empty()) {
 		return cant_optimize;
 	}
-	//	The aggregate that replaces the window has no frame, and so none of the calls of a volatile frame boundary
-	if (window_expr.HasVolatileBoundary()) {
-		return cant_optimize;
-	}
 	if (window_expr.OrderBy().size() != 1) {
 		return cant_optimize;
 	}
