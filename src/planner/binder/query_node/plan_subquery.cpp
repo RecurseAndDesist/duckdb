@@ -34,7 +34,6 @@
 #include "duckdb/function/scalar/generic_functions.hpp"
 #include "duckdb/function/scalar/struct_functions.hpp"
 #include "duckdb/main/settings.hpp"
-#include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression/bound_unnest_expression.hpp"
 
@@ -864,10 +863,10 @@ static BindingReplacementGraph PlanLateralUnnest(Binder &binder, unique_ptr<Logi
 	}
 	auto &join = op->Cast<LogicalDependentJoin>();
 	if (join.join_type != JoinType::INNER || join.any_join ||
-	    Optimizer::OptimizerDisabled(binder.context, OptimizerType::UNNEST_REWRITER)) {
+	    binder.OptimizerDisabled(OptimizerType::UNNEST_REWRITER)) {
 		return replacements;
 	}
-	if (Optimizer::OptimizerDisabled(binder.context, OptimizerType::FILTER_PUSHDOWN) ||
+	if (binder.OptimizerDisabled(OptimizerType::FILTER_PUSHDOWN) ||
 	    Settings::Get<DebugDisableOptimizerSetting>(binder.context)) {
 		// a filter on the left columns above the join guards the list: the join does not unnest the rows that the
 		// filter removes. Above an UNNEST that takes the filter pushdown
