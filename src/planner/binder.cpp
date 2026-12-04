@@ -434,6 +434,10 @@ BindingMode Binder::GetBindingMode() {
 	return global_binder_state->mode;
 }
 
+bool Binder::OptimizerDisabled(OptimizerType type) const {
+	return Optimizer::OptimizerDisabled(context, type);
+}
+
 void Binder::SetCanContainNulls(bool can_contain_nulls_p) {
 	legacy_can_contain_nulls = can_contain_nulls_p;
 }
