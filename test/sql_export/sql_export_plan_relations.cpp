@@ -400,13 +400,20 @@ TEST_CASE("Window expressions written for v2.0.0 hold no RANGE frame endpoint fi
 	    "SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1),(2)) t(x)",
 	    "SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1),(2)) t(x)",
 	    "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 2::BIGINT FOLLOWING) FROM (VALUES (1),(2)) "
-	    "t(x)"};
-	const vector<field_id_t> range_fields {221, 222, 223};
+	    "t(x)",
+	    // the window holds the key before its cast to the DOUBLE and to the TIMESTAMP frame
+	    "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 2::DOUBLE FOLLOWING) "
+	    "FROM (VALUES (1::BIGINT),(2)) t(x)",
+	    "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) "
+	    "FROM (VALUES (DATE '2024-02-28'),(DATE '2024-02-29')) t(x)"};
+	const vector<field_id_t> range_fields {221, 222, 223, 224};
+	idx_t with_range_key = 0;
 	for (auto &query : queries) {
 		auto plan = OptimizeLogicalPlanExportQuery(connection, query);
 		auto op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
 		REQUIRE(op);
 		auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
+		with_range_key += window.RangeKey() ? 1 : 0;
 		for (auto serialize_default_values : {false, true}) {
 			CAPTURE(query, serialize_default_values);
 			SerializationOptions options;
@@ -428,6 +435,7 @@ TEST_CASE("Window expressions written for v2.0.0 hold no RANGE frame endpoint fi
 			REQUIRE(latest.Wrote(224) == (serialize_default_values || window.RangeKey()));
 		}
 	}
+	REQUIRE(with_range_key == 2);
 	connection.Rollback();
 }
 
