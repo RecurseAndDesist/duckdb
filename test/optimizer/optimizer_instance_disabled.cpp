@@ -287,3 +287,27 @@ TEST_CASE("An optimizer disabled on a binder is disabled while its statement is 
 	other_con.Rollback();
 	con.Rollback();
 }
+
+TEST_CASE("An optimizer disabled on a binder is disabled for the statement of a PREPARE and an EXECUTE",
+          "[optimizer]") {
+	DuckDB db;
+	Connection con(db);
+	CreateBindTimeTables(con);
+	auto &config = DBConfig::GetConfig(*con.context);
+
+	for (auto &rewrite : BindTimeRewrites()) {
+		REQUIRE_NO_FAIL(con.Query("PREPARE p AS " + rewrite.query));
+		con.BeginTransaction();
+		// PREPARE and EXECUTE plan their statement through a Planner of their own
+		for (auto &statement : {"PREPARE q AS " + rewrite.query, string("EXECUTE p")}) {
+			INFO(EnumUtil::ToString(rewrite.type) + ": " + statement);
+			auto bound = BinderDisabledPlan(con, statement, {}, false);
+			REQUIRE(rewrite.rewritten(*bound));
+			auto disabled_bound = BinderDisabledPlan(con, statement, {rewrite.type}, false);
+			REQUIRE(!rewrite.rewritten(*disabled_bound));
+			REQUIRE(config.GetDisabledOptimizers().empty());
+		}
+		con.Rollback();
+		REQUIRE_NO_FAIL(con.Query("DEALLOCATE p"));
+	}
+}

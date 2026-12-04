@@ -7,6 +7,8 @@ namespace duckdb {
 
 BoundStatement Binder::Bind(PrepareStatement &stmt) {
 	Planner prepared_planner(context);
+	// the prepared statement is part of this query: what is disabled for the query is disabled for it
+	prepared_planner.binder->global_binder_state->disabled_optimizers = global_binder_state->disabled_optimizers;
 	auto prepared_data = prepared_planner.PrepareSQLStatement(std::move(stmt.statement));
 	global_binder_state->bound_tables = prepared_planner.binder->global_binder_state->bound_tables;
 
