@@ -62,9 +62,11 @@ static unique_ptr<Expression> LoweredRangeOffset(optional_ptr<ClientContext> con
 		return make_uniq<BoundConstantExpression>(Value(LogicalType::INTERVAL));
 	case LogicalTypeId::DECIMAL: {
 		// the offset of a DECIMAL key is a DECIMAL, and their difference is one digit wider than the frame type. At
-		// the widest DECIMAL of the session no offset binds over a key of the frame type
+		// the widest DECIMAL of the session no offset binds over a key of the frame type, unless that limit is the
+		// widest fixed-size DECIMAL, where the difference keeps the width and checks for overflow
 		const auto width = DecimalType::GetWidth(frame_type);
-		if (DecimalWidthLimit::FromSetting(context).ResultWidth(width) <= width) {
+		const auto width_limit = DecimalWidthLimit::FromSetting(context).ResultWidth(width);
+		if (width >= width_limit && Decimal::IsWide(width_limit)) {
 			return nullptr;
 		}
 		return make_uniq<BoundConstantExpression>(Value(frame_type));

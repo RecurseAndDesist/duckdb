@@ -292,6 +292,57 @@ EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::DECIMAL(38,0) RANGE BETWEEN 1
 ----
 sql	<REGEX>:.*ORDER BY CAST\(NULL AS DECIMAL\(39, 0\)\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS DECIMAL\(39, 0\)\) PRECEDING AND CURRENT ROW.*
 
+# Where the limit is the widest fixed-size DECIMAL, the difference of two decimals of that width keeps the width and
+# checks for overflow, so the offset binds and the frame is exported. A smaller setting is that limit as well
+foreach width 38 20
+
+statement ok
+SET max_decimal_width={width};
+
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::DECIMAL(38,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
+----
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS DECIMAL\(38, 0\)\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS DECIMAL\(38, 0\)\) PRECEDING AND CURRENT ROW.*
+
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::DECIMAL(37,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
+----
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS DECIMAL\(38, 0\)\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS DECIMAL\(38, 0\)\) PRECEDING AND CURRENT ROW.*
+
+statement ok
+SET debug_verify_statement='explain_sql_strict';
+
+query I
+SELECT count(*) OVER (ORDER BY CASE WHEN FALSE THEN i::DECIMAL(38,0) END RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3) r(i)
+----
+3
+3
+3
+
+query I
+SELECT count(*) OVER (ORDER BY NULL::DECIMAL(37,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
+----
+3
+3
+3
+
+statement ok
+SET debug_verify_statement='none';
+
+endloop
+
+# one digit above it the limit is a width of its own: the widest frame is refused, the one below it is exported
+statement ok
+SET max_decimal_width=39;
+
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::DECIMAL(37,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
+----
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS DECIMAL\(38, 0\)\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS DECIMAL\(38, 0\)\) PRECEDING AND CURRENT ROW.*
+
+statement ok
+RESET max_decimal_width;
+
 # A key that is the NULL column of a subquery is bound as any other key and no rule folds it: its offset runs.
 # range_folded_key.test holds the keys that the expression rewriter folds
 statement error
