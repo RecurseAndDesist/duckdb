@@ -4,6 +4,7 @@
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/scalar/struct_functions.hpp"
 #include "duckdb/function/scalar/nested_functions.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_parameter_expression.hpp"
 #include "duckdb/storage/statistics/struct_stats.hpp"
@@ -104,8 +105,14 @@ static unique_ptr<FunctionData> StructExtractBind(BindScalarFunctionInput &input
 	D_ASSERT(key_val.type().id() == LogicalTypeId::VARCHAR);
 
 	LogicalType return_type;
-	auto key_index = ResolveStructEntryByName(bound_function.GetArguments()[0], StringValue::Get(key_val), return_type);
+	auto &struct_type = bound_function.GetArguments()[0];
+	auto key_index = ResolveStructEntryByName(struct_type, StringValue::Get(key_val), return_type);
 	bound_function.SetReturnType(std::move(return_type));
+	// the entry is found whatever the case of the key: keep its name as the key, so that every spelling of the key
+	// binds to the same expression
+	auto &key = input.GetArguments()[1];
+	auto &entry_name = StructType::GetChildName(struct_type, key_index).GetIdentifierName();
+	key = make_uniq<BoundConstantExpression>(Value(entry_name), key->GetAlias(), key->GetQueryLocation());
 	return StructExtractAtFun::GetBindData(key_index);
 }
 

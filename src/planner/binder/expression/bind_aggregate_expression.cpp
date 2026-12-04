@@ -7,6 +7,8 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/parameter_expression.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
@@ -47,7 +49,7 @@ bool BaseSelectBinder::IsFunctionallyDependent(const unique_ptr<Expression> &exp
 	return has_children && are_dependent;
 }
 
-static Value NegatePercentileValue(const Value &v, const bool desc) {
+static Value NegatePercentileValue(const Value &v, const bool desc, const bool negate) {
 	if (v.IsNull()) {
 		return v;
 	}
@@ -61,10 +63,12 @@ static Value NegatePercentileValue(const Value &v, const bool desc) {
 		return v;
 	}
 
+	// The fraction of a descending term is bound as the number its negation is, also when the term sorts another
+	// expression than the values and the sign is kept: a string or a boolean is a fraction there, as it has been.
 	// A zero fraction has no sign to negate (-0 == 0), which would drop the descending order.
 	// Emit a negative zero so the sign survives to the aggregate bind data.
 	if (frac == 0) {
-		return Value::DOUBLE(-0.0);
+		return Value::DOUBLE(negate ? -0.0 : 0.0);
 	}
 
 	const auto &type = v.type();
@@ -72,7 +76,10 @@ static Value NegatePercentileValue(const Value &v, const bool desc) {
 	case LogicalTypeId::DECIMAL: {
 		if (type.InternalType() == PhysicalType::VARCHAR) {
 			// a wide decimal has no HUGEINT representation, the quantile handles it as DOUBLE
-			return Value::DOUBLE(-v.GetValue<double>());
+			return Value::DOUBLE(negate ? -frac : frac);
+		}
+		if (!negate) {
+			return v;
 		}
 		// Negate DECIMALs as DECIMAL.
 		const auto integral = IntegralValue::Get(v);
@@ -93,11 +100,11 @@ static Value NegatePercentileValue(const Value &v, const bool desc) {
 	}
 	default:
 		// Everything else can just be a DOUBLE
-		return Value::DOUBLE(-v.GetValue<double>());
+		return Value::DOUBLE(negate ? -frac : frac);
 	}
 }
 
-static void NegatePercentileFractions(ClientContext &context, unique_ptr<Expression> &bound, bool desc) {
+static void NegatePercentileFractions(ClientContext &context, unique_ptr<Expression> &bound, bool desc, bool negate) {
 	if (!bound->IsFoldable()) {
 		return;
 	}
@@ -107,16 +114,62 @@ static void NegatePercentileFractions(ClientContext &context, unique_ptr<Express
 	if (value.type().id() == LogicalTypeId::LIST && !value.IsNull()) {
 		vector<Value> values;
 		for (const auto &element_val : ListValue::GetChildren(value)) {
-			values.push_back(NegatePercentileValue(element_val, desc));
+			values.push_back(NegatePercentileValue(element_val, desc, negate));
 		}
 		if (values.empty()) {
 			throw BinderException("Empty list in percentile not allowed");
 		}
 		bound = make_uniq<BoundConstantExpression>(Value::LIST(values), bound->GetAlias(), bound->GetQueryLocation());
 	} else {
-		bound = make_uniq<BoundConstantExpression>(NegatePercentileValue(value, desc), bound->GetAlias(),
+		bound = make_uniq<BoundConstantExpression>(NegatePercentileValue(value, desc, negate), bound->GetAlias(),
 		                                           bound->GetQueryLocation());
 	}
+}
+
+//! The parameters of an expression, in the order they are written
+static void ExtractParameters(const ParsedExpression &expr, vector<Identifier> &parameters) {
+	if (expr.GetExpressionClass() == ExpressionClass::PARAMETER) {
+		parameters.push_back(expr.Cast<ParameterExpression>().Identifier());
+	}
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](const ParsedExpression &child) { ExtractParameters(child, parameters); });
+}
+
+//! Whether the single descending ORDER BY term of a quantile sorts its values: it supplies them (WITHIN GROUP) or it
+//! is the value argument. Any other term sorts the input of an aggregate that does not depend on its order.
+//! The term is the value argument if both are written alike or bind to the same expression. The latter is only known
+//! once both are bound: compare_bound is set and the answer is no until then.
+static bool OrderBySortsQuantileValues(Binder &binder, const FunctionExpression &aggr, bool &compare_bound) {
+	if (aggr.GetArguments().size() < 2) {
+		return true;
+	}
+	auto &values = aggr.GetArguments()[0].GetExpression();
+	auto &order = *aggr.OrderBy()->orders[0].expression;
+	if (order.Equals(values)) {
+		return true;
+	}
+	if (values.HasSubquery() || order.HasSubquery()) {
+		// bound subqueries are never equal: compare what is written, with the columns around the subqueries qualified
+		// as they are to match the keys of a GROUP BY
+		auto qualified_values = values.Copy();
+		auto qualified_order = order.Copy();
+		ExpressionBinder::QualifyColumnNames(binder, qualified_values);
+		ExpressionBinder::QualifyColumnNames(binder, qualified_order);
+		return qualified_order->Equals(*qualified_values);
+	}
+	if (values.HasParameter() || order.HasParameter()) {
+		// a parameter is bound as its value once it has one: two expressions that bind alike are only the same
+		// expression if they also name the same parameters
+		vector<Identifier> value_parameters;
+		vector<Identifier> order_parameters;
+		ExtractParameters(values, value_parameters);
+		ExtractParameters(order, order_parameters);
+		if (value_parameters != order_parameters) {
+			return false;
+		}
+	}
+	compare_bound = true;
+	return false;
 }
 
 BindResult BaseSelectBinder::BindAggregate(FunctionExpression &aggr, AggregateFunctionCatalogEntry &func, idx_t depth) {
@@ -173,7 +226,9 @@ BindResult BaseSelectBinder::BindAggregate(FunctionExpression &aggr, AggregateFu
 	// We also have to handle ORDER BY in the argument list, so note how many arguments we should have
 	// and only inject the ordering expression if there are too few.
 	idx_t ordered_set_agg = 0;
+	bool descending = false;
 	bool negate_fractions = false;
+	bool compare_bound = false;
 	if (aggr.OrderBy() && aggr.OrderBy()->orders.size() == 1) {
 		const auto &func_name = aggr.FunctionName();
 		if (func_name == "mode") {
@@ -184,7 +239,8 @@ BindResult BaseSelectBinder::BindAggregate(FunctionExpression &aggr, AggregateFu
 			auto &config = DBConfig::GetConfig(context);
 			const auto &order = aggr.OrderBy()->orders[0];
 			const auto sense = config.ResolveOrder(context, order.type);
-			negate_fractions = (sense == OrderType::DESCENDING);
+			descending = (sense == OrderType::DESCENDING);
+			negate_fractions = descending && OrderBySortsQuantileValues(binder, aggr, compare_bound);
 		}
 	}
 
@@ -199,7 +255,7 @@ BindResult BaseSelectBinder::BindAggregate(FunctionExpression &aggr, AggregateFu
 			bound_arguments.push_back(BindChild(child.GetExpressionMutable(), 0, error, child.GetName()));
 			// We have to negate the fractions for PERCENTILE_XXXX DESC
 			if (!error.HasError() && ordered_set_agg && i == aggr.GetArguments().size() - 1) {
-				NegatePercentileFractions(context, bound_arguments.back(), negate_fractions);
+				NegatePercentileFractions(context, bound_arguments.back(), descending, negate_fractions);
 			}
 		}
 	}
@@ -231,6 +287,11 @@ BindResult BaseSelectBinder::BindAggregate(FunctionExpression &aggr, AggregateFu
 	if (error.HasError()) {
 		// the arguments decided that this level owns the aggregate, so a child that does not bind here is an error
 		return BindResult(std::move(error));
+	}
+
+	if (compare_bound && bound_orders[0]->Equals(*bound_arguments[0])) {
+		// the term is the value argument in another spelling
+		NegatePercentileFractions(context, bound_arguments.back(), true, true);
 	}
 
 	if (aggr.Filter()) {

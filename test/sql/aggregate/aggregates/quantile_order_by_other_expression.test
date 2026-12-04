@@ -1,0 +1,433 @@
+# name: test/sql/aggregate/aggregates/quantile_order_by_other_expression.test
+# description: The ORDER BY of a quantile makes it descending only if it sorts the values of the quantile
+# group: [aggregates]
+
+statement ok
+CREATE TABLE numbers AS SELECT i, i % 5 AS g, {'a': i} AS st, printf('%02d', i) AS s, [i, i + 1] AS l FROM range(40) t(i);
+
+statement ok
+CREATE TABLE other AS SELECT i FROM range(40) t(i);
+
+# an ORDER BY on another expression does not sort the values: the quantile stays ascending
+query IIII
+SELECT quantile_disc(i, 0.25), quantile_disc(i, 0.25 ORDER BY g DESC), quantile_disc(i, 0.25 ORDER BY g),
+       quantile_disc(i, 0.25 ORDER BY g DESC, i)
+FROM numbers;
+----
+9	9	9	9
+
+query RRT
+SELECT quantile_cont(i, 0.25), quantile_cont(i, 0.25 ORDER BY g DESC), quantile_cont(i, [0.25, 0.5] ORDER BY g DESC)
+FROM numbers;
+----
+9.75	9.75	[9.75, 19.5]
+
+query TT
+SELECT quantile_disc(i, [0.25, 0.5] ORDER BY g DESC), quantile_disc(i, [0.25, 0.5] ORDER BY g DESC NULLS FIRST)
+FROM numbers;
+----
+[9, 19]	[9, 19]
+
+# the ORDER BY on the value argument makes the quantile descending
+query IRT
+SELECT quantile_disc(i, 0.25 ORDER BY i DESC), quantile_cont(i, 0.25 ORDER BY i DESC),
+       quantile_disc(i, [0.25, 0.5] ORDER BY i DESC)
+FROM numbers;
+----
+30	29.25	[30, 20]
+
+query II
+SELECT quantile_disc(i, 0.25 ORDER BY i), quantile_disc(i, 0.25 ORDER BY i ASC NULLS FIRST) FROM numbers;
+----
+9	9
+
+# the term is the value argument if both bind to the same expression, however they are written:
+# a qualified, quoted or bracketed column
+query IIII
+SELECT quantile_disc(numbers.i, 0.25 ORDER BY i DESC), quantile_disc(i, 0.25 ORDER BY "I" DESC),
+       quantile_disc(i, 0.25 ORDER BY (i) DESC), quantile_disc(i + g, 0.25 ORDER BY numbers.i + numbers.g DESC)
+FROM numbers;
+----
+30	30	30	32
+
+# a column by its position
+query II
+SELECT quantile_disc(i, 0.25 ORDER BY #1 DESC), quantile_disc(#1, 0.25 ORDER BY i DESC) FROM numbers;
+----
+30	30
+
+# the entry of a struct and the name of a collation in another case, a type by its alias
+query IITI
+SELECT quantile_disc(st.a, 0.25 ORDER BY st.A DESC), quantile_disc(st.a, 0.25 ORDER BY NUMBERS.ST.A DESC),
+       quantile_disc(s COLLATE NOCASE, 0.25 ORDER BY s COLLATE nocase DESC),
+       quantile_disc(i::INTEGER, 0.25 ORDER BY i::INT4 DESC)
+FROM numbers;
+----
+30	30	30	30
+
+# a function that is qualified, called on its argument or written in another case
+query III
+SELECT quantile_disc(abs(i), 0.25 ORDER BY main.abs(i) DESC), quantile_disc(abs(i), 0.25 ORDER BY i.abs() DESC),
+       quantile_disc(abs(i), 0.25 ORDER BY ABS(numbers.i) DESC)
+FROM numbers;
+----
+30	30	30
+
+# the parameter of a lambda by another name
+query I
+SELECT quantile_disc(list_sum(list_transform(l, lambda x: x + i)), 0.25
+                     ORDER BY list_sum(list_transform(l, lambda y: y + i)) DESC)
+FROM numbers;
+----
+121
+
+# a macro and what it expands to
+statement ok
+CREATE MACRO negated(x) AS -x;
+
+query II
+SELECT quantile_disc(negated(i), 0.25 ORDER BY -i DESC), quantile_disc(-i, 0.25 ORDER BY negated(i) DESC) FROM numbers;
+----
+-9	-9
+
+# a column that only the aggregate reads, where a name of the select list is in scope
+query I
+SELECT g AS i FROM numbers GROUP BY g HAVING quantile_disc(numbers.i, 0.25 ORDER BY i DESC) > 30 ORDER BY g;
+----
+1
+2
+3
+4
+
+# a column of an enclosing query, qualified in one place
+query II
+SELECT g, (SELECT quantile_disc(i, 0.25 ORDER BY o.i DESC)) FROM numbers o GROUP BY g ORDER BY g;
+----
+0	30
+1	31
+2	32
+3	33
+4	34
+
+query I
+SELECT (SELECT quantile_disc(i + x, 0.25 ORDER BY i + r.x DESC) FROM numbers) FROM (SELECT 100 AS x) r;
+----
+130
+
+# an expression over the value argument, a cast of it, the other operand order and the same function under
+# another name are other expressions
+query IIIII
+SELECT quantile_disc(i, 0.25 ORDER BY -i DESC), quantile_disc(i, 0.25 ORDER BY i + 0 DESC),
+       quantile_disc(i, 0.25 ORDER BY 1 DESC), quantile_disc(i + g, 0.25 ORDER BY g + i DESC),
+       quantile_disc(abs(i), 0.25 ORDER BY @i DESC)
+FROM numbers;
+----
+9	9	9	11	9
+
+query RRI
+SELECT quantile_disc(i::DOUBLE, 0.25 ORDER BY i DESC), quantile_disc(i::DOUBLE, 0.25 ORDER BY i::FLOAT8 DESC),
+       quantile_disc(i, 0.25 ORDER BY i::INTEGER DESC)
+FROM numbers;
+----
+9.0	30.0	9
+
+query I
+SELECT quantile_disc(st.a, 0.25 ORDER BY st['a'] DESC) FROM numbers;
+----
+9
+
+# so is another column with the same values, also the other side of a join column
+query II
+SELECT quantile_disc(other.i, 0.25 ORDER BY numbers.i DESC), quantile_disc(numbers.i, 0.25 ORDER BY numbers.i DESC)
+FROM numbers, other WHERE other.i = numbers.i;
+----
+9	30
+
+query III
+SELECT quantile_disc(i, 0.25 ORDER BY numbers.i DESC), quantile_disc(numbers.i, 0.25 ORDER BY i DESC),
+       quantile_disc(i, 0.25 ORDER BY other.i DESC)
+FROM numbers JOIN other USING (i);
+----
+30	30	9
+
+# a bound subquery is never equal to another one: a value argument with a subquery is the term if both are written
+# alike, the columns around the subquery qualified as they are for the keys of a GROUP BY
+query III
+SELECT quantile_disc(i + (SELECT 0), 0.25 ORDER BY i + (SELECT 0) DESC),
+       quantile_disc(numbers.i + (SELECT 0), 0.25 ORDER BY i + (SELECT 0) DESC),
+       quantile_disc(i - (SELECT min(i) FROM numbers), 0.25 ORDER BY "I" - (SELECT min(i) FROM numbers) DESC)
+FROM numbers;
+----
+30	30	30
+
+query I
+SELECT g AS i FROM numbers GROUP BY g
+HAVING quantile_disc(numbers.i + (SELECT 0), 0.25 ORDER BY i + (SELECT 0) DESC) > 30 ORDER BY g;
+----
+1
+2
+3
+4
+
+query II
+SELECT g, (SELECT quantile_disc(i + (SELECT 0), 0.25 ORDER BY o.i + (SELECT 0) DESC)) FROM numbers o GROUP BY g ORDER BY g;
+----
+0	30
+1	31
+2	32
+3	33
+4	34
+
+query III
+SELECT quantile_disc(i + (SELECT 0), 0.25 ORDER BY i + (SELECT 1) DESC),
+       quantile_disc(i - (SELECT min(i) FROM numbers), 0.25 ORDER BY i - (SELECT min(numbers.i) FROM numbers) DESC),
+       quantile_disc(i::INTEGER + (SELECT 0), 0.25 ORDER BY i::INT4 + (SELECT 0) DESC)
+FROM numbers;
+----
+9	9	9
+
+# a macro repeats its argument
+statement ok
+CREATE MACRO descending_quantile(x, f) AS quantile_disc(x, f ORDER BY x DESC);
+
+query IIII
+SELECT descending_quantile(i, 0.25), descending_quantile(i + g, 0.25),
+       descending_quantile(i - (SELECT min(i) FROM numbers), 0.25), descending_quantile(i + (SELECT 0), [0.25, 0.5])
+FROM numbers;
+----
+30	32	30	[30, 20]
+
+statement ok
+CREATE MACRO quantile_sorted_by(x, o, f) AS quantile_disc(x, f ORDER BY o DESC);
+
+query III
+SELECT quantile_sorted_by(i, numbers.i, 0.25), quantile_sorted_by(i, g, 0.25), quantile_sorted_by(i, i + (SELECT 0), 0.25)
+FROM numbers;
+----
+30	9	9
+
+# a volatile value argument that is repeated is taken for the term
+query I
+SELECT quantile_disc(random(), 0.01 ORDER BY random() DESC) > 0.5 FROM range(10000);
+----
+true
+
+# the direction is resolved as for any ORDER BY
+statement ok
+SET default_order = 'DESC';
+
+query III
+SELECT quantile_disc(i, 0.25 ORDER BY i), quantile_disc(i, 0.25 ORDER BY g), quantile_disc(i, 0.25 ORDER BY i ASC)
+FROM numbers;
+----
+30	9	9
+
+statement ok
+RESET default_order;
+
+statement ok
+PREPARE fractions AS SELECT quantile_disc(i, ? ORDER BY g DESC), quantile_disc(i, ? ORDER BY i DESC) FROM numbers;
+
+query II
+EXECUTE fractions(0.25, 0.25);
+----
+9	30
+
+# a parameter is bound as its value: two expressions are the same only if they name the same parameters
+statement ok
+PREPARE shifted AS
+SELECT quantile_disc(i + $1, 0.25 ORDER BY i + $1 DESC), quantile_disc(i + $1, 0.25 ORDER BY i + $2 DESC),
+       quantile_disc(i::INTEGER + $1, 0.25 ORDER BY i::INT4 + $1 DESC)
+FROM numbers;
+
+query III
+EXECUTE shifted(1, 1);
+----
+31	10	31
+
+query III
+EXECUTE shifted(1, 2);
+----
+31	10	31
+
+statement ok
+PREPARE numbered AS SELECT quantile_disc(i + ?, 0.25 ORDER BY i + ? DESC) FROM numbers;
+
+query I
+EXECUTE numbered(1, 1);
+----
+10
+
+# with the values in the ORDER BY only, any expression supplies them
+query IIRI
+SELECT percentile_disc(0.25) WITHIN GROUP (ORDER BY i DESC), percentile_disc(0.25) WITHIN GROUP (ORDER BY g DESC),
+       percentile_cont(0.25) WITHIN GROUP (ORDER BY g DESC), quantile_disc(0.25 ORDER BY g DESC)
+FROM numbers;
+----
+30	3	3.0	3
+
+query ITT
+SELECT g, quantile_disc(i, [0.25, 0.75] ORDER BY g DESC), quantile_disc(i, [0.25, 0.75] ORDER BY i DESC)
+FROM numbers GROUP BY g ORDER BY g;
+----
+0	[5, 25]	[30, 10]
+1	[6, 26]	[31, 11]
+2	[7, 27]	[32, 12]
+3	[8, 28]	[33, 13]
+4	[9, 29]	[34, 14]
+
+# a view keeps both spellings
+statement ok
+CREATE VIEW quartiles AS
+SELECT quantile_disc(i, 0.25 ORDER BY g DESC) AS other, quantile_disc(i, 0.25 ORDER BY numbers.i DESC) AS argument,
+       percentile_disc(0.25) WITHIN GROUP (ORDER BY i DESC) AS ordered_set
+FROM numbers;
+
+query III
+SELECT * FROM quartiles;
+----
+9	30	30
+
+# a descending term binds the fraction as a number, whatever it sorts: a string, a boolean and a list of strings
+# are fractions there, as they have been, and not with an ascending term or without one
+query IIIT
+SELECT quantile_disc(i, '0.25' ORDER BY g DESC), quantile_disc(i, '0.25' ORDER BY i DESC),
+       quantile_disc(i, true ORDER BY g DESC), quantile_disc(i, ['0.25'] ORDER BY g DESC)
+FROM numbers;
+----
+9	30	39	[9]
+
+query IRI
+SELECT quantile_disc(7, '0.25' ORDER BY i DESC), quantile_cont(i, '0.5' ORDER BY g DESC),
+       quantile_disc(i, 0.25::VARCHAR ORDER BY g DESC)
+FROM numbers;
+----
+7	19.5	9
+
+query II
+EXECUTE fractions('0.25', '0.25');
+----
+9	30
+
+statement error
+SELECT quantile_disc(i, '0.25' ORDER BY g) FROM numbers;
+----
+Could not choose a best candidate function
+
+statement error
+SELECT quantile_disc(i, '0.25') FROM numbers;
+----
+Could not choose a best candidate function
+
+# a zero fraction of a term on another expression is the minimum
+query IIT
+SELECT quantile_disc(i, 0 ORDER BY g DESC), quantile_disc(i, 0 ORDER BY i DESC), quantile_disc(i, [0, 1] ORDER BY g DESC)
+FROM numbers;
+----
+0	39	[0, 39]
+
+# a fraction too wide for a HUGEINT
+query II
+SELECT quantile_cont(i, 0.123456789012345678901234567890123456789 ORDER BY g DESC) < 5,
+       quantile_cont(i, 0.123456789012345678901234567890123456789 ORDER BY i DESC) > 34
+FROM numbers;
+----
+true	true
+
+# a negative fraction asks for the descending quantile, as without the ORDER BY
+query II
+SELECT quantile_disc(i, -0.25), quantile_disc(i, -0.25 ORDER BY g, i) FROM numbers;
+----
+30	30
+
+# the fraction of a quantile with a single ORDER BY term is checked as the fraction of an ordered-set aggregate,
+# whatever the term sorts
+statement error
+SELECT quantile_disc(i, -0.25 ORDER BY g) FROM numbers;
+----
+PERCENTILEs can only take parameters in the range [0, 1]
+
+statement error
+SELECT quantile_disc(i, -0.25 ORDER BY g DESC) FROM numbers;
+----
+PERCENTILEs can only take parameters in the range [0, 1]
+
+statement error
+SELECT quantile_disc(i, [] ORDER BY g DESC) FROM numbers;
+----
+Empty list in percentile not allowed
+
+# and it is checked before the ORDER BY is bound
+statement error
+SELECT quantile_disc(i, 1.5 ORDER BY nosuch DESC) FROM numbers;
+----
+PERCENTILEs can only take parameters in the range [0, 1]
+
+statement error
+SELECT quantile_disc(i, 0.25 ORDER BY nosuch DESC) FROM numbers;
+----
+"nosuch" not found
+
+# a single term on another expression is dropped when the aggregate is bound: it is not evaluated
+query II
+SELECT quantile_disc(i, 0.25 ORDER BY error('not evaluated')), quantile_disc(i, 0.25 ORDER BY error('not evaluated') DESC)
+FROM numbers;
+----
+9	9
+
+# the exported state follows the same rule
+query II
+SELECT finalize(quantile_disc(i, 0.25 ORDER BY g DESC) EXPORT_STATE),
+       finalize(quantile_disc(i, 0.25 ORDER BY numbers.i DESC) EXPORT_STATE)
+FROM numbers;
+----
+9	30
+
+# and is the state of the quantile without the ORDER BY
+query II
+SELECT finalize(combine((SELECT quantile_disc(i, 0.25 ORDER BY g DESC) EXPORT_STATE FROM numbers WHERE i < 20),
+                        (SELECT quantile_disc(i, 0.25) EXPORT_STATE FROM numbers WHERE i >= 20))),
+       finalize(combine((SELECT quantile_disc(i, 0.25 ORDER BY numbers.i DESC) EXPORT_STATE FROM numbers WHERE i < 20),
+                        (SELECT quantile_disc(i, 0.25 ORDER BY i DESC) EXPORT_STATE FROM numbers WHERE i >= 20)));
+----
+9	30
+
+statement error
+SELECT finalize(combine((SELECT quantile_cont(i, 0.5 ORDER BY g DESC) EXPORT_STATE FROM numbers WHERE i < 20),
+                        (SELECT quantile_cont(i, 0.5 ORDER BY i DESC) EXPORT_STATE FROM numbers WHERE i >= 20)));
+----
+Cannot COMBINE aggregate states of "quantile_cont" that were created with different parameters
+
+# DISTINCT
+query III
+SELECT quantile_disc(DISTINCT g, 0.25 ORDER BY g DESC), quantile_disc(DISTINCT g, 0.25 ORDER BY i),
+       quantile_disc(DISTINCT g, 0.25 ORDER BY i DESC)
+FROM numbers;
+----
+3	1	1
+
+# the window function does not take the ORDER BY as the ordered-set clause
+query II
+SELECT DISTINCT quantile_disc(i, 0.25 ORDER BY i DESC) OVER (), quantile_disc(i, 0.25 ORDER BY g DESC) OVER ()
+FROM numbers;
+----
+9	9
+
+# other ordered aggregates sort by the expression
+query TIIR
+SELECT list(i ORDER BY g DESC, i)[1:3], first(i ORDER BY g DESC, i DESC), last(i ORDER BY g DESC, i DESC),
+       median(i ORDER BY g DESC)
+FROM numbers;
+----
+[4, 9, 14]	39	0	19.5
+
+# the single term is dropped by the binder, so the optimizer is not needed for it
+statement ok
+PRAGMA disable_optimizer;
+
+query IIII
+SELECT quantile_disc(i, 0.25 ORDER BY error('not evaluated')), quantile_disc(i, 0.25 ORDER BY g DESC),
+       quantile_disc(i, 0.25 ORDER BY numbers.i DESC), quantile_disc(st.a, 0.25 ORDER BY st.A DESC)
+FROM numbers;
+----
+9	9	30	30

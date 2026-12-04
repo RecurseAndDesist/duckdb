@@ -33,11 +33,11 @@ SELECT * FROM test_structs WHERE i.a > 2;
 ----
 {'a': 3, 'b': true}
 
-# Ensure it works with case insensitive struct field names
+# Ensure it works with case insensitive struct field names: the filter is on the entry, by its name
 query II
 EXPLAIN SELECT * FROM test_structs WHERE i.A < 2;
 ----
-physical_plan	<REGEX>:.*Filters:.*struct_extract\(i, 'A'\).*<.*2.*
+physical_plan	<REGEX>:.*Filters:.*struct_extract\(i, 'a'\).*<.*2.*
 
 query I
 SELECT * FROM test_structs WHERE i.A < 2;
