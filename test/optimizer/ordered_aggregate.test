@@ -79,3 +79,25 @@ EXPLAIN SELECT SUM(i) FROM integers
 query I nosort order_by_sum
 EXPLAIN SELECT SUM(i ORDER BY i) FROM integers
 ----
+
+# an ORDER BY on another expression than the values of a quantile is removed
+query I nosort order_by_quantile
+EXPLAIN SELECT QUANTILE_DISC(i, 0.25) FROM integers
+----
+
+query I nosort order_by_quantile
+EXPLAIN SELECT QUANTILE_DISC(i, 0.25 ORDER BY grp DESC) FROM integers
+----
+
+query I nosort order_by_quantile
+EXPLAIN SELECT QUANTILE_DISC(i, 0.25 ORDER BY grp DESC, i) FROM integers
+----
+
+# an ORDER BY on the values of a quantile makes it the descending quantile
+query I nosort order_by_quantile_desc
+EXPLAIN SELECT QUANTILE_DISC(i, -0.25) FROM integers
+----
+
+query I nosort order_by_quantile_desc
+EXPLAIN SELECT QUANTILE_DISC(i, 0.25 ORDER BY i DESC) FROM integers
+----

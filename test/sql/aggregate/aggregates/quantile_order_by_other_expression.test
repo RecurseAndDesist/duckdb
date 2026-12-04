@@ -1,0 +1,179 @@
+# name: test/sql/aggregate/aggregates/quantile_order_by_other_expression.test
+# description: The ORDER BY of a quantile makes it descending only if it sorts the values of the quantile
+# group: [aggregates]
+
+statement ok
+CREATE TABLE numbers AS SELECT i, i % 5 AS g FROM range(40) t(i);
+
+# an ORDER BY on another expression does not sort the values: the quantile stays ascending
+query IIII
+SELECT quantile_disc(i, 0.25), quantile_disc(i, 0.25 ORDER BY g DESC), quantile_disc(i, 0.25 ORDER BY g),
+       quantile_disc(i, 0.25 ORDER BY g DESC, i)
+FROM numbers;
+----
+9	9	9	9
+
+query RRT
+SELECT quantile_cont(i, 0.25), quantile_cont(i, 0.25 ORDER BY g DESC), quantile_cont(i, [0.25, 0.5] ORDER BY g DESC)
+FROM numbers;
+----
+9.75	9.75	[9.75, 19.5]
+
+query TT
+SELECT quantile_disc(i, [0.25, 0.5] ORDER BY g DESC), quantile_disc(i, [0.25, 0.5] ORDER BY g DESC NULLS FIRST)
+FROM numbers;
+----
+[9, 19]	[9, 19]
+
+# an expression over the value argument is another expression, whatever order it implies
+query III
+SELECT quantile_disc(i, 0.25 ORDER BY -i DESC), quantile_disc(i, 0.25 ORDER BY i + 0 DESC),
+       quantile_disc(i, 0.25 ORDER BY 1 DESC)
+FROM numbers;
+----
+9	9	9
+
+# the ORDER BY on the value argument still makes the quantile descending
+query IIRT
+SELECT quantile_disc(i, 0.25 ORDER BY i DESC), quantile_disc(numbers.i, 0.25 ORDER BY i DESC),
+       quantile_cont(i, 0.25 ORDER BY i DESC), quantile_disc(i, [0.25, 0.5] ORDER BY i DESC)
+FROM numbers;
+----
+30	30	29.25	[30, 20]
+
+query II
+SELECT quantile_disc(i, 0.25 ORDER BY i), quantile_disc(i, 0.25 ORDER BY i ASC NULLS FIRST) FROM numbers;
+----
+9	9
+
+query II
+SELECT quantile_disc(i + g, 0.25 ORDER BY i + g DESC), quantile_disc(i + g, 0.25 ORDER BY g + i DESC) FROM numbers;
+----
+32	11
+
+# another column with the same values, and a cast of the value argument, are other expressions
+query II
+SELECT quantile_disc(n.i, 0.25 ORDER BY numbers.i DESC), quantile_disc(numbers.i, 0.25 ORDER BY numbers.i DESC)
+FROM numbers, numbers n WHERE n.i = numbers.i;
+----
+9	30
+
+query RR
+SELECT quantile_disc(i::DOUBLE, 0.25 ORDER BY i DESC), quantile_disc(i::DOUBLE, 0.25 ORDER BY i::DOUBLE DESC) FROM numbers;
+----
+9.0	30.0
+
+# the direction is resolved as for any ORDER BY
+statement ok
+SET default_order = 'DESC';
+
+query III
+SELECT quantile_disc(i, 0.25 ORDER BY i), quantile_disc(i, 0.25 ORDER BY g), quantile_disc(i, 0.25 ORDER BY i ASC)
+FROM numbers;
+----
+30	9	9
+
+statement ok
+RESET default_order;
+
+statement ok
+PREPARE fractions AS SELECT quantile_disc(i, ? ORDER BY g DESC), quantile_disc(i, ? ORDER BY i DESC) FROM numbers;
+
+query II
+EXECUTE fractions(0.25, 0.25);
+----
+9	30
+
+# with the values in the ORDER BY only, any expression supplies them
+query IIRI
+SELECT percentile_disc(0.25) WITHIN GROUP (ORDER BY i DESC), percentile_disc(0.25) WITHIN GROUP (ORDER BY g DESC),
+       percentile_cont(0.25) WITHIN GROUP (ORDER BY g DESC), quantile_disc(0.25 ORDER BY g DESC)
+FROM numbers;
+----
+30	3	3.0	3
+
+query IT
+SELECT g, quantile_disc(i, [0.25, 0.75] ORDER BY g DESC) FROM numbers GROUP BY g ORDER BY g;
+----
+0	[5, 25]
+1	[6, 26]
+2	[7, 27]
+3	[8, 28]
+4	[9, 29]
+
+query IT
+SELECT g, quantile_disc(i, [0.25, 0.75] ORDER BY i DESC) FROM numbers GROUP BY g ORDER BY g;
+----
+0	[30, 10]
+1	[31, 11]
+2	[32, 12]
+3	[33, 13]
+4	[34, 14]
+
+# a view keeps both spellings
+statement ok
+CREATE VIEW quartiles AS
+SELECT quantile_disc(i, 0.25 ORDER BY g DESC) AS other, quantile_disc(i, 0.25 ORDER BY i DESC) AS argument,
+       percentile_disc(0.25) WITHIN GROUP (ORDER BY i DESC) AS ordered_set
+FROM numbers;
+
+query III
+SELECT * FROM quartiles;
+----
+9	30	30
+
+# a negative fraction asks for the descending quantile, as without the ORDER BY
+query III
+SELECT quantile_disc(i, -0.25), quantile_disc(i, -0.25 ORDER BY g), quantile_disc(i, -0.25 ORDER BY g, i)
+FROM numbers;
+----
+30	30	30
+
+# the fraction of an ordered-set quantile is not negative
+statement error
+SELECT quantile_disc(i, -0.25 ORDER BY i) FROM numbers;
+----
+PERCENTILEs can only take parameters in the range [0, 1]
+
+statement error
+SELECT percentile_disc(-0.25) WITHIN GROUP (ORDER BY g) FROM numbers;
+----
+PERCENTILEs can only take parameters in the range [0, 1]
+
+statement error
+SELECT quantile_disc(i, 1.5 ORDER BY g) FROM numbers;
+----
+QUANTILE can only take parameters in the range [-1, 1]
+
+# an ordered-set quantile without a fraction
+statement error
+SELECT quantile_disc(ORDER BY i DESC) FROM numbers;
+----
+QUANTILE requires a range argument between [0, 1]
+
+# the exported state follows the same rule
+query II
+SELECT finalize(quantile_disc(i, 0.25 ORDER BY g DESC) EXPORT_STATE),
+       finalize(quantile_disc(i, 0.25 ORDER BY i DESC) EXPORT_STATE)
+FROM numbers;
+----
+9	30
+
+# DISTINCT: the ORDER BY has to be an argument, as for any other aggregate
+query II
+SELECT quantile_disc(DISTINCT g, 0.25 ORDER BY g DESC), quantile_disc(DISTINCT g, 0.25) FROM numbers;
+----
+3	1
+
+statement error
+SELECT quantile_disc(DISTINCT g, 0.25 ORDER BY i DESC) FROM numbers;
+----
+In a DISTINCT aggregate, ORDER BY expressions must appear in the argument list
+
+# other ordered aggregates sort by the expression
+query TIIR
+SELECT list(i ORDER BY g DESC, i)[1:3], first(i ORDER BY g DESC, i DESC), last(i ORDER BY g DESC, i DESC),
+       median(i ORDER BY g DESC)
+FROM numbers;
+----
+[4, 9, 14]	39	0	19.5

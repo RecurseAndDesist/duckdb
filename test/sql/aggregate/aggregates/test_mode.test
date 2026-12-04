@@ -336,3 +336,14 @@ SELECT count(*) FROM (SELECT DISTINCT g, mode(s) OVER (PARTITION BY g) m, entrop
 JOIN (SELECT g, mode(s) m, entropy(s) e FROM parallel_mode GROUP BY g) r USING (g) WHERE w.m != r.m OR abs(w.e - r.e) > 1e-9;
 ----
 0
+
+# a constant argument of mode is no fraction of an ordered-set aggregate
+query III
+SELECT mode(2 ORDER BY i), mode(2 ORDER BY 2), mode(i % 5 ORDER BY i DESC) FROM range(40) t(i);
+----
+2	2	4
+
+query II
+SELECT mode() WITHIN GROUP (ORDER BY i % 5), mode() WITHIN GROUP (ORDER BY i % 5 DESC) FROM range(40) t(i);
+----
+0	4
