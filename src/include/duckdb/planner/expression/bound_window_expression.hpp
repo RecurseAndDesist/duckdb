@@ -144,6 +144,9 @@ public:
 	bool HasRangeOffsets() const {
 		return range_start || range_end;
 	}
+	//! Whether a frame boundary is volatile. The window computes its boundaries for every row it reads, so a rule
+	//! that keeps rows from the window, or replaces the window, changes the number of calls
+	bool HasVolatileBoundary() const;
 	//! Replaces the offsets of a RANGE frame by the frame endpoints, and casts the ordering key to their type
 	void LowerRangeFrame();
 	//! Whether the RANGE frame is one LowerRangeFrame can lower and the window operator can run. The binder builds

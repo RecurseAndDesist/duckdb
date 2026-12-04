@@ -1,0 +1,162 @@
+# name: test/sql/window/test_window_volatile_boundary.test
+# description: A rule that limits or replaces a window keeps the calls of a volatile frame boundary
+# group: [window]
+
+# the calls of a sequence are counted
+statement ok
+SET threads=1
+
+statement ok
+CREATE TABLE keys_integer(k INTEGER PRIMARY KEY)
+
+statement ok
+CREATE TABLE keys_bigint(k BIGINT PRIMARY KEY)
+
+statement ok
+CREATE TABLE keys_hugeint(k HUGEINT PRIMARY KEY)
+
+statement ok
+CREATE TABLE keys_double(k DOUBLE PRIMARY KEY)
+
+statement ok
+INSERT INTO keys_integer SELECT i FROM range(3000) r(i)
+
+statement ok
+INSERT INTO keys_bigint SELECT i FROM range(3000) r(i)
+
+statement ok
+INSERT INTO keys_hugeint SELECT i FROM range(3000) r(i)
+
+statement ok
+INSERT INTO keys_double SELECT i FROM range(3000) r(i)
+
+# The window computes its frame boundaries for every row it reads, also for a function that does not read the frame.
+# Window fusion keeps all rows but the first ones from the window, and top-N window elimination replaces the window
+# by an aggregate without a frame. Both leave a window with a volatile boundary alone: the offset is called once for
+# every row, whatever the type of the key, as it is with the rules disabled. The frame of an INTEGER key over the
+# BIGINT offset is BIGINT, the other keys have the type of their frame
+foreach disabled_optimizers '' 'window_fusion' 'top_n_window_elimination' 'window_fusion,top_n_window_elimination'
+
+statement ok
+SET disabled_optimizers={disabled_optimizers}
+
+foreach keys keys_integer keys_bigint keys_hugeint keys_double
+
+foreach function rank dense_rank row_number
+
+statement ok
+CREATE OR REPLACE SEQUENCE frame_seq START 1
+
+query I
+SELECT count(*) FROM (SELECT {function}() OVER (ORDER BY k RANGE BETWEEN nextval('frame_seq') PRECEDING AND CURRENT ROW) AS r FROM {keys}) WHERE r = 1
+----
+1
+
+query I
+SELECT nextval('frame_seq') - 1
+----
+3000
+
+statement ok
+CREATE OR REPLACE SEQUENCE frame_seq START 1
+
+query I
+SELECT count(*) FROM (SELECT {function}() OVER (ORDER BY k DESC RANGE BETWEEN UNBOUNDED PRECEDING AND nextval('frame_seq') FOLLOWING) AS r FROM {keys}) WHERE r <= 2
+----
+2
+
+query I
+SELECT nextval('frame_seq') - 1
+----
+3000
+
+# a ROWS frame
+statement ok
+CREATE OR REPLACE SEQUENCE frame_seq START 1
+
+query I
+SELECT count(*) FROM (SELECT {function}() OVER (ORDER BY k ROWS BETWEEN nextval('frame_seq') PRECEDING AND CURRENT ROW) AS r FROM {keys}) WHERE r < 3
+----
+2
+
+query I
+SELECT nextval('frame_seq') - 1
+----
+3000
+
+endloop
+
+endloop
+
+endloop
+
+statement ok
+RESET disabled_optimizers
+
+statement ok
+SET explain_output='physical_only'
+
+# no limit and no aggregate in place of the window
+foreach keys keys_integer keys_bigint
+
+query II
+EXPLAIN SELECT k FROM {keys} QUALIFY rank() OVER (ORDER BY k RANGE BETWEEN nextval('frame_seq') PRECEDING AND CURRENT ROW) = 1
+----
+physical_plan	<!REGEX>:.*Limit.*
+
+query II
+EXPLAIN SELECT k FROM {keys} QUALIFY row_number() OVER (ORDER BY k RANGE BETWEEN nextval('frame_seq') PRECEDING AND CURRENT ROW) <= 2
+----
+physical_plan	<REGEX>:.*row_number\(\) OVER.*
+
+query II
+EXPLAIN SELECT k FROM {keys} QUALIFY row_number() OVER (ORDER BY k RANGE BETWEEN nextval('frame_seq') PRECEDING AND CURRENT ROW) <= 2
+----
+physical_plan	<!REGEX>:.*(Limit|arg_min).*
+
+query II
+EXPLAIN SELECT k FROM {keys} QUALIFY row_number() OVER (ORDER BY k ROWS BETWEEN nextval('frame_seq') PRECEDING AND CURRENT ROW) = 1
+----
+physical_plan	<REGEX>:.*row_number\(\) OVER.*
+
+query II
+EXPLAIN SELECT k FROM {keys} QUALIFY row_number() OVER (ORDER BY k ROWS BETWEEN nextval('frame_seq') PRECEDING AND CURRENT ROW) = 1
+----
+physical_plan	<!REGEX>:.*Limit.*
+
+# The rules still apply where no boundary is volatile: a constant offset
+query II
+EXPLAIN SELECT k FROM {keys} QUALIFY rank() OVER (ORDER BY k RANGE BETWEEN 1::BIGINT PRECEDING AND CURRENT ROW) = 1
+----
+physical_plan	<REGEX>:.*rank\(\) OVER.*Limit: 1.*
+
+query II
+EXPLAIN SELECT k FROM {keys} QUALIFY row_number() OVER (ORDER BY k RANGE BETWEEN 1::BIGINT PRECEDING AND CURRENT ROW) <= 2
+----
+physical_plan	<REGEX>:.*arg_min.*
+
+query II
+EXPLAIN SELECT k FROM {keys} QUALIFY row_number() OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = 1
+----
+physical_plan	<!REGEX>:.*row_number\(\) OVER.*
+
+# and a volatile ordering key, which runs once for every row below the window or the aggregate
+query II
+EXPLAIN SELECT k FROM {keys} QUALIFY row_number() OVER (ORDER BY random() RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) <= 2
+----
+physical_plan	<REGEX>:.*arg_min.*
+
+endloop
+
+statement ok
+CREATE OR REPLACE SEQUENCE frame_seq START 1
+
+query I
+SELECT count(*) FROM (SELECT k FROM keys_integer QUALIFY row_number() OVER (ORDER BY nextval('frame_seq') RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) <= 2)
+----
+2
+
+query I
+SELECT nextval('frame_seq') - 1
+----
+3000
