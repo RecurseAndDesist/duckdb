@@ -704,6 +704,57 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 			                             window.WindowEndMutable() = boundary;
 		                             }});
 	}
+	// the boundary next to a RANGE offset is one a RANGE frame has at that end: a current row in rows or groups gives
+	// the frame that unit in its text, and a frame does not start after its partition or end before it
+	for (auto boundary :
+	     {WindowBoundary::CURRENT_ROW_ROWS, WindowBoundary::CURRENT_ROW_GROUPS, WindowBoundary::UNBOUNDED_FOLLOWING}) {
+		defects.emplace_back(Defect {"a start that a RANGE frame does not have next to its offset", held_back,
+		                             [boundary](BoundWindowExpression &window) {
+			                             window.RangeStartMutable().reset();
+			                             window.StartExprMutable().reset();
+			                             window.WindowStartMutable() = boundary;
+		                             }});
+	}
+	for (auto boundary :
+	     {WindowBoundary::CURRENT_ROW_ROWS, WindowBoundary::CURRENT_ROW_GROUPS, WindowBoundary::UNBOUNDED_PRECEDING}) {
+		defects.emplace_back(Defect {"an end that a RANGE frame does not have next to its offset", held_back,
+		                             [boundary](BoundWindowExpression &window) {
+			                             window.RangeEndMutable().reset();
+			                             window.EndExprMutable().reset();
+			                             window.WindowEndMutable() = boundary;
+		                             }});
+	}
+	// the endpoint is the key minus or plus the offset, in that order and each below its casts only. The offset minus
+	// the key, and an endpoint over a function of one operand, have the references, the types and the function name of
+	// a valid endpoint
+	const auto start_operands = [](BoundWindowExpression &window) -> vector<unique_ptr<Expression>> & {
+		optional_ptr<Expression> call = window.RangeStartMutable().get();
+		while (BoundCastExpression::IsCast(*call)) {
+			call = BoundCastExpression::ChildMutable(call->Cast<BoundFunctionExpression>()).get();
+		}
+		auto &operands = call->Cast<BoundFunctionExpression>().GetChildrenMutable();
+		REQUIRE(operands.size() == 2);
+		return operands;
+	};
+	defects.emplace_back(
+	    Defect {"an endpoint that takes the offset before the key", no_cast, [&](BoundWindowExpression &window) {
+		            auto &operands = start_operands(window);
+		            REQUIRE(operands[0]->GetReturnType() == operands[1]->GetReturnType());
+		            std::swap(operands[0], operands[1]);
+	            }});
+	for (idx_t operand = 0; operand < 2; operand++) {
+		defects.emplace_back(Defect {"an endpoint that takes a function of the key or of the offset", no_cast,
+		                             [&, operand](BoundWindowExpression &window) {
+			                             auto &taken = start_operands(window)[operand];
+			                             const auto type = taken->GetReturnType();
+			                             vector<unique_ptr<Expression>> negated;
+			                             negated.emplace_back(std::move(taken));
+			                             FunctionBinder function_binder(context);
+			                             taken = function_binder.BindScalarFunction(
+			                                 Identifier::DefaultSchema(), Identifier("-"), std::move(negated), true);
+			                             REQUIRE(taken->GetReturnType() == type);
+		                             }});
+	}
 	const auto flip_sense = [](BoundWindowExpression &window) {
 		auto &sense = window.OrderByMutable()[0].type;
 		sense = sense == OrderType::ASCENDING ? OrderType::DESCENDING : OrderType::ASCENDING;

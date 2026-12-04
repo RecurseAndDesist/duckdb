@@ -311,17 +311,38 @@ static bool IsNullConstant(const Expression &expr) {
 	       expr.Cast<BoundConstantExpression>().GetValue().IsNull();
 }
 
-//! Whether the boundary is an offset in rows or in groups
-static bool IsOffsetOfAnotherUnit(WindowBoundary boundary) {
+//! Whether a frame with a RANGE offset can have the boundary at this end: the boundaries of the RANGE unit that the
+//! parser accepts there. A boundary of another unit next to the offset would give the frame that unit, and the window
+//! operator would read the offset as a count
+static bool IsRangeFrameBoundary(WindowBoundary boundary, bool is_start) {
 	switch (boundary) {
-	case WindowBoundary::EXPR_PRECEDING_ROWS:
-	case WindowBoundary::EXPR_FOLLOWING_ROWS:
-	case WindowBoundary::EXPR_PRECEDING_GROUPS:
-	case WindowBoundary::EXPR_FOLLOWING_GROUPS:
+	case WindowBoundary::UNBOUNDED_PRECEDING:
+		return is_start;
+	case WindowBoundary::UNBOUNDED_FOLLOWING:
+		return !is_start;
+	case WindowBoundary::CURRENT_ROW_RANGE:
+	case WindowBoundary::EXPR_PRECEDING_RANGE:
+	case WindowBoundary::EXPR_FOLLOWING_RANGE:
 		return true;
 	default:
 		return false;
 	}
+}
+
+//! The expression below its casts
+static const Expression &BelowCasts(const Expression &expr) {
+	reference<const Expression> result(expr);
+	while (BoundCastExpression::IsCast(result.get())) {
+		result = BoundCastExpression::Child(result.get().Cast<BoundFunctionExpression>());
+	}
+	return result.get();
+}
+
+//! Whether the expression is the reference to a RANGE operand, the key (0) or the offset (1), under casts or not
+static bool IsRangeOperand(const Expression &expr, idx_t operand) {
+	auto &operand_reference = BelowCasts(expr);
+	return operand_reference.GetExpressionClass() == ExpressionClass::BOUND_REF &&
+	       operand_reference.Cast<BoundReferenceExpression>().Index() == operand;
 }
 
 //! Whether the expression reads no column that the other expression does not read
@@ -345,8 +366,8 @@ bool BoundWindowExpression::RangeFrameIsValid() const {
 	if (orders.size() != 1 || (start_offset && !start_expr) || (end_offset && !end_expr)) {
 		return false;
 	}
-	// a frame has one unit: the window operator reads an offset in rows or groups as a count, whatever its type
-	if (IsOffsetOfAnotherUnit(start) || IsOffsetOfAnotherUnit(end)) {
+	// a frame has one unit and runs forward: the other boundary is one a RANGE frame has at that end
+	if (!IsRangeFrameBoundary(start, true) || !IsRangeFrameBoundary(end, false)) {
 		return false;
 	}
 	// the window operator looks the endpoints up along the sense of that key
@@ -390,14 +411,19 @@ bool BoundWindowExpression::RangeFrameIsValid() const {
 		}
 		// PRECEDING and FOLLOWING count along the sense of the key: the endpoint before a row is the key minus the
 		// offset if the key ascends, and the key plus the offset if it descends
-		reference<const Expression> call(*endpoint);
-		while (BoundCastExpression::IsCast(call.get())) {
-			call = BoundCastExpression::Child(call.get().Cast<BoundFunctionExpression>());
+		auto &call = BelowCasts(*endpoint);
+		if (call.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+			return false;
 		}
+		auto &function = call.Cast<BoundFunctionExpression>();
 		const bool preceding = boundary == WindowBoundary::EXPR_PRECEDING_RANGE;
 		const auto name = (orders[0].type == OrderType::ASCENDING) == preceding ? "-" : "+";
-		return call.get().GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-		       call.get().Cast<BoundFunctionExpression>().Function().GetName() == name;
+		if (function.Function().GetName() != name) {
+			return false;
+		}
+		// the key is the first operand and the offset the second: offset minus key is another endpoint
+		auto &operands = function.GetChildren();
+		return operands.size() == 2 && IsRangeOperand(*operands[0], 0) && IsRangeOperand(*operands[1], 1);
 	};
 	if (!endpoint_is_valid(start, range_start, start_expr) || !endpoint_is_valid(end, range_end, end_expr)) {
 		return false;
