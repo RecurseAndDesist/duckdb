@@ -1,5 +1,5 @@
 # name: test/sql/aggregate/aggregate_state_export/to_aggregate_state_variant_constants.test
-# description: to_aggregate_state keeps the type of a VARIANT constant that the aggregate takes as an argument
+# description: to_aggregate_state binds the constants a signature records as the state type records them
 # group: [aggregate_state_export]
 
 statement ok
@@ -18,9 +18,10 @@ SELECT g, finalize(st) FROM states ORDER BY g;
 3	23
 4	24
 
-# a VARIANT holds the constant under its own type
+# a signature entry is a type, or a (type, value) pair as a state type holds its parameters. The VARIANT of a pair holds
+# the constant under the type it was recorded with, and the aggregate is bound with it as finalize binds it
 query II
-SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, 0.5000000000000001::VARIANT])) FROM states ORDER BY g;
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE', 'value': 0.5000000000000001::VARIANT}])) FROM states ORDER BY g;
 ----
 0	20
 1	21
@@ -29,7 +30,7 @@ SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'],
 4	24
 
 query II
-SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, 0.5000000000000001::DOUBLE::VARIANT])) FROM states ORDER BY g;
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE', 'value': 0.5000000000000001::DOUBLE::VARIANT}])) FROM states ORDER BY g;
 ----
 0	15
 1	16
@@ -37,7 +38,17 @@ SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'],
 3	18
 4	19
 
-# any other constant is cast to the argument type of the signature
+# the type of a pair is a type or its name, as the type of a plain entry is
+query II
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', [{'type': get_type(NULL::BIGINT), 'value': NULL::VARIANT}, {'type': get_type(NULL::DOUBLE), 'value': 0.5000000000000001::VARIANT}])) FROM states ORDER BY g;
+----
+0	20
+1	21
+2	22
+3	23
+4	24
+
+# a constant of the fourth argument is written by hand and is cast to the argument type of the signature, a VARIANT too
 query II
 SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, 0.5000000000000001])) FROM states ORDER BY g;
 ----
@@ -47,9 +58,33 @@ SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'],
 3	18
 4	19
 
-# a list takes one element type: a VARIANT among the constants makes every constant of the list a VARIANT
 query II
-SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL::VARIANT, 0.5000000000000001])) FROM states ORDER BY g;
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, 0.5000000000000001::VARIANT])) FROM states ORDER BY g;
+----
+0	15
+1	16
+2	17
+3	18
+4	19
+
+# also beside a signature of pairs that leaves the argument unbound
+query II
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE', 'value': NULL::VARIANT}], [NULL, 0.5000000000000001])) FROM states ORDER BY g;
+----
+0	15
+1	16
+2	17
+3	18
+4	19
+
+# an argument is bound to one constant
+statement error
+SELECT to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE', 'value': 0.5000000000000001::VARIANT}], [NULL, 0.5000000000000001]) FROM states;
+----
+argument 2 is bound to a constant by the signature and by the constant parameters
+
+query II
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE', 'value': 0.5000000000000001::VARIANT}], [NULL, NULL])) FROM states ORDER BY g;
 ----
 0	20
 1	21
@@ -59,7 +94,7 @@ SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'],
 
 # combine binds the aggregate from the constants of a state type as finalize does
 query II
-SELECT g, finalize(combine(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, 0.5000000000000001::VARIANT]), st)) FROM states ORDER BY g;
+SELECT g, finalize(combine(to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE', 'value': 0.5000000000000001::VARIANT}]), st)) FROM states ORDER BY g;
 ----
 0	20
 1	21
@@ -67,17 +102,17 @@ SELECT g, finalize(combine(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'D
 3	23
 4	24
 
-# an ordered state is the buffer of its rows with the ORDER BY: the constant of its aggregate keeps its type as well
+# an ordered state is the buffer of its rows with the ORDER BY: the constant of its aggregate is recorded as well
 query II
-SELECT finalize(to_aggregate_state([{'v0': i, 'v1': 0.5::DOUBLE, 'v2': -i} FOR i IN range(40)], 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, 0.5000000000000001::VARIANT], [{'column': 2, 'order': 'ASC NULLS LAST'}])),
-       finalize(to_aggregate_state([{'v0': i, 'v1': 0.5::DOUBLE, 'v2': -i} FOR i IN range(40)], 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, 0.5000000000000001::DOUBLE::VARIANT], [{'column': 2, 'order': 'ASC NULLS LAST'}]));
+SELECT finalize(to_aggregate_state([{'v0': i, 'v1': 0.5::DOUBLE, 'v2': -i} FOR i IN range(40)], 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE', 'value': 0.5000000000000001::VARIANT}], NULL, [{'column': 2, 'order': 'ASC NULLS LAST'}])),
+       finalize(to_aggregate_state([{'v0': i, 'v1': 0.5::DOUBLE, 'v2': -i} FOR i IN range(40)], 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, 0.5000000000000001::VARIANT], [{'column': 2, 'order': 'ASC NULLS LAST'}]));
 ----
 20	19
 
 # a UNION ALL takes the state type of its left side: the bytes of the right side are read as that state
 query II
 SELECT g, finalize(st)
-FROM (SELECT NULL::BIGINT AS g, to_aggregate_state(NULL::BIGINT[], 'quantile_disc', [get_type(NULL::BIGINT), get_type(NULL::DOUBLE)], [NULL::VARIANT, 0.5000000000000001::VARIANT]) AS st WHERE false
+FROM (SELECT NULL::BIGINT AS g, to_aggregate_state(NULL::BIGINT[], 'quantile_disc', [{'type': get_type(NULL::BIGINT), 'value': NULL::VARIANT}, {'type': get_type(NULL::DOUBLE), 'value': 0.5000000000000001::VARIANT}]) AS st WHERE false
       UNION ALL
       SELECT g, st FROM states)
 ORDER BY g;
@@ -88,21 +123,21 @@ ORDER BY g;
 3	23
 4	24
 
-# a constant of the argument type is the same with and without a VARIANT
+# a constant of the argument type is the same recorded and written by hand
 query II
-SELECT finalize(to_aggregate_state(string_agg(s, '-') EXPORT_STATE, 'string_agg', ['VARCHAR', 'VARCHAR'], [NULL, '-'::VARIANT])),
+SELECT finalize(to_aggregate_state(string_agg(s, '-') EXPORT_STATE, 'string_agg', [{'type': 'VARCHAR', 'value': NULL}, {'type': 'VARCHAR', 'value': '-'::VARIANT}])),
        finalize(to_aggregate_state(string_agg(s, '-') EXPORT_STATE, 'string_agg', ['VARCHAR', 'VARCHAR'], [NULL, '-']))
 FROM (VALUES ('a'), ('a'), ('a')) strings(s);
 ----
 a-a-a	a-a-a
 
-# a VARIANT that is NULL leaves the argument unbound
+# a pair whose value is NULL leaves the argument unbound
 query I
-SELECT finalize(to_aggregate_state(sum(i) EXPORT_STATE, 'sum', ['BIGINT'], [NULL::VARIANT])) FROM numbers;
+SELECT finalize(to_aggregate_state(sum(i) EXPORT_STATE, 'sum', [{'type': 'BIGINT', 'value': NULL::VARIANT}])) FROM numbers;
 ----
 780
 
-# a list of fractions keeps the type of its elements
+# a list of fractions is recorded under the type of its elements
 statement ok
 CREATE TABLE list_states AS SELECT g, quantile_disc(i, [0.5000000000000001, 0.25]) EXPORT_STATE AS st FROM numbers GROUP BY g;
 
@@ -116,7 +151,7 @@ SELECT g, finalize(st) FROM list_states ORDER BY g;
 4	[24, 9]
 
 query II
-SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE[]'], [NULL, [0.5000000000000001, 0.25]::VARIANT])) FROM list_states ORDER BY g;
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE[]', 'value': [0.5000000000000001, 0.25]::VARIANT}])) FROM list_states ORDER BY g;
 ----
 0	[20, 5]
 1	[21, 6]
@@ -125,7 +160,7 @@ SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE[]'
 4	[24, 9]
 
 query II
-SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE[]'], [NULL, [0.5000000000000001, 0.25]::DOUBLE[]::VARIANT])) FROM list_states ORDER BY g;
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE[]', 'value': [0.5000000000000001, 0.25]::DOUBLE[]::VARIANT}])) FROM list_states ORDER BY g;
 ----
 0	[15, 5]
 1	[16, 6]
@@ -133,38 +168,15 @@ SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE[]'
 3	[18, 8]
 4	[19, 9]
 
-# an empty list of fractions binds under the list signature
 query I
-SELECT finalize(to_aggregate_state(quantile_disc(i, []::DOUBLE[]) EXPORT_STATE, 'quantile_disc', ['BIGINT', 'DOUBLE[]'], [NULL, ([]::DOUBLE[])::VARIANT])) FROM numbers;
+SELECT finalize(to_aggregate_state(quantile_disc(i, []::DOUBLE[]) EXPORT_STATE, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE[]', 'value': ([]::DOUBLE[])::VARIANT}])) FROM numbers;
 ----
 []
 
-# a constant keeps its type only where a call with an argument of that type selects the overload of the signature.
-# Any other constant is cast to the argument type of the signature: a list is no fraction of the scalar overload
-statement error
-SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, [0.25, 0.75]::VARIANT])) FROM states ORDER BY g;
-----
-Failed to cast value
-
-statement error
-SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, ([]::DOUBLE[])::VARIANT])) FROM states ORDER BY g;
-----
-Failed to cast value
-
-statement error
-SELECT to_aggregate_state(NULL, 'quantile_cont', ['BIGINT', 'DOUBLE'], [NULL, ([]::DOUBLE[])::VARIANT]);
-----
-Failed to cast value
-
-statement error
-SELECT to_aggregate_state(NULL, 'approx_quantile', ['BIGINT', 'FLOAT'], [NULL, ([]::FLOAT[])::VARIANT]);
-----
-Failed to cast value
-
 # a VARIANT does not record that an element of its list was a VARIANT: elements that hold one type are a list of
-# that type, which keeps it
+# that type
 query II
-SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE[]'], [NULL, [0.5000000000000001::VARIANT, 0.2500000000000000::VARIANT]::VARIANT])) FROM list_states ORDER BY g;
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE[]', 'value': [0.5000000000000001::VARIANT, 0.2500000000000000::VARIANT]::VARIANT}])) FROM list_states ORDER BY g;
 ----
 0	[20, 5]
 1	[21, 6]
@@ -172,27 +184,19 @@ SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE[]'
 3	[23, 8]
 4	[24, 9]
 
-# elements that differ in type are a list of VARIANTs, which is cast to the fractions: a DECIMAL(17,16) beside a
-# DECIMAL(3,2), and a DECIMAL beside a DOUBLE
-query II
-SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE[]'], [NULL, [0.5000000000000001::VARIANT, 0.25::VARIANT]::VARIANT])) FROM list_states ORDER BY g;
+# a recorded constant is not cast to the argument type of the signature. The bind callback of the aggregate gets it,
+# and decides: a string is no fraction, and neither are VARIANTs, which a list of elements that differ in type holds
+statement error
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE', 'value': '0.5000000000000001'::VARIANT}])) FROM states ORDER BY g;
 ----
-0	[15, 5]
-1	[16, 6]
-2	[17, 7]
-3	[18, 8]
-4	[19, 9]
+Invalid Type [VARCHAR]
 
-query II
-SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE[]'], [NULL, [0.25::VARIANT, 0.75::DOUBLE::VARIANT]::VARIANT])) FROM list_states ORDER BY g;
+statement error
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE[]', 'value': [0.5000000000000001::VARIANT, 0.25::VARIANT]::VARIANT}])) FROM list_states ORDER BY g;
 ----
-0	[5, 25]
-1	[6, 26]
-2	[7, 27]
-3	[8, 28]
-4	[9, 29]
+Unimplemented type "VARIANT"
 
-# a string is cast to the fraction
+# the same constants written by hand are cast to the fractions
 query II
 SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, '0.5000000000000001'::VARIANT])) FROM states ORDER BY g;
 ----
@@ -202,24 +206,75 @@ SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'],
 3	18
 4	19
 
-# the argument an aggregate is specialized on takes its type from the signature
+query II
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE[]'], [NULL, [0.5000000000000001::VARIANT, 0.25::VARIANT]::VARIANT])) FROM list_states ORDER BY g;
+----
+0	[15, 5]
+1	[16, 6]
+2	[17, 7]
+3	[18, 8]
+4	[19, 9]
+
+# a recorded constant for an argument the aggregate is specialized on binds the aggregate for the type it holds
+statement error
+SELECT to_aggregate_state(NULL, 'min', [{'type': 'VARCHAR', 'value': 0.5::VARIANT}]);
+----
+Type mismatch for exported aggregate min: bound=[DECIMAL(2,1)] requested=[VARCHAR]
+
 query I
 SELECT finalize(to_aggregate_state(first(s) EXPORT_STATE, 'first', ['VARCHAR'], [0.5::VARIANT])) FROM (VALUES ('a'), ('a')) strings(s);
 ----
 a
 
-query I
-SELECT finalize(to_aggregate_state(first(i) EXPORT_STATE, 'first', ['BIGINT'], [1::INTEGER::VARIANT])) FROM numbers WHERE i = 7;
-----
-7
-
-# a constant that cannot be cast to the argument type of the signature is an error before the aggregate is looked up
+# a constant written by hand that cannot be cast to the argument type of the signature is an error before the
+# aggregate is looked up. A recorded constant is not cast
 statement error
 SELECT to_aggregate_state(NULL, 'no_such_aggregate', ['DOUBLE'], ['abc'::VARIANT]);
 ----
 Failed to cast value
 
 statement error
-SELECT to_aggregate_state(NULL, 'no_such_aggregate', ['DOUBLE'], [0.5::VARIANT]);
+SELECT to_aggregate_state(NULL, 'no_such_aggregate', [{'type': 'DOUBLE', 'value': 'abc'::VARIANT}]);
 ----
 no_such_aggregate
+
+statement error
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, [0.25, 0.75]::VARIANT])) FROM states ORDER BY g;
+----
+Failed to cast value
+
+# a pair is a struct of a type and a VARIANT
+statement error
+SELECT to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE', 'value': 0.5}]) FROM states;
+----
+a signature entry that records a constant must be a {type, value} struct whose value is a VARIANT
+
+statement error
+SELECT to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT'}, {'type': 'DOUBLE'}]) FROM states;
+----
+a signature entry that records a constant must be a {type, value} struct whose value is a VARIANT
+
+statement error
+SELECT to_aggregate_state(st, 'quantile_disc', [{'value': NULL::VARIANT, 'type': 'BIGINT'}, {'value': 0.5::VARIANT, 'type': 'DOUBLE'}]) FROM states;
+----
+a signature entry that records a constant must be a {type, value} struct whose value is a VARIANT
+
+statement error
+SELECT to_aggregate_state(st, 'quantile_disc', [{'typ': 'BIGINT', 'value': NULL::VARIANT}, {'typ': 'DOUBLE', 'value': 0.5::VARIANT}]) FROM states;
+----
+a signature entry that records a constant must be a {type, value} struct whose value is a VARIANT
+
+statement error
+SELECT to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', 'constant': NULL::VARIANT}, {'type': 'DOUBLE', 'constant': 0.5::VARIANT}]) FROM states;
+----
+a signature entry that records a constant must be a {type, value} struct whose value is a VARIANT
+
+statement error
+SELECT to_aggregate_state(st, 'quantile_disc', [{'type': NULL, 'value': NULL::VARIANT}, {'type': 'DOUBLE', 'value': 0.5::VARIANT}]) FROM states;
+----
+the signature cannot contain NULL values
+
+statement error
+SELECT to_aggregate_state(st, 'quantile_disc', [NULL, {'type': 'DOUBLE', 'value': 0.5::VARIANT}]) FROM states;
+----
+the signature cannot contain NULL values

@@ -30,8 +30,9 @@ CREATE TABLE packed_more AS SELECT g, array_value(st) AS a, union_value(st := st
 # an ordered state is the buffer of its rows with the ORDER BY, and holds the constant of its aggregate too
 statement ok
 CREATE TABLE packed_ordered AS
-SELECT g, {'st': to_aggregate_state(list({'v0': i, 'v1': 0.5::DOUBLE, 'v2': -i}), 'quantile_disc', ['BIGINT', 'DOUBLE'],
-                                    [NULL, 0.5000000000000001::VARIANT], [{'column': 2, 'order': 'ASC NULLS LAST'}]),
+SELECT g, {'st': to_aggregate_state(list({'v0': i, 'v1': 0.5::DOUBLE, 'v2': -i}), 'quantile_disc',
+                                    [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE', 'value': 0.5000000000000001::VARIANT}],
+                                    NULL, [{'column': 2, 'order': 'ASC NULLS LAST'}]),
            'agg': string_agg(i::VARCHAR, '-' ORDER BY i DESC) EXPORT_STATE} AS w
 FROM numbers GROUP BY g;
 
