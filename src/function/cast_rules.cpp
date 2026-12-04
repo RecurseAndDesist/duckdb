@@ -461,6 +461,10 @@ int64_t CastRules::ImplicitCast(const LogicalType &from, const LogicalType &to) 
 
 		return -1;
 	}
+	if (from.IsAggregateState() && from != to) {
+		// two different aggregate state types: there is no cast between them, whatever their layouts are
+		return -1;
+	}
 	if (from.id() == LogicalTypeId::LIST && to.id() == LogicalTypeId::LIST) {
 		// Lists can be cast if their child types can be cast
 		auto child_cost = ImplicitCast(ListType::GetChildType(from), ListType::GetChildType(to));

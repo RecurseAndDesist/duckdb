@@ -374,6 +374,12 @@ BoundExpressionSQLExportResult BoundExpressionSQLExportState::ExportCast(const B
 	if (expression.GetReturnType().IsAggregateState()) {
 		auto storage_type = expression.GetReturnType().WithAlias("").WithExtensionInfo(nullptr);
 		auto &source_type = expression.GetChildren()[0]->GetReturnType();
+		// there is no cast between two different aggregate states: reinterpreting the storage value would read the
+		// state of one aggregate as the state of the other
+		if (source_type.IsAggregateState()) {
+			return BoundExpressionSQLExportResult::Failure({BoundExpressionSQLExportState::UnsupportedFeature(
+			    path, "aggregate_state_cast", "A cast between two aggregate state types has no SQL representation")});
+		}
 		// the export reinterprets the storage value, which bypasses a registered cast to the aggregate state
 		if (BoundCastExpression::IsTryCast(expression) || !context.client_context ||
 		    CastFunctionSet::Get(*context.client_context)

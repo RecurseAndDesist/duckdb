@@ -116,6 +116,13 @@ BoundCastInfo DefaultCasts::GetDefaultCastFunction(BindCastInput &input, const L
                                                    const LogicalType &target) {
 	D_ASSERT(source != target);
 
+	if (source.IsAggregateState() && target.IsAggregateState()) {
+		// a state holds the values of one aggregate as it was bound: neither another aggregate nor the same one bound
+		// with other arguments can read them, however alike the two layouts are. There is no cast between the two
+		// types: a NULL stays NULL, a state is a conversion error (or NULL in a TRY_CAST)
+		return nullptr;
+	}
+
 	if (target.id() == LogicalTypeId::VARIANT) {
 		return ImplicitToVariantCast(input, source, target);
 	}
