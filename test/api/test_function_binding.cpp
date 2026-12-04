@@ -281,3 +281,30 @@ TEST_CASE("A named argument passed twice matches no overload", "[api][function_b
 	REQUIRE(selection.GetError().Cast<FunctionBindError::DuplicateArgument>().argument == 1);
 	REQUIRE(StringUtil::Contains(GetErrorMessage(selection), "Duplicate named argument"));
 }
+
+// A LIST or an ARRAY under an alias is not the LIST or the ARRAY of its child type, and a constant is cast to it. In
+// SQL the only such type is the state of an aggregate with a LIST layout: a type created over an ARRAY does not keep
+// its name, and no aggregate has a state with an ARRAY layout.
+TEST_CASE("A constant is cast to a nested parameter type under an alias", "[api][function_binding]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &context = *con.context;
+
+	auto triple = LogicalType::ARRAY(LogicalType::INTEGER, 3);
+	auto aliased_triple = triple.WithAlias("TRIPLE");
+	auto triple_value = Value::ARRAY(LogicalType::INTEGER, {Value::INTEGER(1), Value::INTEGER(2), Value::INTEGER(3)});
+	REQUIRE(FunctionBinder::CastToParameterType(context, triple_value, aliased_triple).type() == aliased_triple);
+	REQUIRE(FunctionBinder::CastToParameterType(context, triple_value, triple).type() == triple);
+	// an ARRAY of any size takes an ARRAY as it is
+	auto any_size = LogicalType::ARRAY(LogicalType::INTEGER, optional_idx());
+	REQUIRE(FunctionBinder::CastToParameterType(context, triple_value, any_size).type() == triple);
+
+	auto numbers = LogicalType::LIST(LogicalType::INTEGER);
+	auto aliased_numbers = numbers.WithAlias("NUMBERS");
+	auto numbers_value = Value::LIST(LogicalType::INTEGER, {Value::INTEGER(1)});
+	REQUIRE(FunctionBinder::CastToParameterType(context, numbers_value, aliased_numbers).type() == aliased_numbers);
+	REQUIRE(FunctionBinder::CastToParameterType(context, numbers_value, numbers).type() == numbers);
+	// and so does a LIST of any child type
+	REQUIRE(FunctionBinder::CastToParameterType(context, numbers_value, LogicalType::LIST(LogicalType::ANY)).type() ==
+	        numbers);
+}

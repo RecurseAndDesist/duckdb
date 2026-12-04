@@ -726,15 +726,24 @@ static LogicalTypeComparisonResult RequiresCast(const LogicalType &source_type, 
 	if (source_type == target_type) {
 		return LogicalTypeComparisonResult::IDENTICAL_TYPE;
 	}
+	// Two nested types that are not equal and have the same children differ in their alias or extension info: the
+	// state of an aggregate is not the LIST of its layout, nor the state of another aggregate with that layout.
 	if (source_type.id() == LogicalTypeId::LIST && target_type.id() == LogicalTypeId::LIST) {
-		return RequiresCast(ListType::GetChildType(source_type), ListType::GetChildType(target_type));
+		auto child_result = RequiresCast(ListType::GetChildType(source_type), ListType::GetChildType(target_type));
+		return child_result == LogicalTypeComparisonResult::IDENTICAL_TYPE
+		           ? LogicalTypeComparisonResult::DIFFERENT_TYPES
+		           : child_result;
 	}
 	if (source_type.id() == LogicalTypeId::ARRAY && target_type.id() == LogicalTypeId::ARRAY) {
 		auto target_size = ArrayType::GetSize(target_type);
 		if (target_size != 0 && target_size != ArrayType::GetSize(source_type)) {
 			return LogicalTypeComparisonResult::DIFFERENT_TYPES;
 		}
-		return RequiresCast(ArrayType::GetChildType(source_type), ArrayType::GetChildType(target_type));
+		auto child_result = RequiresCast(ArrayType::GetChildType(source_type), ArrayType::GetChildType(target_type));
+		// an ARRAY of any size takes an ARRAY of each size as it is
+		return child_result == LogicalTypeComparisonResult::IDENTICAL_TYPE && target_size != 0
+		           ? LogicalTypeComparisonResult::DIFFERENT_TYPES
+		           : child_result;
 	}
 	return LogicalTypeComparisonResult::DIFFERENT_TYPES;
 }
@@ -750,7 +759,10 @@ static LogicalType ResolveAnyInParameterType(const LogicalType &target, const Lo
 	    (source.id() == LogicalTypeId::LIST || source.id() == LogicalTypeId::ARRAY)) {
 		auto &source_child =
 		    source.id() == LogicalTypeId::LIST ? ListType::GetChildType(source) : ArrayType::GetChildType(source);
-		return LogicalType::LIST(ResolveAnyInParameterType(ListType::GetChildType(target), source_child));
+		auto &target_child = ListType::GetChildType(target);
+		auto resolved_child = ResolveAnyInParameterType(target_child, source_child);
+		// a LIST without ANY is the target as it is, with its alias and extension info
+		return resolved_child == target_child ? target : LogicalType::LIST(resolved_child);
 	}
 	return target;
 }
