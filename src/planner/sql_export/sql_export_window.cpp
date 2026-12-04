@@ -6,11 +6,7 @@
 #include "duckdb/planner/sql_export_helpers.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/function/window_function.hpp"
-#include "duckdb/main/settings.hpp"
-#include "duckdb/optimizer/expression_rewriter.hpp"
-#include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
-#include "duckdb/planner/operator/logical_projection.hpp"
 
 namespace duckdb {
 
@@ -79,30 +75,21 @@ static unique_ptr<Expression> LoweredRangeOffset(optional_ptr<ClientContext> con
 	}
 }
 
-//! Whether the expression rewriter folds the key of a RANGE frame to NULL when the exported text is optimized. The
-//! frame is lowered there and loses its offsets (NullRangeKeyRule), which the plan runs: its rewriter has not folded
-//! that key. Statistics propagation leaves such a key, since it runs after the rewriter and replaces a condition that
-//! the statistics decide by a constant
-static bool RangeKeyFoldsToNull(optional_ptr<ClientContext> context, const Expression &key) {
-	if (key.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-		return false;
+//! Whether the key of a RANGE frame is the same expression in the exported text as in the plan, whatever the text is
+//! bound and optimized to: a column, which the window operator reads in both, or a constant. The frame of a NULL
+//! constant is lowered when the text is bound
+static bool IsStableRangeKey(const Expression &key) {
+	if (key.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return !key.Cast<BoundConstantExpression>().GetValue().IsNull();
 	}
-	if (!context) {
-		// the optimizer that takes the text is not known
-		return true;
-	}
-	if (Optimizer::OptimizerDisabled(*context, OptimizerType::EXPRESSION_REWRITER) ||
-	    Settings::Get<DebugDisableOptimizerSetting>(*context)) {
-		return false;
-	}
-	vector<unique_ptr<Expression>> select_list;
-	select_list.push_back(key.Copy());
-	LogicalProjection projection(TableIndex(0), std::move(select_list));
-	ExpressionRewriter rewriter(*context);
-	rewriter.VisitOperator(projection);
-	auto &folded = *projection.expressions[0];
-	return folded.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-	       folded.Cast<BoundConstantExpression>().GetValue().IsNull();
+	return key.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
+}
+
+//! Whether it can be observed that the offset of a RANGE frame is evaluated: the offset has an effect or can raise an
+//! error (IsFoldable excludes a volatile function), or it reads a column or a subquery, whose producer the optimizer
+//! removes with its last reader
+static bool IsObservedRangeOffset(WindowBoundary boundary, const unique_ptr<Expression> &offset) {
+	return BoundWindowExpression::IsRangeOffset(boundary) && (!offset->IsFoldable() || offset->CanThrow());
 }
 
 BoundExpressionSQLExportResult BoundExpressionSQLExportState::ExportWindow(const BoundWindowExpression &expression,
@@ -161,17 +148,20 @@ BoundExpressionSQLExportState::ExportWindowFunction(const BoundWindowExpression 
 	// the functions of a RANGE frame are selected for the key before a cast that only the ordering key shows
 	auto &range_key = expression.RangeKey();
 	if (expression.HasRangeOffsets()) {
-		// a frame that holds its offsets runs them. The text of a constant offset runs nothing either way
-		const auto runs = [](WindowBoundary boundary, const unique_ptr<Expression> &offset) {
-			return BoundWindowExpression::IsRangeOffset(boundary) && !offset->IsFoldable();
-		};
+		// The frame evaluates an offset for the rows whose key is not a constant NULL: the endpoint is the key minus or
+		// plus the offset, and a NULL key that is a constant skips the offset. The text is bound and optimized again,
+		// where an expression of the plan can fold to such a constant (a condition that statistics propagation
+		// decided after the rules ran), or stop being one (a key that the text computes below the window). The rows
+		// of the frame are the same either way, the evaluation of the offsets is not. The frame of a key that stays
+		// what it is is written with any offset, and the frame of another key only with offsets whose evaluation
+		// cannot be observed
 		auto &key = range_key ? *range_key : *expression.OrderBy()[0].expression;
-		if ((runs(expression.WindowStart(), expression.StartExpr()) ||
-		     runs(expression.WindowEnd(), expression.EndExpr())) &&
-		    RangeKeyFoldsToNull(context.client_context, key)) {
+		if (!IsStableRangeKey(key) && (IsObservedRangeOffset(expression.WindowStart(), expression.StartExpr()) ||
+		                               IsObservedRangeOffset(expression.WindowEnd(), expression.EndExpr()))) {
 			return BoundExpressionSQLExportResult::Failure({BoundExpressionSQLExportState::UnsupportedFeature(
 			    path, "window_range_offset",
-			    "The RANGE ordering key folds to NULL when it is optimized again, which drops the frame offsets")});
+			    "The RANGE frame has a computed ordering key and an offset that is not a constant: the exported text "
+			    "can evaluate the offset for other rows")});
 		}
 	}
 

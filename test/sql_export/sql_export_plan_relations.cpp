@@ -1006,6 +1006,70 @@ TEST_CASE("Window SQL export retains logical signatures and context boundaries",
 	connection.Rollback();
 }
 
+TEST_CASE("Window SQL export decides on a RANGE frame without a client context",
+          "[sql_export][logical_plan_sql_export][window_sql_export]") {
+	// SQL cannot reach an export without a client context: EXPLAIN (SQL) and the statement verifier have one. Whether
+	// a frame with offsets is written is decided from the window alone, so the two exports agree
+	DuckDB db(nullptr);
+	Connection connection(db);
+	connection.BeginTransaction();
+	struct Frame {
+		string over;
+		bool exported;
+	};
+	const vector<Frame> frames {
+	    // a column or a constant key: the frame is written with any offset
+	    {"ORDER BY a RANGE BETWEEN b PRECEDING AND CURRENT ROW", true},
+	    {"ORDER BY a RANGE BETWEEN CURRENT ROW AND b + 1 FOLLOWING", true},
+	    {"ORDER BY 7 RANGE BETWEEN b PRECEDING AND CURRENT ROW", true},
+	    // a computed key: only with offsets whose evaluation cannot be observed
+	    {"ORDER BY a + 1 RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING", true},
+	    {"ORDER BY a + 1 RANGE BETWEEN b PRECEDING AND CURRENT ROW", false},
+	    {"ORDER BY a + 1 RANGE BETWEEN 1 PRECEDING AND b FOLLOWING", false},
+	    {"ORDER BY a + 1 RANGE BETWEEN UNBOUNDED PRECEDING AND b FOLLOWING", false},
+	};
+	for (auto &frame : frames) {
+		CAPTURE(frame.over);
+		auto plan = OptimizeLogicalPlanExportQuery(connection, "SELECT count(*) OVER (" + frame.over +
+		                                                           ") FROM (VALUES (1, 0), (2, 1), (3, 1)) t(a, b)");
+		auto op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
+		REQUIRE(op);
+		auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
+		REQUIRE(window.HasRangeOffsets());
+		column_binding_map_t<ResolvedSQLColumnReference> columns;
+		ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
+		    window, [&](const BoundColumnRefExpression &column) {
+			    if (!columns.count(column.Binding())) {
+				    const auto name = "c" + to_string(columns.size());
+				    columns.emplace(column.Binding(),
+				                    ResolvedSQLColumnReference {{Identifier(name)}, column.GetReturnType()});
+			    }
+		    });
+		BoundExpressionSQLExportContext context;
+		REQUIRE(!context.client_context);
+		context.resolve_binding = [&](const ColumnBinding &candidate) -> optional<ResolvedSQLColumnReference> {
+			auto entry = columns.find(candidate);
+			if (entry == columns.end()) {
+				return {};
+			}
+			return entry->second;
+		};
+		LogicalPlanVerificationPath path;
+		path.components.push_back({LogicalPlanVerificationPathComponentType::OPERATOR_EXPRESSION, 0});
+		auto exported = BoundExpressionSQLExporter::ExportWindowAtPath(window, context, path);
+		REQUIRE(exported.IsSuccess() == frame.exported);
+		if (!frame.exported) {
+			REQUIRE(exported.GetIssues().size() == 1);
+			REQUIRE(exported.GetIssues()[0].code == LogicalPlanVerificationIssueCode::UNSUPPORTED_EXPORT_FEATURE);
+			REQUIRE(exported.GetIssues()[0].message.find("The RANGE frame has a computed ordering key") !=
+			        string::npos);
+		}
+		// the export of the plan, which has the client context, decides the same
+		REQUIRE(LogicalPlanSQLExporter::Export(*connection.context, *plan).IsSuccess() == frame.exported);
+	}
+	connection.Rollback();
+}
+
 TEST_CASE("The readers of a RANGE ordering take the key the window operator sorts by",
           "[sql_export][logical_plan_sql_export][window_sql_export][serialization]") {
 	// SQL cannot reach this window: the binder casts the key itself into the ordering key. A plan of another writer

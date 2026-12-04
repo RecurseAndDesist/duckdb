@@ -391,6 +391,10 @@ SELECT id, sum(id) OVER (ORDER BY a RANGE BETWEEN b PRECEDING AND x::BIGINT FOLL
 8	15
 9	9
 
+# a computed key under an offset that is no constant is not exported (range_offset_evaluation.test)
+statement ok
+SET debug_verify_statement='none';
+
 query II
 SELECT id, sum(id) OVER (ORDER BY a::BIGINT RANGE BETWEEN x PRECEDING AND 1 FOLLOWING) FROM range_rewrites ORDER BY id
 ----
@@ -403,6 +407,9 @@ SELECT id, sum(id) OVER (ORDER BY a::BIGINT RANGE BETWEEN x PRECEDING AND 1 FOLL
 7	22
 8	15
 9	9
+
+statement ok
+SET debug_verify_statement='{mode}';
 
 query II
 SELECT id, sum(id) OVER (ORDER BY a * 1 RANGE BETWEEN x PRECEDING AND 1 FOLLOWING) FROM range_rewrites ORDER BY id
@@ -430,6 +437,10 @@ SELECT id, sum(id) OVER (ORDER BY a + 0 DESC RANGE BETWEEN 1 PRECEDING AND x FOL
 8	15
 9	9
 
+# a computed key under an offset that is no constant is not exported (range_offset_evaluation.test)
+statement ok
+SET debug_verify_statement='none';
+
 query II
 SELECT id, sum(id) OVER (ORDER BY a + 1 RANGE BETWEEN x PRECEDING AND 2 FOLLOWING) FROM range_rewrites ORDER BY id
 ----
@@ -442,6 +453,9 @@ SELECT id, sum(id) OVER (ORDER BY a + 1 RANGE BETWEEN x PRECEDING AND 2 FOLLOWIN
 7	30
 8	15
 9	9
+
+statement ok
+SET debug_verify_statement='{mode}';
 
 query II
 SELECT id, count(*) OVER (ORDER BY d RANGE BETWEEN to_days(x) PRECEDING AND INTERVAL 1 DAY FOLLOWING) FROM range_rewrites ORDER BY id
@@ -546,9 +560,14 @@ sql	<REGEX>:.*ORDER BY CAST\(7 AS INTEGER\) ASC NULLS LAST RANGE BETWEEN CAST\(1
 
 # the optimizer folds an offset, and does not merge it with the key
 query TT
-EXPLAIN (SQL) SELECT sum(id) OVER (ORDER BY (a + 1) + 2 RANGE BETWEEN 1 + 1 PRECEDING AND x - x FOLLOWING) FROM range_rewrites
+EXPLAIN (SQL) SELECT sum(id) OVER (ORDER BY (a + 1) + 2 RANGE BETWEEN 1 + 1 PRECEDING AND 2 FOLLOWING) FROM range_rewrites
 ----
-sql	<REGEX>:.*RANGE BETWEEN CAST\(2 AS INTEGER\) PRECEDING AND "system"\.main\."-"\(r0\.column2, r0\.column2\) FOLLOWING.*
+sql	<REGEX>:.*ORDER BY "system"\.main\."\+"\(.*CAST\(3 AS INTEGER\),.*\) ASC NULLS LAST RANGE BETWEEN CAST\(2 AS INTEGER\) PRECEDING AND CAST\(2 AS INTEGER\) FOLLOWING.*
+
+query TT
+EXPLAIN (SQL) SELECT sum(id) OVER (ORDER BY a RANGE BETWEEN 1 + 1 PRECEDING AND x - x FOLLOWING) FROM range_rewrites
+----
+sql	<REGEX>:.*ORDER BY r0\.column1 ASC NULLS LAST RANGE BETWEEN CAST\(2 AS INTEGER\) PRECEDING AND "system"\.main\."-"\(\s*r0\.column2,\s*r0\.column2\) FOLLOWING.*
 
 # a constant ordering key is held in the type the endpoint arithmetic takes it in: over a TINYINT offset it is
 # TINYINT arithmetic, which overflows natively and in the exported statement alike
