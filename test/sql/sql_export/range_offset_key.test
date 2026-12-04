@@ -446,9 +446,8 @@ SELECT id, count(*) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOL
 ----
 2	1
 
-# Statistics propagation rewrites the ordering key and not the key before the cast: x holds no NULL, so the condition
-# is false in the ordering key and stays as written in the key the endpoints take. The plan holds the key in two forms,
-# of which the ordering key reads fewer columns, and a serializer reads it back
+# Statistics propagation rewrites the ordering key and the key before the cast alike: x holds no NULL, so the
+# condition is false in both, and a serializer reads the window back
 query II
 SELECT id, count(*) OVER (ORDER BY CASE WHEN x IS NULL AND x IS NOT NULL THEN 0 ELSE k END RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) FROM range_wide ORDER BY id
 ----
@@ -458,7 +457,6 @@ SELECT id, count(*) OVER (ORDER BY CASE WHEN x IS NULL AND x IS NOT NULL THEN 0 
 3	5
 4	3
 5	2
-
 
 # the ranks follow the DOUBLE that the window sorts by: two keys are first, and two of the three smallest are peers
 query I
