@@ -1067,6 +1067,22 @@ TEST_CASE("Window SQL export decides on a RANGE frame without a client context",
 		// the export of the plan, which has the client context, decides the same
 		REQUIRE(LogicalPlanSQLExporter::Export(*connection.context, *plan).IsSuccess() == frame.exported);
 	}
+	// A NULL constant is no key of a frame that holds its offsets: the binder and the expression rewriter lower such
+	// a frame, so only a plan of another writer holds one. Its text is lowered when it is bound, and is refused
+	auto plan = OptimizeLogicalPlanExportQuery(connection,
+	                                           "SELECT count(*) OVER (ORDER BY 7 RANGE BETWEEN b PRECEDING AND CURRENT "
+	                                           "ROW) FROM (VALUES (1, 0), (2, 1), (3, 1)) t(a, b)");
+	auto op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
+	REQUIRE(op);
+	auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
+	REQUIRE(window.HasRangeOffsets());
+	REQUIRE(LogicalPlanSQLExporter::Export(*connection.context, *plan).IsSuccess());
+	auto &key = window.OrderByMutable()[0].expression;
+	REQUIRE(key->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT);
+	key = make_uniq<BoundConstantExpression>(Value(key->GetReturnType()));
+	auto refused = LogicalPlanSQLExporter::Export(*connection.context, *plan);
+	REQUIRE(refused.HasError());
+	REQUIRE(refused.GetIssues()[0].message.find("The RANGE frame has a computed ordering key") != string::npos);
 	connection.Rollback();
 }
 
