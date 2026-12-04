@@ -81,7 +81,7 @@ ClientContext &Optimizer::GetContext() {
 }
 
 bool Optimizer::OptimizerDisabled(OptimizerType type) {
-	return !enable_optimizer || DBConfig::GetConfig(context).IsOptimizerDisabled(type);
+	return !enable_optimizer || binder.OptimizerDisabled(type);
 }
 
 bool Optimizer::OptimizerDisabled(ClientContext &context_p, OptimizerType type) {
