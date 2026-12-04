@@ -462,7 +462,10 @@ BindResult BaseSelectBinder::BindWindowExpression(WindowExpression &window, idx_
 				lower_range_frame = true;
 			} else {
 				range_key = std::move(bound_order);
-				bound_order = BoundCastExpression::AddCastToType(context, range_key->Copy(), frame_type);
+				// the cast reports an error at the place of the key, which the copy of a column reference drops
+				auto cast_key = range_key->Copy();
+				cast_key->SetQueryLocation(range_key->GetQueryLocation());
+				bound_order = BoundCastExpression::AddCastToType(context, std::move(cast_key), frame_type);
 			}
 		}
 		auto &key = range_key ? *range_key : *bound_order;
