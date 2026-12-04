@@ -117,7 +117,7 @@ SELECT nextval('frame_seq') - 1
 1
 
 # The aggregate takes the cast key as its second argument, also where it returns the key. Whether it keeps the sign
-# of a FLOAT or DOUBLE zero is asked of that aggregate: it does for a DOUBLE value under a BIGINT or DOUBLE key and
+# of a FLOAT or DOUBLE zero is asked of that aggregate: it does for a DOUBLE value under the DOUBLE cast key and
 # does not for a FLOAT value, where the rule gives up and window fusion limits the window
 foreach keys keys_smallint keys_float
 
