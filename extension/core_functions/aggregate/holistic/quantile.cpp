@@ -733,6 +733,13 @@ unique_ptr<FunctionData> BindQuantile(BindAggregateFunctionInput &input) {
 		throw BinderException("QUANTILE requires a range argument between [0, 1]");
 	}
 	auto quantile_val = input.GetNonNullConstant(1);
+	// the overload of one quantile finalizes one. A call cannot pass it a list, but an aggregate state type that
+	// records one for it is re-bound with it
+	const auto quantile_id = quantile_val.type().id();
+	if ((quantile_id == LogicalTypeId::LIST || quantile_id == LogicalTypeId::ARRAY) &&
+	    input.GetBoundFunction().GetArguments()[1].id() != LogicalTypeId::LIST) {
+		throw BinderException("QUANTILE parameter of a single quantile cannot be a list");
+	}
 	vector<Value> quantiles;
 	switch (quantile_val.type().id()) {
 	case LogicalTypeId::LIST:

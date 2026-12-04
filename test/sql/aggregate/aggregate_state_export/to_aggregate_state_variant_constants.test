@@ -278,3 +278,64 @@ statement error
 SELECT to_aggregate_state(st, 'quantile_disc', [NULL, {'type': 'DOUBLE', 'value': 0.5::VARIANT}]) FROM states;
 ----
 the signature cannot contain NULL values
+
+# a recorded constant that no call passes to the overload of the signature reaches the bind callback, which refuses it:
+# a list for the overload of one quantile
+statement error
+SELECT finalize(to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE', 'value': [0.25, 0.75]::VARIANT}])) FROM states;
+----
+QUANTILE parameter of a single quantile cannot be a list
+
+statement error
+SELECT finalize(to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE', 'value': ([]::DOUBLE[])::VARIANT}])) FROM states;
+----
+QUANTILE parameter of a single quantile cannot be a list
+
+statement error
+SELECT to_aggregate_state(NULL, 'quantile_cont', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE', 'value': [0.25, 0.75]::DOUBLE[2]::VARIANT}]);
+----
+QUANTILE parameter of a single quantile cannot be a list
+
+statement error
+SELECT to_aggregate_state(NULL, 'approx_quantile', [{'type': 'BIGINT', 'value': NULL}, {'type': 'FLOAT', 'value': ([]::FLOAT[])::VARIANT}]);
+----
+APPROXIMATE QUANTILE parameter of a single quantile cannot be a list
+
+statement error
+SELECT to_aggregate_state(NULL, 'approx_quantile', [{'type': 'BIGINT', 'value': NULL}, {'type': 'FLOAT', 'value': [0.25, 0.75]::VARIANT}]);
+----
+APPROXIMATE QUANTILE parameter of a single quantile cannot be a list
+
+# the overload of a list of quantiles takes one quantile as a list of one
+query II
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE[]', 'value': 0.5000000000000001::VARIANT}])) FROM states ORDER BY g;
+----
+0	[20]
+1	[21]
+2	[22]
+3	[23]
+4	[24]
+
+query II
+SELECT finalize(to_aggregate_state(approx_quantile(i, [0.25, 0.75]) EXPORT_STATE, 'approx_quantile', [{'type': 'BIGINT', 'value': NULL}, {'type': 'FLOAT[]', 'value': [0.25, 0.75]::FLOAT[]::VARIANT}])),
+       finalize(to_aggregate_state(approx_quantile(i, 0.25) EXPORT_STATE, 'approx_quantile', [{'type': 'BIGINT', 'value': NULL}, {'type': 'FLOAT', 'value': 0.25::FLOAT::VARIANT}]))
+FROM numbers;
+----
+[10, 30]	10
+
+# a DECIMAL for an argument of first that the signature names otherwise binds first for the DECIMAL
+statement error
+SELECT to_aggregate_state(NULL, 'first', [{'type': 'VARCHAR', 'value': 0.5::VARIANT}]);
+----
+Type mismatch for exported aggregate first: bound=[DECIMAL(2,1)] requested=[VARCHAR]
+
+statement error
+SELECT to_aggregate_state(NULL, 'any_value', [{'type': 'BIGINT', 'value': 0.5::VARIANT}]);
+----
+Type mismatch for exported aggregate any_value: bound=[DECIMAL(2,1)] requested=[BIGINT]
+
+# a native first of a DECIMAL binds through its own overload, as before
+query I
+SELECT finalize(first(i::DECIMAL(5,2)) EXPORT_STATE) FROM numbers WHERE i = 7;
+----
+7.00

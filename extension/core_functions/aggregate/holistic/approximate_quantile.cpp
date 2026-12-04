@@ -510,6 +510,13 @@ float CheckApproxQuantile(const Value &quantile_val) {
 //! handed it along with the input - the update callbacks only consume the leading input argument
 unique_ptr<FunctionData> BindApproxQuantile(BindAggregateFunctionInput &input) {
 	auto quantile_val = input.GetNonNullConstant(1);
+	// the overload of one quantile finalizes one. A call cannot pass it a list, but an aggregate state type that
+	// records one for it is re-bound with it
+	const auto quantile_id = quantile_val.type().id();
+	if ((quantile_id == LogicalTypeId::LIST || quantile_id == LogicalTypeId::ARRAY) &&
+	    input.GetBoundFunction().GetArguments()[1].id() != LogicalTypeId::LIST) {
+		throw BinderException("APPROXIMATE QUANTILE parameter of a single quantile cannot be a list");
+	}
 
 	vector<float> quantiles;
 	switch (quantile_val.type().id()) {
