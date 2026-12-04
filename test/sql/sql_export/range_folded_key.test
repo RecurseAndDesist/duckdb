@@ -11,6 +11,9 @@ SET threads=1
 statement ok
 CREATE TABLE range_folded AS SELECT i::INTEGER AS id, (i % 3)::INTEGER AS x, (i * 10)::BIGINT AS y FROM range(1, 4) r(i)
 
+statement ok
+CREATE TABLE range_folded_times AS SELECT i::INTEGER AS id, (i % 3)::INTEGER AS x, DATE '2024-01-01' + i::INTEGER AS d, TIMESTAMP '2024-01-01' + to_hours(i) AS ts, (TIMESTAMP '2024-01-01' + to_hours(i))::TIMESTAMP_NS AS tns, to_days(i::INTEGER) AS iv, TIME '10:00:00' + to_minutes(i) AS tm FROM range(1, 4) r(i)
+
 foreach serializer false true
 
 statement ok
@@ -127,5 +130,74 @@ statement error
 EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY CASE WHEN TRUE THEN NULL::DATE ELSE DATE '2024-01-01' + id END RANGE BETWEEN to_days(x) PRECEDING AND CURRENT ROW) FROM range_folded
 ----
 The RANGE endpoint does not retain its SQL offset and ordering operand
+
+# No rule folds NULL - offset for an INTERVAL offset that is no constant, whatever the key it is taken from, or for
+# an INTEGER column under a DATE key. The lowered frame keeps the endpoint, which holds no offset to write. The
+# statement returns its rows and the frame is not exported
+query II
+SELECT id, count(*) OVER (ORDER BY CASE WHEN FALSE THEN ts END RANGE BETWEEN CURRENT ROW AND to_days(x) FOLLOWING) FROM range_folded_times ORDER BY id
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT id, count(*) OVER (ORDER BY CASE WHEN FALSE THEN d END RANGE BETWEEN x PRECEDING AND x FOLLOWING) FROM range_folded_times ORDER BY id
+----
+1	3
+2	3
+3	3
+
+foreach key ts tns iv tm
+
+statement error
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY CASE WHEN FALSE THEN {key} END RANGE BETWEEN to_days(x) PRECEDING AND CURRENT ROW) FROM range_folded_times
+----
+The RANGE endpoint does not retain its SQL offset and ordering operand
+
+endloop
+
+statement error
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY CASE WHEN FALSE THEN ts END RANGE BETWEEN CURRENT ROW AND to_days(x) FOLLOWING) FROM range_folded_times
+----
+The RANGE endpoint does not retain its SQL offset and ordering operand
+
+statement error
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY CASE WHEN FALSE THEN d END RANGE BETWEEN x PRECEDING AND x FOLLOWING) FROM range_folded_times
+----
+The RANGE endpoint does not retain its SQL offset and ordering operand
+
+# a constant offset folds with the key, and the frame is exported
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY CASE WHEN FALSE THEN ts END RANGE BETWEEN CURRENT ROW AND INTERVAL 1 DAY FOLLOWING) FROM range_folded_times
+----
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS TIMESTAMP_US\) ASC NULLS LAST RANGE BETWEEN CURRENT ROW AND CAST\(NULL AS INTERVAL\) FOLLOWING.*
+
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY CASE WHEN FALSE THEN d END RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range_folded_times
+----
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS DATE\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS INTEGER\) PRECEDING AND CURRENT ROW.*
+
+# the verification that requires the export raises, and the one that falls back runs the statement
+statement ok
+SET debug_verify_statement='explain_sql_strict';
+
+statement error
+SELECT id, count(*) OVER (ORDER BY CASE WHEN FALSE THEN ts END RANGE BETWEEN CURRENT ROW AND to_days(x) FOLLOWING) FROM range_folded_times ORDER BY id
+----
+The RANGE endpoint does not retain its SQL offset and ordering operand
+
+statement ok
+SET debug_verify_statement='explain_sql';
+
+query II
+SELECT id, count(*) OVER (ORDER BY CASE WHEN FALSE THEN ts END RANGE BETWEEN CURRENT ROW AND to_days(x) FOLLOWING) FROM range_folded_times ORDER BY id
+----
+1	3
+2	3
+3	3
+
+statement ok
+SET debug_verify_statement='none';
 
 endloop
