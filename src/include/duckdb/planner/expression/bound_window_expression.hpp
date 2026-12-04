@@ -116,6 +116,8 @@ public:
 	static bool IsRangeOffset(WindowBoundary boundary) {
 		return boundary == WindowBoundary::EXPR_PRECEDING_RANGE || boundary == WindowBoundary::EXPR_FOLLOWING_RANGE;
 	}
+	//! Whether the window operator can look the endpoints of a RANGE frame up among ordering keys of this type
+	static bool IsRangeType(const LogicalType &type);
 	const unique_ptr<Expression> &RangeOrder() const {
 		return range_order;
 	}

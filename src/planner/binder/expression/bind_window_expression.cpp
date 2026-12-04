@@ -33,30 +33,6 @@ static unique_ptr<Expression> CastWindowExpression(ClientContext &context, uniqu
 	return BoundCastExpression::AddCastToType(context, std::move(bound), type);
 }
 
-static bool IsRangeType(const LogicalType &type) {
-	switch (type.InternalType()) {
-	case PhysicalType::INT8:
-	case PhysicalType::INT16:
-	case PhysicalType::INT32:
-	case PhysicalType::INT64:
-	case PhysicalType::UINT8:
-	case PhysicalType::UINT16:
-	case PhysicalType::UINT32:
-	case PhysicalType::UINT64:
-	case PhysicalType::INT128:
-	case PhysicalType::UINT128:
-	case PhysicalType::FLOAT:
-	case PhysicalType::DOUBLE:
-	case PhysicalType::INTERVAL:
-		return true;
-	case PhysicalType::VARCHAR:
-		// wide decimals are BIGNUM blobs whose byte order is their numeric order
-		return type.id() == LogicalTypeId::DECIMAL;
-	default:
-		return false;
-	}
-}
-
 //! The reference to an operand of a RANGE frame expression: the key (0) or the offset (1). It stands at the place of
 //! its operand in the query, which is where a cast of the operand reports an error
 static unique_ptr<Expression> RangeOperandReference(const Expression &operand, idx_t index) {
@@ -87,7 +63,7 @@ static unique_ptr<Expression> BindRangeEndpoint(ClientContext &context, const st
 	    function_binder.BindScalarFunction(Identifier::DefaultSchema(), Identifier(name), std::move(children), true);
 	// +/- can be applied to non-scalar types,
 	// so we can't rely on function binding to catch all problems.
-	if (!IsRangeType(endpoint->GetReturnType())) {
+	if (!BoundWindowExpression::IsRangeType(endpoint->GetReturnType())) {
 		throw BinderException(error_context, "Invalid type for Window RANGE expression");
 	}
 	if (endpoint->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {

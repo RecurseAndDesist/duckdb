@@ -8,6 +8,7 @@
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 
@@ -187,6 +188,30 @@ bool BoundWindowExpression::KeysAreCompatible(const BoundWindowExpression &other
 	return true;
 }
 
+bool BoundWindowExpression::IsRangeType(const LogicalType &type) {
+	switch (type.InternalType()) {
+	case PhysicalType::INT8:
+	case PhysicalType::INT16:
+	case PhysicalType::INT32:
+	case PhysicalType::INT64:
+	case PhysicalType::UINT8:
+	case PhysicalType::UINT16:
+	case PhysicalType::UINT32:
+	case PhysicalType::UINT64:
+	case PhysicalType::INT128:
+	case PhysicalType::UINT128:
+	case PhysicalType::FLOAT:
+	case PhysicalType::DOUBLE:
+	case PhysicalType::INTERVAL:
+		return true;
+	case PhysicalType::VARCHAR:
+		// wide decimals are BIGNUM blobs whose byte order is their numeric order
+		return type.id() == LogicalTypeId::DECIMAL;
+	default:
+		return false;
+	}
+}
+
 //! Replaces the references of a RANGE frame expression: the key (0) and the offset (1), which it holds once
 static void BindRangeOperands(unique_ptr<Expression> &expr, const Expression &key, unique_ptr<Expression> &offset) {
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_REF) {
@@ -233,30 +258,47 @@ void BoundWindowExpression::LowerRangeFrame() {
 	range_key.reset();
 }
 
+//! The references a RANGE frame expression holds to the key (0) and to the offset (1)
+struct RangeOperandCounts {
+	idx_t key = 0;
+	idx_t offset = 0;
+};
+
 //! Whether a RANGE frame expression holds what LowerRangeFrame replaces and nothing else: functions and constants
-//! over a reference to the key (0) and, at most once, to the offset (1), each in the type of its operand
+//! over references to the key (0) and to the offset (1), each in the type of its operand
 static bool RangeExpressionIsValid(const Expression &expr, const LogicalType &key_type,
-                                   optional_ptr<const Expression> offset, idx_t &offset_count) {
+                                   optional_ptr<const Expression> offset, RangeOperandCounts &counts) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::BOUND_CONSTANT:
 		return true;
 	case ExpressionClass::BOUND_REF: {
 		const auto index = expr.Cast<BoundReferenceExpression>().Index();
 		if (index == 0) {
+			counts.key++;
 			return expr.GetReturnType() == key_type;
 		}
-		return index == 1 && offset && offset_count++ == 0 && expr.GetReturnType() == offset->GetReturnType();
+		counts.offset++;
+		return index == 1 && offset && expr.GetReturnType() == offset->GetReturnType();
 	}
 	case ExpressionClass::BOUND_FUNCTION: {
 		bool valid = true;
 		ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
-			valid = valid && RangeExpressionIsValid(child, key_type, offset, offset_count);
+			valid = valid && RangeExpressionIsValid(child, key_type, offset, counts);
 		});
 		return valid;
 	}
 	default:
 		return false;
 	}
+}
+
+//! Whether the expression is a NULL constant, under casts or not
+static bool IsNullConstant(const Expression &expr) {
+	if (BoundCastExpression::IsCast(expr)) {
+		return IsNullConstant(BoundCastExpression::Child(expr.Cast<BoundFunctionExpression>()));
+	}
+	return expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+	       expr.Cast<BoundConstantExpression>().GetValue().IsNull();
 }
 
 bool BoundWindowExpression::RangeFrameIsValid() const {
@@ -269,10 +311,15 @@ bool BoundWindowExpression::RangeFrameIsValid() const {
 	if (orders.size() != 1 || (start_offset && !start_expr) || (end_offset && !end_expr)) {
 		return false;
 	}
+	// the window operator looks the endpoints up along the sense of that key
+	if (orders[0].type != OrderType::ASCENDING && orders[0].type != OrderType::DESCENDING) {
+		return false;
+	}
 	auto &order = *orders[0].expression;
 	if (!HasRangeOffsets()) {
 		// a lowered frame: the window operator looks the endpoints up among the ordering keys, in one type
-		return !range_order && !range_key && (!start_offset || start_expr->GetReturnType() == order.GetReturnType()) &&
+		return !range_order && !range_key && IsRangeType(order.GetReturnType()) &&
+		       (!start_offset || start_expr->GetReturnType() == order.GetReturnType()) &&
 		       (!end_offset || end_expr->GetReturnType() == order.GetReturnType());
 	}
 	// every offset has its endpoint: a frame is lowered as a whole
@@ -281,23 +328,43 @@ bool BoundWindowExpression::RangeFrameIsValid() const {
 	}
 	auto &key_type = range_key ? range_key->GetReturnType() : order.GetReturnType();
 	auto &frame_type = range_order ? range_order->GetReturnType() : key_type;
+	if (!IsRangeType(frame_type)) {
+		return false;
+	}
 	const auto endpoint_is_valid = [&](const unique_ptr<Expression> &endpoint, const unique_ptr<Expression> &offset) {
-		idx_t offset_count = 0;
-		return !endpoint || (endpoint->GetReturnType() == frame_type &&
-		                     RangeExpressionIsValid(*endpoint, key_type, offset.get(), offset_count));
+		if (!endpoint) {
+			return true;
+		}
+		RangeOperandCounts counts;
+		if (endpoint->GetReturnType() != frame_type ||
+		    !RangeExpressionIsValid(*endpoint, key_type, offset.get(), counts)) {
+			return false;
+		}
+		if (counts.key == 0 && counts.offset == 0) {
+			// the endpoint folded, which only a NULL operand does. The offset has to say so: text written from
+			// another offset binds an endpoint that is not NULL
+			return IsNullConstant(*endpoint) && IsNullConstant(*offset);
+		}
+		// an offset from the key. The offset is moved into its one reference (a subquery cannot be copied)
+		return counts.key > 0 && counts.offset == 1;
+	};
+	const auto order_is_valid = [&]() {
+		RangeOperandCounts counts;
+		return range_order->GetReturnType() == frame_type &&
+		       RangeExpressionIsValid(*range_order, key_type, nullptr, counts) && counts.key > 0;
 	};
 	if (!endpoint_is_valid(range_start, start_expr) || !endpoint_is_valid(range_end, end_expr)) {
 		return false;
 	}
 	if (range_key) {
 		// the ordering key is that key cast to the frame type
-		return range_order && endpoint_is_valid(range_order, nullptr) && order.GetReturnType() == frame_type;
+		return range_order && order_is_valid() && order.GetReturnType() == frame_type;
 	}
 	if (!range_order) {
 		return true;
 	}
 	// the cast is held back from the ordering key: it has to be one that the readers of the ordering can ignore
-	if (!BoundCastExpression::IsCast(*range_order) || !endpoint_is_valid(range_order, nullptr)) {
+	if (!BoundCastExpression::IsCast(*range_order) || !order_is_valid()) {
 		return false;
 	}
 	auto &cast = range_order->Cast<BoundFunctionExpression>();

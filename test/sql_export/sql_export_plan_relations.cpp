@@ -7,6 +7,7 @@
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/function/function_binder.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/window_function.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
@@ -468,6 +469,9 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 	// an INTEGER key in an INTEGER frame: no cast
 	const string no_cast = "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING) "
 	                       "FROM (VALUES (1),(2)) t(x)";
+	// a NULL offset folds its endpoint, which is then a NULL of the BIGINT frame over no operand
+	const string folded = "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN NULL::BIGINT PRECEDING AND 2 FOLLOWING) "
+	                      "FROM (VALUES (1),(2)) t(x)";
 	struct Defect {
 		string name;
 		string query;
@@ -604,6 +608,69 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 		                             window.StartExprMutable() = make_uniq<BoundConstantExpression>(Value::INTEGER(1));
 	                             }});
 
+	// what the window operator looks the endpoints up by: the sense of the ordering key and its physical type
+	const auto without_sense = [](BoundWindowExpression &window) {
+		window.OrderByMutable()[0].type = OrderType::INVALID;
+	};
+	const auto to_boolean = [&](unique_ptr<Expression> &expr) {
+		expr = BoundCastExpression::AddCastToType(context, std::move(expr), LogicalType::BOOLEAN);
+	};
+	const auto constant = [](const Value &value) {
+		return [=]() -> unique_ptr<Expression> {
+			return make_uniq<BoundConstantExpression>(value);
+		};
+	};
+	defects.emplace_back(Defect {"an ordering key without a sense", held_back, without_sense});
+	defects.emplace_back(
+	    Defect {"a lowered frame whose ordering key has no sense", held_back, [&](BoundWindowExpression &window) {
+		            window.LowerRangeFrame();
+		            without_sense(window);
+	            }});
+	defects.emplace_back(
+	    Defect {"a frame type the window operator cannot look up", with_key, [&](BoundWindowExpression &window) {
+		            to_boolean(window.OrderByMutable()[0].expression);
+		            to_boolean(window.RangeOrderMutable());
+		            to_boolean(window.RangeStartMutable());
+		            to_boolean(window.RangeEndMutable());
+	            }});
+	defects.emplace_back(Defect {"a lowered frame of a type the window operator cannot look up", held_back,
+	                             [&](BoundWindowExpression &window) {
+		                             window.LowerRangeFrame();
+		                             to_boolean(window.OrderByMutable()[0].expression);
+		                             to_boolean(window.StartExprMutable());
+		                             to_boolean(window.EndExprMutable());
+	                             }});
+	// an endpoint is the offset from the key, or NULL for a NULL offset: the exported text is written from the offset
+	defects.emplace_back(
+	    Defect {"an endpoint that does not refer to the key", held_back, [&](BoundWindowExpression &window) {
+		            ReplaceRangeReference(window.RangeStartMutable(), 0, constant(Value::INTEGER(1)));
+	            }});
+	defects.emplace_back(
+	    Defect {"an endpoint that does not refer to its offset", held_back, [&](BoundWindowExpression &window) {
+		            ReplaceRangeReference(window.RangeStartMutable(), 1, constant(Value::INTEGER(1)));
+	            }});
+	defects.emplace_back(
+	    Defect {"an endpoint that refers to its offset twice", held_back, [&](BoundWindowExpression &window) {
+		            vector<unique_ptr<Expression>> operands;
+		            operands.emplace_back(window.RangeStart()->Copy());
+		            operands.emplace_back(window.RangeStart()->Copy());
+		            FunctionBinder function_binder(context);
+		            window.RangeStartMutable() = function_binder.BindScalarFunction(
+		                Identifier::DefaultSchema(), Identifier("+"), std::move(operands), true);
+		            REQUIRE(window.RangeStart()->GetReturnType() == LogicalType::BIGINT);
+	            }});
+	defects.emplace_back(
+	    Defect {"a NULL endpoint over an offset that is not NULL", held_back, [&](BoundWindowExpression &window) {
+		            window.RangeStartMutable() = constant(Value(LogicalType::BIGINT))();
+	            }});
+	defects.emplace_back(Defect {"a constant endpoint that is not NULL", folded, [&](BoundWindowExpression &window) {
+		                             window.RangeStartMutable() = constant(Value::BIGINT(0))();
+	                             }});
+	defects.emplace_back(Defect {"the cast of the key before the cast does not refer to it", with_key,
+	                             [&](BoundWindowExpression &window) {
+		                             ReplaceRangeReference(window.RangeOrderMutable(), 0, constant(Value::BIGINT(1)));
+	                             }});
+
 	const auto read = [&](LogicalOperator &plan) {
 		Allocator allocator;
 		MemoryStream stream(allocator);
@@ -615,7 +682,7 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 		return BinaryDeserializer::Deserialize<LogicalOperator>(stream, context, parameters);
 	};
 	// the windows the binder builds are read, as they are and lowered
-	for (auto &query : {held_back, with_key, double_key, date_key, no_cast}) {
+	for (auto &query : {held_back, with_key, double_key, date_key, no_cast, folded}) {
 		for (auto lowered : {false, true}) {
 			CAPTURE(query, lowered);
 			auto plan = OptimizeLogicalPlanExportQuery(connection, query);
@@ -623,7 +690,7 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 			REQUIRE(op);
 			auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
 			REQUIRE(window.HasRangeOffsets());
-			REQUIRE((window.RangeKey() != nullptr) == (query != held_back && query != no_cast));
+			REQUIRE((window.RangeKey() != nullptr) == (query != held_back && query != no_cast && query != folded));
 			REQUIRE((window.RangeOrder() != nullptr) == (query != no_cast));
 			if (lowered) {
 				window.LowerRangeFrame();
