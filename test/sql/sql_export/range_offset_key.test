@@ -1,0 +1,894 @@
+# name: test/sql/sql_export/range_offset_key.test
+# description: The key of a RANGE frame is held once, and a frame cast that merges keys or can fail is part of the ordering key
+# group: [sql_export]
+
+require skip_reload
+
+# the calls of a sequence run in the order of the rows
+statement ok
+SET threads=1
+
+
+statement ok
+CREATE TABLE range_wide AS SELECT i::INTEGER AS id, (9007199254740991 + i)::BIGINT AS k, (i % 3)::INTEGER AS x FROM range(6) r(i)
+
+
+statement ok
+CREATE TABLE range_unique(k BIGINT PRIMARY KEY)
+
+
+statement ok
+INSERT INTO range_unique SELECT k FROM range_wide
+
+
+statement ok
+CREATE TABLE range_other AS SELECT i::INTEGER AS id, (i * 1.25)::DECIMAL(9,2) AS dc, (i * 3 + 10)::UHUGEINT AS uh, (16777215 + i)::INTEGER AS n FROM range(6) r(i)
+
+
+statement ok
+CREATE TABLE range_times AS SELECT i::INTEGER AS id, DATE '2024-02-27' + i::INTEGER AS d, (TIMESTAMP '2024-02-27 10:00:00' + INTERVAL (i * 30) MINUTE)::TIMESTAMP_S AS ts_s, (TIMESTAMP '2024-02-27 10:00:00' + INTERVAL (i * 30) MINUTE)::TIMESTAMP_MS AS ts_ms, TIMESTAMP '2024-02-27 10:00:00' + INTERVAL (i * 30) MINUTE AS ts, (TIMESTAMP '2024-02-27 10:00:00' + INTERVAL (i * 30) MINUTE)::TIMESTAMP_NS AS ts_ns FROM range(6) r(i)
+
+
+statement ok
+CREATE TABLE range_far(id INTEGER, d DATE PRIMARY KEY)
+
+
+statement ok
+INSERT INTO range_far VALUES (1, DATE '2024-01-01'), (2, DATE '2024-01-02'), (3, DATE '5881580-07-10')
+
+
+statement ok
+CREATE TABLE range_infinite(id INTEGER, d DATE PRIMARY KEY)
+
+
+statement ok
+INSERT INTO range_infinite VALUES (1, DATE '2024-01-01'), (2, DATE '2024-01-02'), (3, DATE 'infinity'), (4, DATE '-infinity')
+
+
+foreach serializer false true
+
+statement ok
+SET debug_verify_serializer={serializer};
+
+# An offset that is written as the ordering key is (a call of the same sequence) is a call of its own: the key and
+# the offset are two operands of the endpoint, and each runs once per row. One row: two calls
+statement ok
+CREATE OR REPLACE SEQUENCE range_seq START 1
+
+
+query I
+SELECT count(*) OVER (ORDER BY nextval('range_seq') RANGE BETWEEN nextval('range_seq') PRECEDING AND 0::BIGINT FOLLOWING) FROM range(1)
+----
+1
+
+
+query I
+SELECT currval('range_seq')
+----
+2
+
+
+# the same over a DOUBLE frame, whose start takes the BIGINT key before the cast to the frame type
+statement ok
+CREATE OR REPLACE SEQUENCE range_seq START 1
+
+
+query I
+SELECT count(*) OVER (ORDER BY nextval('range_seq') RANGE BETWEEN nextval('range_seq') PRECEDING AND 0::DOUBLE FOLLOWING) FROM range(1)
+----
+1
+
+
+query I
+SELECT currval('range_seq')
+----
+2
+
+
+# three rows: the keys are 1, 2, 3 and the offsets 4 % 2, 5 % 2, 6 % 2. With the key in place of the offset call the
+# frames would start at 0, 1 and 2 and hold 1, 1 and 2 rows
+statement ok
+CREATE OR REPLACE SEQUENCE range_seq START 1
+
+
+query II
+SELECT i, count(*) OVER (ORDER BY nextval('range_seq') RANGE BETWEEN nextval('range_seq') % 2 PRECEDING AND 0::BIGINT FOLLOWING) FROM range(3) r(i) ORDER BY i
+----
+0	1
+1	2
+2	1
+
+
+query I
+SELECT currval('range_seq')
+----
+6
+
+
+statement ok
+CREATE OR REPLACE SEQUENCE range_seq START 1
+
+
+query II
+SELECT i, count(*) OVER (ORDER BY nextval('range_seq') RANGE BETWEEN nextval('range_seq') % 2 PRECEDING AND 0::DOUBLE FOLLOWING) FROM range(3) r(i) ORDER BY i
+----
+0	1
+1	2
+2	1
+
+
+query I
+SELECT currval('range_seq')
+----
+6
+
+
+# both offsets and the key: nine calls. The offsets are evaluated in the order of the sorted keys 3, 2, 1
+statement ok
+CREATE OR REPLACE SEQUENCE range_seq START 1
+
+
+query II
+SELECT i, count(*) OVER (ORDER BY nextval('range_seq') DESC RANGE BETWEEN nextval('range_seq') % 2 PRECEDING AND nextval('range_seq') % 3 + 0.5 FOLLOWING) FROM range(3) r(i) ORDER BY i
+----
+0	1
+1	3
+2	2
+
+
+query I
+SELECT currval('range_seq')
+----
+9
+
+
+# random() as key and as offset: with the key in place of the offset every frame would start at 0, and the frame of
+# the largest key would hold every row
+statement ok
+SELECT setseed(0.42)
+
+
+query II
+SELECT max(c) < count(*), count(*) FROM (SELECT count(*) OVER (ORDER BY (random() * 1000)::BIGINT RANGE BETWEEN (random() * 1000)::BIGINT PRECEDING AND 0::BIGINT FOLLOWING) AS c FROM range(2000))
+----
+true	2000
+
+
+statement ok
+SELECT setseed(0.42)
+
+
+query II
+SELECT max(c) < count(*), count(*) FROM (SELECT count(*) OVER (ORDER BY (random() * 1000)::BIGINT RANGE BETWEEN (random() * 1000)::BIGINT PRECEDING AND 0::DOUBLE FOLLOWING) AS c FROM range(2000))
+----
+true	2000
+
+
+# a volatile key is evaluated once per row, also where the endpoints take it before the cast to the frame type. The
+# keys are five apart at least, so each frame holds its own row, or every row up to it
+query I
+SELECT count(*) OVER (ORDER BY CAST(i * 10 + random() * 5 AS BIGINT) RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) FROM range(5) r(i)
+----
+1
+1
+1
+1
+1
+
+
+query I
+SELECT count(*) OVER (ORDER BY CAST(i * 10 + random() * 5 AS BIGINT) RANGE BETWEEN 1::DOUBLE PRECEDING AND 1 FOLLOWING) FROM range(5) r(i)
+----
+1
+1
+1
+1
+1
+
+
+query I
+SELECT count(*) OVER (ORDER BY DATE '2024-01-01' + CAST(i * 10 + random() * 5 AS INTEGER) RANGE BETWEEN UNBOUNDED PRECEDING AND INTERVAL 1 DAY FOLLOWING) FROM range(5) r(i)
+----
+1
+2
+3
+4
+5
+
+
+# An offset that folds to NULL leaves an endpoint without the key. The frames are those of the key that is not
+# volatile
+query II
+SELECT id, count(*) OVER (ORDER BY k RANGE BETWEEN NULL::DOUBLE PRECEDING AND 1 FOLLOWING) FROM range_wide ORDER BY id
+----
+0	3
+1	2
+2	3
+3	3
+4	2
+5	2
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY k + (random() * 0)::BIGINT RANGE BETWEEN NULL::DOUBLE PRECEDING AND 1 FOLLOWING) FROM range_wide ORDER BY id
+----
+0	3
+1	2
+2	3
+3	3
+4	2
+5	2
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY k RANGE BETWEEN NULL::BIGINT PRECEDING AND 1 FOLLOWING) FROM range_wide ORDER BY id
+----
+0	2
+1	2
+2	2
+3	2
+4	2
+5	1
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY k + (random() * 0)::BIGINT RANGE BETWEEN NULL::BIGINT PRECEDING AND 1 FOLLOWING) FROM range_wide ORDER BY id
+----
+0	2
+1	2
+2	2
+3	2
+4	2
+5	1
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND NULL::DOUBLE FOLLOWING) FROM range_wide ORDER BY id
+----
+0	1
+1	3
+2	2
+3	3
+4	3
+5	2
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY k + (random() * 0)::BIGINT RANGE BETWEEN 1 PRECEDING AND NULL::DOUBLE FOLLOWING) FROM range_wide ORDER BY id
+----
+0	1
+1	3
+2	2
+3	3
+4	3
+5	2
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY id RANGE BETWEEN NULL::INTEGER PRECEDING AND NULL::DOUBLE FOLLOWING) FROM range_wide ORDER BY id
+----
+0	1
+1	1
+2	1
+3	1
+4	1
+5	1
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY random() RANGE BETWEEN NULL::INTEGER PRECEDING AND NULL::DOUBLE FOLLOWING) FROM range_wide ORDER BY id
+----
+0	1
+1	1
+2	1
+3	1
+4	1
+5	1
+
+
+foreach mode none explain_sql_strict
+
+statement ok
+SET debug_verify_statement='{mode}';
+
+# An endpoint that takes the key before a cast that merges keys: k - 1 is BIGINT arithmetic and k + 1.0 is DOUBLE
+# arithmetic, in a DOUBLE frame. The keys are 2^53 - 1 to 2^53 + 4, of which the DOUBLE merges 2^53 and 2^53 + 1, and
+# 2^53 + 3 and 2^53 + 4. The start is exact: the frame of 2^53 + 1 starts at 2^53, not at 2^53 - 1
+query II
+SELECT id, count(*) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) FROM range_wide ORDER BY id
+----
+0	3
+1	3
+2	2
+3	5
+4	3
+5	2
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY k DESC RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) FROM range_wide ORDER BY id
+----
+0	3
+1	3
+2	4
+3	5
+4	2
+5	2
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY k RANGE BETWEEN 1::DOUBLE PRECEDING AND 1 FOLLOWING) FROM range_wide ORDER BY id
+----
+0	3
+1	3
+2	4
+3	5
+4	2
+5	2
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY k RANGE BETWEEN x PRECEDING AND x::DOUBLE FOLLOWING) FROM range_wide ORDER BY id
+----
+0	1
+1	3
+2	4
+3	1
+4	3
+5	3
+
+
+query II
+SELECT id, sum(id) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1::FLOAT FOLLOWING EXCLUDE CURRENT ROW) FROM range_wide ORDER BY id
+----
+0	15
+1	14
+2	13
+3	12
+4	11
+5	10
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY k + 1 RANGE BETWEEN 2 - 1 PRECEDING AND 1::DOUBLE FOLLOWING) FROM range_wide ORDER BY id
+----
+0	2
+1	2
+2	6
+3	4
+4	3
+5	3
+
+
+# a FLOAT and a DOUBLE offset, a DECIMAL key of more digits than a FLOAT holds, an INTEGER key above 2^24 over a FLOAT
+# offset, a UHUGEINT key over a signed offset
+query II
+SELECT id, count(*) OVER (ORDER BY id::BIGINT RANGE BETWEEN 1::FLOAT PRECEDING AND 1::DOUBLE FOLLOWING) FROM range_wide ORDER BY id
+----
+0	2
+1	3
+2	3
+3	3
+4	3
+5	2
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY dc RANGE BETWEEN 1 PRECEDING AND 1.5::FLOAT FOLLOWING) FROM range_other ORDER BY id
+----
+0	2
+1	2
+2	2
+3	2
+4	2
+5	1
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY n RANGE BETWEEN 1 PRECEDING AND 1::FLOAT FOLLOWING) FROM range_other ORDER BY id
+----
+0	3
+1	3
+2	2
+3	5
+4	3
+5	2
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY uh RANGE BETWEEN 3 PRECEDING AND 3::TINYINT FOLLOWING) FROM range_other ORDER BY id
+----
+0	2
+1	3
+2	3
+3	3
+4	3
+5	2
+
+
+# an offset that folds to NULL leaves an endpoint that does not show the type its function took the key in
+query II
+SELECT id, count(*) OVER (ORDER BY k RANGE BETWEEN NULL::DOUBLE PRECEDING AND 1 FOLLOWING) FROM range_wide ORDER BY id
+----
+0	3
+1	2
+2	3
+3	3
+4	2
+5	2
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY d RANGE BETWEEN NULL::INTERVAL PRECEDING AND NULL::INTEGER FOLLOWING) FROM range_times ORDER BY id
+----
+0	1
+1	1
+2	1
+3	1
+4	1
+5	1
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY d RANGE BETWEEN NULL::INTEGER PRECEDING AND INTERVAL 1 DAY FOLLOWING) FROM range_times ORDER BY id
+----
+0	2
+1	2
+2	2
+3	2
+4	2
+5	1
+
+
+# a filter that leaves one value for the key
+query II
+SELECT id, count(*) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) FROM range_wide WHERE k = 9007199254740993 ORDER BY id
+----
+2	1
+
+# Statistics propagation rewrites the ordering key and the key before the cast alike: x holds no NULL, so the
+# condition is false in both, and a serializer reads the window back
+query II
+SELECT id, count(*) OVER (ORDER BY CASE WHEN x IS NULL AND x IS NOT NULL THEN 0 ELSE k END RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) FROM range_wide ORDER BY id
+----
+0	3
+1	3
+2	2
+3	5
+4	3
+5	2
+
+# the ranks follow the DOUBLE that the window sorts by: two keys are first, and two of the three smallest are peers
+query I
+SELECT count(*) FROM (SELECT rank() OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) AS r FROM range_unique) WHERE r <= 2
+----
+3
+
+
+query I
+SELECT count(*) FROM (SELECT dense_rank() OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) AS r FROM range_unique) WHERE r <= 2
+----
+3
+
+
+query I
+SELECT count(*) FROM (SELECT k FROM range_unique QUALIFY row_number() OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) <= 2)
+----
+2
+
+
+# A DATE key over INTERVAL offsets has a TIMESTAMP frame, and its endpoints take the DATE
+query II
+SELECT id, count(*) OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND INTERVAL 36 HOUR FOLLOWING) FROM range_times ORDER BY id
+----
+0	2
+1	3
+2	3
+3	3
+4	3
+5	2
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY d DESC RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) FROM range_times ORDER BY id
+----
+0	2
+1	2
+2	2
+3	2
+4	2
+5	1
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY ts_s RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND INTERVAL 30 MINUTE FOLLOWING) FROM range_times ORDER BY id
+----
+0	2
+1	3
+2	4
+3	4
+4	4
+5	3
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY ts_ms RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND INTERVAL 30 MINUTE FOLLOWING) FROM range_times ORDER BY id
+----
+0	2
+1	3
+2	4
+3	4
+4	4
+5	3
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND INTERVAL 30 MINUTE FOLLOWING) FROM range_times ORDER BY id
+----
+0	2
+1	3
+2	4
+3	4
+4	4
+5	3
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY ts_ns RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND INTERVAL 30 MINUTE FOLLOWING) FROM range_times ORDER BY id
+----
+0	2
+1	3
+2	4
+3	4
+4	4
+5	3
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY d RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING) FROM range_times ORDER BY id
+----
+0	3
+1	4
+2	4
+3	4
+4	3
+5	2
+
+
+endloop
+
+statement ok
+SET debug_verify_statement='none';
+
+endloop
+
+statement ok
+SET debug_verify_serializer=false;
+
+# the exported frame is written from the key before the cast, for which the endpoint functions were selected
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) FROM range_wide
+----
+sql	<REGEX>:.*ORDER BY r0\.column1 ASC NULLS LAST RANGE BETWEEN CAST\(1 AS BIGINT\) PRECEDING AND CAST\(1\.0 AS DOUBLE\) FOLLOWING.*
+
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) FROM range_times
+----
+sql	<REGEX>:.*ORDER BY r0\.column1 ASC NULLS LAST RANGE BETWEEN .* PRECEDING AND CURRENT ROW.*
+
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY ts_s RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND CURRENT ROW) FROM range_times
+----
+sql	<REGEX>:.*ORDER BY r0\.column2 ASC NULLS LAST RANGE BETWEEN .* PRECEDING AND CURRENT ROW.*
+
+# A literal ordering key in such a frame has no type that selects the functions and the frame type again: the
+# INTEGER literal over a UHUGEINT offset is UHUGEINT arithmetic in a BIGINT frame. The window holds the endpoints
+# the binder bound. It executes and is not exported
+query II
+SELECT id, count(*) OVER (ORDER BY 20 RANGE BETWEEN uh PRECEDING AND CURRENT ROW) FROM range_other WHERE uh <= 16 ORDER BY id
+----
+0	3
+1	3
+2	3
+
+
+statement error
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY 20 RANGE BETWEEN uh PRECEDING AND CURRENT ROW) FROM range_other WHERE uh <= 16
+----
+The RANGE endpoint does not retain its SQL offset and ordering operand
+
+# The window orders by the key the window operator sorts by, where the cast to the frame type merges keys or can fail.
+# No rule takes the ranks of the unique BIGINT column for unique, and top-N aggregates over the cast key
+statement ok
+SET explain_output='optimized_only';
+
+query II
+EXPLAIN SELECT count(*) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) FROM range_unique
+----
+logical_opt	<REGEX>:.*ORDER BY CAST\(k AS DOUBLE\) ASC NULLS LAST RANGE BETWEEN 1 PRECEDING AND 1\.0 FOLLOWING.*
+
+query II
+EXPLAIN SELECT count(*) OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) FROM range_far
+----
+logical_opt	<REGEX>:.*ORDER BY CAST\(d AS TIMESTAMP\) ASC NULLS LAST RANGE BETWEEN.*
+
+query II
+EXPLAIN SELECT count(*) OVER (ORDER BY ts_s RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND CURRENT ROW) FROM range_times
+----
+logical_opt	<REGEX>:.*ORDER BY CAST\(ts_s AS TIMESTAMP\) ASC NULLS LAST RANGE BETWEEN.*
+
+query II
+EXPLAIN SELECT count(*) OVER (ORDER BY ts_ms RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND CURRENT ROW) FROM range_times
+----
+logical_opt	<REGEX>:.*ORDER BY CAST\(ts_ms AS TIMESTAMP\) ASC NULLS LAST RANGE BETWEEN.*
+
+# frames whose key has the frame type hold no cast: TIMESTAMP and TIMESTAMP_NS over INTERVAL, DATE over INTEGER
+query II
+EXPLAIN SELECT count(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND CURRENT ROW), count(*) OVER (ORDER BY ts_ns RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND CURRENT ROW), count(*) OVER (ORDER BY d RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range_times
+----
+logical_opt	<!REGEX>:.*CAST.*
+
+statement ok
+SET explain_output='physical_only';
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT rank() OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) AS r FROM range_unique) WHERE r = 1
+----
+physical_plan	<!REGEX>:.*Limit.*
+
+query II
+EXPLAIN SELECT k FROM range_unique QUALIFY row_number() OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) <= 2
+----
+physical_plan	<REGEX>:.*arg_min_nulls_last.*CAST\(k AS DOUBLE\).*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT rank() OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS r FROM range_far) WHERE r = 1
+----
+physical_plan	<!REGEX>:.*Limit.*
+
+query II
+EXPLAIN SELECT d FROM range_far QUALIFY row_number() OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) <= 2
+----
+physical_plan	<REGEX>:.*arg_min_nulls_last.*CAST\(d AS TIMESTAMP\).*
+
+# A cast that keeps the keys apart and cannot fail stays held back. Window fusion reads the ordering key of the
+# lowered frame, which is the cast key and no column: the window is not limited either
+query II
+EXPLAIN SELECT count(*) FROM (SELECT rank() OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1::HUGEINT FOLLOWING) AS r FROM range_unique) WHERE r = 1
+----
+physical_plan	<!REGEX>:.*Limit.*
+
+statement ok
+RESET explain_output;
+
+# The cast of a DATE to the TIMESTAMP frame raises for a date beyond the TIMESTAMP range. It is part of the ordering
+# key, so the statement raises whichever rules run: top-N window elimination and window fusion read that key.
+# The first pass disables a rule that reads no window, so both run in it
+foreach rules reorder_filter top_n_window_elimination window_fusion top_n_window_elimination,window_fusion
+
+statement ok
+SET disabled_optimizers='{rules}';
+
+statement error
+SELECT * FROM (SELECT id, d, row_number() OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS rn FROM range_far) WHERE rn <= 2 ORDER BY id
+----
+can't be cast to the destination type
+
+
+statement error
+SELECT id FROM range_far QUALIFY rank() OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) = 1
+----
+can't be cast to the destination type
+
+
+statement error
+SELECT id, count(*) OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) FROM range_far ORDER BY id
+----
+can't be cast to the destination type
+
+
+# the infinite dates are TIMESTAMPs
+query III
+SELECT * FROM (SELECT id, d, row_number() OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS rn FROM range_infinite) WHERE rn <= 2 ORDER BY id
+----
+1	2024-01-01	2
+4	-infinity	1
+
+
+query I
+SELECT id FROM range_infinite QUALIFY rank() OVER (ORDER BY d DESC RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) = 1
+----
+3
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) FROM range_infinite ORDER BY id
+----
+1	1
+2	2
+3	1
+4	1
+
+
+# the coarser TIMESTAMPs are cast to the TIMESTAMP frame, the finer one has its own
+query II
+SELECT id, rn FROM (SELECT id, row_number() OVER (ORDER BY ts_s RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND CURRENT ROW) AS rn FROM range_times) WHERE rn <= 2 ORDER BY id
+----
+0	1
+1	2
+
+
+query II
+SELECT id, rn FROM (SELECT id, row_number() OVER (ORDER BY ts_ms DESC RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND CURRENT ROW) AS rn FROM range_times) WHERE rn <= 2 ORDER BY id
+----
+4	2
+5	1
+
+
+query II
+SELECT id, rn FROM (SELECT id, row_number() OVER (ORDER BY ts_ns RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND CURRENT ROW) AS rn FROM range_times) WHERE rn <= 2 ORDER BY id
+----
+0	1
+1	2
+
+
+query II
+SELECT id, rn FROM (SELECT id, row_number() OVER (ORDER BY ts RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND CURRENT ROW) AS rn FROM range_times) WHERE rn <= 2 ORDER BY id
+----
+0	1
+1	2
+
+
+query I
+SELECT id FROM range_times QUALIFY rank() OVER (ORDER BY ts_s RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND CURRENT ROW) = 1
+----
+0
+
+
+# the keys a DOUBLE frame merges
+query I
+SELECT count(*) FROM (SELECT rank() OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) AS r FROM range_unique) WHERE r = 1
+----
+1
+
+
+query I
+SELECT count(*) FROM (SELECT k FROM range_unique QUALIFY row_number() OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) <= 3)
+----
+3
+
+
+endloop
+
+statement ok
+SET disabled_optimizers='';
+
+# A serializer that targets a version before v2.1.0 writes the frame endpoints, which hold copies of the key. Such a
+# reader has no field for the position of the key: the copy is found as the first operand of the endpoint
+statement ok
+SET storage_compatibility_version='v2.0.0';
+
+statement ok
+SET debug_verify_serializer=true;
+
+statement ok
+CREATE OR REPLACE SEQUENCE range_seq START 1
+
+
+query I
+SELECT count(*) OVER (ORDER BY nextval('range_seq') RANGE BETWEEN nextval('range_seq') PRECEDING AND 0::BIGINT FOLLOWING) FROM range(1)
+----
+1
+
+
+query I
+SELECT currval('range_seq')
+----
+2
+
+
+statement ok
+CREATE OR REPLACE SEQUENCE range_seq START 1
+
+
+query II
+SELECT i, count(*) OVER (ORDER BY nextval('range_seq') RANGE BETWEEN nextval('range_seq') % 2 PRECEDING AND 0::DOUBLE FOLLOWING) FROM range(3) r(i) ORDER BY i
+----
+0	1
+1	2
+2	1
+
+
+query I
+SELECT currval('range_seq')
+----
+6
+
+
+# the key lies below the cast of the ordering key, where only the end holds it
+query I
+SELECT count(*) OVER (ORDER BY CAST(i * 10 + random() * 5 AS BIGINT) RANGE BETWEEN 1::DOUBLE PRECEDING AND 1 FOLLOWING) FROM range(5) r(i)
+----
+1
+1
+1
+1
+1
+
+
+query I
+SELECT count(*) OVER (ORDER BY DATE '2024-01-01' + CAST(i * 10 + random() * 5 AS INTEGER) RANGE BETWEEN UNBOUNDED PRECEDING AND INTERVAL 1 DAY FOLLOWING) FROM range(5) r(i)
+----
+1
+2
+3
+4
+5
+
+
+# an endpoint that folded to NULL holds no key
+query II
+SELECT id, count(*) OVER (ORDER BY k + (random() * 0)::BIGINT RANGE BETWEEN NULL::BIGINT PRECEDING AND 1 FOLLOWING) FROM range_wide ORDER BY id
+----
+0	2
+1	2
+2	2
+3	2
+4	2
+5	1
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY k + (random() * 0)::BIGINT RANGE BETWEEN NULL::DOUBLE PRECEDING AND 1 FOLLOWING) FROM range_wide ORDER BY id
+----
+0	3
+1	2
+2	3
+3	3
+4	2
+5	2
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY random() RANGE BETWEEN NULL::INTEGER PRECEDING AND NULL::DOUBLE FOLLOWING) FROM range_wide ORDER BY id
+----
+0	1
+1	1
+2	1
+3	1
+4	1
+5	1
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) FROM range_wide ORDER BY id
+----
+0	3
+1	3
+2	2
+3	5
+4	3
+5	2
+
+
+query II
+SELECT id, count(*) OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND INTERVAL 36 HOUR FOLLOWING) FROM range_times ORDER BY id
+----
+0	2
+1	3
+2	3
+3	3
+4	3
+5	2
+
+
+query I
+SELECT count(*) FROM (SELECT rank() OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) AS r FROM range_unique) WHERE r = 1
+----
+1
+
+
+statement error
+SELECT * FROM (SELECT id, d, row_number() OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS rn FROM range_far) WHERE rn <= 2 ORDER BY id
+----
+can't be cast to the destination type

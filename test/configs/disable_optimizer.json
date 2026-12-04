@@ -224,6 +224,24 @@
       ]
     },
     {
+      "reason": "Checks what the expression rewriter does to a RANGE frame over a key that it folds to NULL.",
+      "paths": [
+        "test/sql/sql_export/range_folded_key.test"
+      ]
+    },
+    {
+      "reason": "Checks what statistics propagation does to the key of a RANGE frame.",
+      "paths": [
+        "test/sql/sql_export/range_statistics_key.test"
+      ]
+    },
+    {
+      "reason": "Counts the calls of a volatile RANGE offset, which follow from what window fusion and top-N window elimination do.",
+      "paths": [
+        "test/sql/window/test_window_range_frame_cast_rules.test"
+      ]
+    },
+    {
       "reason": "Without the window self-join the window operator evaluates the aggregates, which fit in the memory limit.",
       "paths": [
         "test/sql/aggregate/aggregates/arena_states_memory_limit.test"

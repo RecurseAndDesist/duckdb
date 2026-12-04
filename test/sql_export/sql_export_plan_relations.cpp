@@ -3,7 +3,11 @@
 #include "catch.hpp"
 #include "test_helpers.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/serializer/binary_deserializer.hpp"
+#include "duckdb/common/serializer/binary_serializer.hpp"
+#include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/function/function_binder.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/window_function.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
@@ -17,6 +21,10 @@
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
+#include "duckdb/storage/statistics/numeric_stats.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/logical_plan_sql_exporter.hpp"
 #include "duckdb/planner/sql_export_helpers.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
@@ -222,7 +230,7 @@ TEST_CASE("Logical plan SQL export preserves empty filter projection maps", "[sq
 	}
 }
 
-TEST_CASE("Window SQL range origins survive copies and optional serialization fields",
+TEST_CASE("Window SQL RANGE offsets survive copies and serialization, and a lowered frame is refused",
           "[sql_export][logical_plan_sql_export][window_sql_export][serialization]") {
 	DuckDB db(nullptr);
 	Connection connection(db);
@@ -234,7 +242,11 @@ TEST_CASE("Window SQL range origins survive copies and optional serialization fi
 	    "SELECT count(*) OVER (ORDER BY CAST(x AS TIMESTAMP) RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) "
 	    "FROM (VALUES (DATE '2024-02-28'),(DATE '2024-02-29')) t(x)",
 	    "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1),(2)) t(x)"};
-	const vector<LogicalType> order_types {LogicalType::INTEGER, LogicalType::DATE, LogicalType::TIMESTAMP,
+	// the key keeps its type, the endpoints have the frame type. The cast of a DATE to the TIMESTAMP frame can fail,
+	// so the window orders by the cast key and holds the DATE next to it
+	const vector<LogicalType> key_types {LogicalType::INTEGER, LogicalType::DATE, LogicalType::TIMESTAMP,
+	                                     LogicalType::INTEGER};
+	const vector<LogicalType> frame_types {LogicalType::INTEGER, LogicalType::TIMESTAMP, LogicalType::TIMESTAMP,
 	                                       LogicalType::INTEGER};
 	for (idx_t i = 0; i < queries.size(); i++) {
 		for (idx_t route = 0; route < 3; route++) {
@@ -249,23 +261,671 @@ TEST_CASE("Window SQL range origins survive copies and optional serialization fi
 				op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
 			}
 			auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
-			REQUIRE(window.SQLRangeOrderType() == order_types[i]);
+			REQUIRE(window.HasRangeOffsets());
+			auto &key = window.RangeKey() ? *window.RangeKey() : *window.OrderBy()[0].expression;
+			REQUIRE(key.GetReturnType() == key_types[i]);
+			REQUIRE((window.RangeKey() != nullptr) == (i == 1));
+			REQUIRE(window.OrderBy()[0].expression->GetReturnType() == (i == 1 ? frame_types[i] : key_types[i]));
+			REQUIRE(window.RangeStart()->GetReturnType() == frame_types[i]);
+			REQUIRE((window.RangeOrder() != nullptr) == (key_types[i] != frame_types[i]));
 			auto exported = LogicalPlanSQLExporter::Export(*connection.context, *plan);
 			REQUIRE(exported.IsSuccess());
-			window.RetainSQLRange(LogicalType::INVALID);
-			window.SQLRangeStartBoundaryMutable().reset();
-			window.SQLRangeEndBoundaryMutable().reset();
-			window.SQLRangeOrderCastsMutable().clear();
-			auto legacy = plan->Copy(*connection.context);
-			auto without_origin = LogicalPlanSQLExporter::Export(*connection.context, *legacy);
-			REQUIRE(without_origin.HasError());
-			REQUIRE(without_origin.GetIssues()[0].construct->identifier == "window_range_offset");
+			// the lowered frame holds the endpoint in place of the offset, as a plan written before v2.1.0 does
+			window.LowerRangeFrame();
+			REQUIRE(!window.HasRangeOffsets());
+			REQUIRE(!window.RangeKey());
+			REQUIRE(window.OrderBy()[0].expression->GetReturnType() == frame_types[i]);
+			REQUIRE(window.StartExpr()->GetReturnType() == frame_types[i]);
+			auto lowered = plan->Copy(*connection.context);
+			auto without_offset = LogicalPlanSQLExporter::Export(*connection.context, *lowered);
+			REQUIRE(without_offset.HasError());
+			REQUIRE(without_offset.GetIssues()[0].construct->identifier == "window_range_offset");
 		}
+		// a serializer that targets v2.0.0 writes the lowered frame, which is what that version reads
+		CAPTURE(i);
+		auto plan = OptimizeLogicalPlanExportQuery(connection, queries[i]);
+		Allocator allocator;
+		MemoryStream stream(allocator);
+		SerializationOptions options;
+		options.storage_compatibility = StorageCompatibility::FromString("v2.0.0");
+		BinarySerializer::Serialize(*plan, stream, options);
+		stream.Rewind();
+		bound_parameter_map_t parameters;
+		auto legacy = BinaryDeserializer::Deserialize<LogicalOperator>(stream, *connection.context, parameters);
+		auto op = FindLogicalPlanExportOperator(*legacy, LogicalOperatorType::LOGICAL_WINDOW);
+		REQUIRE(op);
+		auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
+		REQUIRE(!window.HasRangeOffsets());
+		REQUIRE(window.OrderBy()[0].expression->GetReturnType() == frame_types[i]);
+		REQUIRE(window.StartExpr()->GetReturnType() == frame_types[i]);
+		REQUIRE(LogicalPlanSQLExporter::Export(*connection.context, *legacy).HasError());
+		// the plan this build holds is not changed by writing it
+		op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
+		REQUIRE(op->expressions[0]->Cast<BoundWindowExpression>().HasRangeOffsets());
 	}
 	connection.Rollback();
 }
 
-TEST_CASE("Window SQL export rejects unrelated RANGE endpoints",
+//! Records the ids of the fields an object writes itself, which are the fields its reader has to know
+class WrittenFieldIds : public Serializer {
+public:
+	explicit WrittenFieldIds(SerializationOptions options_p) {
+		options = std::move(options_p);
+	}
+
+	bool Wrote(field_id_t field_id) const {
+		return fields.count(field_id) > 0;
+	}
+
+protected:
+	void OnPropertyBegin(const field_id_t field_id, const char *) override {
+		if (depth == 0) {
+			fields.insert(field_id);
+		}
+	}
+	void OnPropertyEnd() override {
+	}
+	void OnOptionalPropertyBegin(const field_id_t field_id, const char *, bool present) override {
+		if (present && depth == 0) {
+			fields.insert(field_id);
+		}
+	}
+	void OnOptionalPropertyEnd(bool) override {
+	}
+	void OnObjectBegin() override {
+		depth++;
+	}
+	void OnObjectEnd() override {
+		depth--;
+	}
+	void OnListBegin(idx_t) override {
+	}
+	void OnListEnd() override {
+	}
+	void OnNullableBegin(bool) override {
+	}
+	void OnNullableEnd() override {
+	}
+	void WriteNull() override {
+	}
+	void WriteValue(bool) override {
+	}
+	void WriteValue(uint8_t) override {
+	}
+	void WriteValue(int8_t) override {
+	}
+	void WriteValue(uint16_t) override {
+	}
+	void WriteValue(int16_t) override {
+	}
+	void WriteValue(uint32_t) override {
+	}
+	void WriteValue(int32_t) override {
+	}
+	void WriteValue(uint64_t) override {
+	}
+	void WriteValue(int64_t) override {
+	}
+	void WriteValue(hugeint_t) override {
+	}
+	void WriteValue(uhugeint_t) override {
+	}
+	void WriteValue(float) override {
+	}
+	void WriteValue(double) override {
+	}
+	void WriteValue(const string_t) override {
+	}
+	void WriteValue(const string &) override {
+	}
+	void WriteValue(const char *) override {
+	}
+	void WriteDataPtr(const_data_ptr_t, idx_t) override {
+	}
+
+private:
+	idx_t depth = 0;
+	set<field_id_t> fields;
+};
+
+TEST_CASE("Window expressions written for v2.0.0 hold no RANGE frame endpoint fields",
+          "[sql_export][logical_plan_sql_export][window_sql_export][serialization]") {
+	// no statement writes a plan for an older reader with its default values: json_serialize_plan targets the
+	// latest version, and the serializer verification reads with this build's reader, which knows the fields
+	DuckDB db(nullptr);
+	Connection connection(db);
+	connection.BeginTransaction();
+	const vector<string> queries {
+	    "SELECT row_number() OVER () FROM (VALUES (1),(2)) t(x)",
+	    "SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1),(2)) t(x)",
+	    "SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1),(2)) t(x)",
+	    "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 2::BIGINT FOLLOWING) FROM (VALUES (1),(2)) "
+	    "t(x)",
+	    // the window holds the key before its cast to the DOUBLE and to the TIMESTAMP frame
+	    "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 2::DOUBLE FOLLOWING) "
+	    "FROM (VALUES (1::BIGINT),(2)) t(x)",
+	    "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) "
+	    "FROM (VALUES (DATE '2024-02-28'),(DATE '2024-02-29')) t(x)"};
+	const vector<field_id_t> range_fields {221, 222, 223, 224};
+	idx_t with_range_key = 0;
+	for (auto &query : queries) {
+		auto plan = OptimizeLogicalPlanExportQuery(connection, query);
+		auto op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
+		REQUIRE(op);
+		auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
+		with_range_key += window.RangeKey() ? 1 : 0;
+		for (auto serialize_default_values : {false, true}) {
+			CAPTURE(query, serialize_default_values);
+			SerializationOptions options;
+			options.serialize_default_values = serialize_default_values;
+			// a reader before v2.1.0 ends a window after the fields it knows, whether a later one holds a value or not
+			options.storage_compatibility = StorageCompatibility::FromString("v2.0.0");
+			WrittenFieldIds legacy(options);
+			window.Serialize(legacy);
+			REQUIRE(legacy.Wrote(203));
+			for (auto field_id : range_fields) {
+				REQUIRE(!legacy.Wrote(field_id));
+			}
+			options.storage_compatibility = StorageCompatibility::Latest();
+			WrittenFieldIds latest(options);
+			window.Serialize(latest);
+			REQUIRE(latest.Wrote(221) == (serialize_default_values || window.RangeStart()));
+			REQUIRE(latest.Wrote(222) == (serialize_default_values || window.RangeEnd()));
+			REQUIRE(latest.Wrote(223) == (serialize_default_values || window.RangeOrder()));
+			REQUIRE(latest.Wrote(224) == (serialize_default_values || window.RangeKey()));
+		}
+	}
+	REQUIRE(with_range_key == 2);
+	connection.Rollback();
+}
+
+//! Replaces the references to one operand of a RANGE frame expression
+static void ReplaceRangeReference(unique_ptr<Expression> &expr, idx_t index,
+                                  const std::function<unique_ptr<Expression>()> &replacement) {
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+		if (expr->Cast<BoundReferenceExpression>().Index() == index) {
+			expr = replacement();
+		}
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(
+	    *expr, [&](unique_ptr<Expression> &child) { ReplaceRangeReference(child, index, replacement); });
+}
+
+TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
+          "[sql_export][logical_plan_sql_export][window_sql_export][serialization]") {
+	// SQL cannot reach these windows: the binder builds none of them. They are plans that another writer built, and
+	// each one breaks an assumption of BoundWindowExpression::LowerRangeFrame or of the window operator, which would
+	// otherwise fail with an internal error after the plan was accepted
+	DuckDB db(nullptr);
+	Connection connection(db);
+	connection.BeginTransaction();
+	auto &context = *connection.context;
+	// an INTEGER key in a BIGINT frame: the cast is held back in range_order
+	const string held_back = "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 2::BIGINT FOLLOWING) "
+	                         "FROM (VALUES (1),(2)) t(x)";
+	// a BIGINT key in a DOUBLE frame, whose start takes the BIGINT: the window orders by the cast key and holds
+	// the BIGINT in range_key
+	const string with_key = "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 2::DOUBLE FOLLOWING) "
+	                        "FROM (VALUES (1::BIGINT),(2)) t(x)";
+	// a BIGINT key in a DOUBLE frame, whose endpoints take the key as a DOUBLE
+	const string double_key = "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1::DOUBLE PRECEDING AND 2::DOUBLE "
+	                          "FOLLOWING) FROM (VALUES (1::BIGINT),(2)) t(x)";
+	// a DATE key in a TIMESTAMP frame, whose endpoint takes the DATE
+	const string date_key = "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) "
+	                        "FROM (VALUES (DATE '2024-02-28'),(DATE '2024-02-29')) t(x)";
+	// an INTEGER key in an INTEGER frame: no cast
+	const string no_cast = "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING) "
+	                       "FROM (VALUES (1),(2)) t(x)";
+	// a NULL offset folds its endpoint, which is then a NULL of the BIGINT frame over no operand
+	const string folded = "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN NULL::BIGINT PRECEDING AND 2 FOLLOWING) "
+	                      "FROM (VALUES (1),(2)) t(x)";
+	struct Defect {
+		string name;
+		string query;
+		std::function<void(BoundWindowExpression &)> apply;
+	};
+	const auto reference = [](const LogicalType &type, idx_t index) {
+		return [=]() -> unique_ptr<Expression> {
+			return make_uniq<BoundReferenceExpression>(type, index);
+		};
+	};
+	vector<Defect> defects;
+	defects.emplace_back(
+	    Defect {"an endpoint and no offset to compute it from", held_back, [](BoundWindowExpression &window) {
+		            window.StartExprMutable().reset();
+	            }});
+	defects.emplace_back(
+	    Defect {"an endpoint of a boundary that has none", held_back, [](BoundWindowExpression &window) {
+		            window.EndExprMutable().reset();
+		            window.WindowEndMutable() = WindowBoundary::CURRENT_ROW_RANGE;
+	            }});
+	defects.emplace_back(Defect {"an endpoint of a ROWS boundary", held_back, [](BoundWindowExpression &window) {
+		                             window.WindowStartMutable() = WindowBoundary::EXPR_PRECEDING_ROWS;
+		                             window.WindowEndMutable() = WindowBoundary::EXPR_FOLLOWING_ROWS;
+	                             }});
+	defects.emplace_back(Defect {"no ordering key to offset from", held_back, [](BoundWindowExpression &window) {
+		                             window.OrderByMutable().clear();
+	                             }});
+	defects.emplace_back(Defect {"two ordering keys", held_back, [](BoundWindowExpression &window) {
+		                             auto &orders = window.OrderByMutable();
+		                             auto second = orders[0].expression->Copy();
+		                             orders.emplace_back(orders[0].type, orders[0].null_order, std::move(second));
+	                             }});
+	defects.emplace_back(
+	    Defect {"the cast of the key of a frame without endpoints", held_back, [](BoundWindowExpression &window) {
+		            window.RangeStartMutable().reset();
+		            window.RangeEndMutable().reset();
+	            }});
+	defects.emplace_back(Defect {"a half lowered frame: one offset has its endpoint, the other is taken for one",
+	                             held_back, [](BoundWindowExpression &window) {
+		                             window.RangeEndMutable().reset();
+	                             }});
+	defects.emplace_back(Defect {
+	    "a key of another type than the endpoints were bound over", held_back, [](BoundWindowExpression &window) {
+		    window.OrderByMutable()[0].expression = make_uniq<BoundConstantExpression>(Value::BIGINT(1));
+	    }});
+	defects.emplace_back(Defect {"an offset of another type than the endpoint was bound over", held_back,
+	                             [](BoundWindowExpression &window) {
+		                             window.StartExprMutable() = make_uniq<BoundConstantExpression>(Value::BIGINT(1));
+	                             }});
+	defects.emplace_back(Defect {"a second reference to the offset, which the endpoint holds once", held_back,
+	                             [&](BoundWindowExpression &window) {
+		                             ReplaceRangeReference(window.RangeStartMutable(), 0,
+		                                                   reference(LogicalType::INTEGER, 1));
+	                             }});
+	defects.emplace_back(
+	    Defect {"a reference to an operand that does not exist", held_back, [&](BoundWindowExpression &window) {
+		            ReplaceRangeReference(window.RangeStartMutable(), 1, reference(LogicalType::INTEGER, 2));
+	            }});
+	defects.emplace_back(
+	    Defect {"the cast of the key refers to the offset", held_back, [&](BoundWindowExpression &window) {
+		            ReplaceRangeReference(window.RangeOrderMutable(), 0, reference(LogicalType::INTEGER, 1));
+	            }});
+	defects.emplace_back(
+	    Defect {"a column reference in an endpoint", held_back, [](BoundWindowExpression &window) {
+		            ReplaceRangeReference(window.RangeStartMutable(), 0, []() -> unique_ptr<Expression> {
+			            return make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER,
+			                                                       ColumnBinding(TableIndex(0), ProjectionIndex(0)));
+		            });
+	            }});
+	defects.emplace_back(
+	    Defect {"an endpoint of another type than the frame", held_back, [](BoundWindowExpression &window) {
+		            auto &start = window.RangeStartMutable();
+		            REQUIRE(BoundCastExpression::IsCast(*start));
+		            auto &cast = start->Cast<BoundFunctionExpression>();
+		            auto child = std::move(BoundCastExpression::ChildMutable(cast));
+		            start = std::move(child);
+	            }});
+	defects.emplace_back(Defect {"endpoints of two types", held_back, [&](BoundWindowExpression &window) {
+		                             auto &end = window.RangeEndMutable();
+		                             end = BoundCastExpression::AddCastToType(context, std::move(end),
+		                                                                      LogicalType::HUGEINT);
+	                             }});
+	defects.emplace_back(
+	    Defect {"a held back cast that is not a cast of the key", held_back, [](BoundWindowExpression &window) {
+		            window.RangeOrderMutable() = make_uniq<BoundConstantExpression>(Value::BIGINT(1));
+	            }});
+	// windows of an earlier state of this representation, which held every frame cast back: the window orders by the
+	// BIGINT while the window operator sorts by a DOUBLE that merges keys, or by the DATE while the cast to TIMESTAMP
+	// raises for dates beyond its range
+	const auto hold_back = [](BoundWindowExpression &window) {
+		window.OrderByMutable()[0].expression = std::move(window.RangeKeyMutable());
+	};
+	defects.emplace_back(Defect {"a held back cast that merges keys", with_key, hold_back});
+	defects.emplace_back(Defect {"a held back cast that can fail", date_key, hold_back});
+	defects.emplace_back(
+	    Defect {"the key before the cast without that cast", with_key, [](BoundWindowExpression &window) {
+		            window.RangeOrderMutable().reset();
+	            }});
+	defects.emplace_back(Defect {"the key before the cast in another type than the endpoints were bound over", with_key,
+	                             [](BoundWindowExpression &window) {
+		                             window.RangeKeyMutable() = make_uniq<BoundConstantExpression>(Value::INTEGER(1));
+	                             }});
+	defects.emplace_back(Defect {"an ordering key of another type than the frame next to the key before the cast",
+	                             with_key, [](BoundWindowExpression &window) {
+		                             window.OrderByMutable()[0].expression = window.RangeKey()->Copy();
+	                             }});
+	defects.emplace_back(
+	    Defect {"the key before the cast of a frame without a cast", no_cast, [](BoundWindowExpression &window) {
+		            window.RangeKeyMutable() = window.OrderBy()[0].expression->Copy();
+	            }});
+	defects.emplace_back(
+	    Defect {"the key before the cast of a lowered frame", with_key, [](BoundWindowExpression &window) {
+		            auto key = window.RangeKey()->Copy();
+		            window.LowerRangeFrame();
+		            window.RangeKeyMutable() = std::move(key);
+	            }});
+	defects.emplace_back(
+	    Defect {"the key before the cast of a frame without offsets", with_key, [](BoundWindowExpression &window) {
+		            window.RangeStartMutable().reset();
+		            window.RangeEndMutable().reset();
+		            window.RangeOrderMutable().reset();
+		            window.StartExprMutable().reset();
+		            window.EndExprMutable().reset();
+		            window.WindowStartMutable() = WindowBoundary::UNBOUNDED_PRECEDING;
+		            window.WindowEndMutable() = WindowBoundary::CURRENT_ROW_RANGE;
+	            }});
+	defects.emplace_back(Defect {"a lowered frame without its endpoint", held_back, [](BoundWindowExpression &window) {
+		                             window.LowerRangeFrame();
+		                             window.StartExprMutable().reset();
+	                             }});
+	defects.emplace_back(Defect {"a lowered frame whose endpoint has another type than its ordering key", held_back,
+	                             [](BoundWindowExpression &window) {
+		                             window.LowerRangeFrame();
+		                             window.StartExprMutable() = make_uniq<BoundConstantExpression>(Value::INTEGER(1));
+	                             }});
+
+	// what the window operator looks the endpoints up by: the sense of the ordering key and its physical type
+	const auto without_sense = [](BoundWindowExpression &window) {
+		window.OrderByMutable()[0].type = OrderType::INVALID;
+	};
+	const auto to_boolean = [&](unique_ptr<Expression> &expr) {
+		expr = BoundCastExpression::AddCastToType(context, std::move(expr), LogicalType::BOOLEAN);
+	};
+	const auto constant = [](const Value &value) {
+		return [=]() -> unique_ptr<Expression> {
+			return make_uniq<BoundConstantExpression>(value);
+		};
+	};
+	defects.emplace_back(Defect {"an ordering key without a sense", held_back, without_sense});
+	defects.emplace_back(
+	    Defect {"a lowered frame whose ordering key has no sense", held_back, [&](BoundWindowExpression &window) {
+		            window.LowerRangeFrame();
+		            without_sense(window);
+	            }});
+	defects.emplace_back(
+	    Defect {"a frame type the window operator cannot look up", with_key, [&](BoundWindowExpression &window) {
+		            to_boolean(window.OrderByMutable()[0].expression);
+		            to_boolean(window.RangeOrderMutable());
+		            to_boolean(window.RangeStartMutable());
+		            to_boolean(window.RangeEndMutable());
+	            }});
+	defects.emplace_back(Defect {"a lowered frame of a type the window operator cannot look up", held_back,
+	                             [&](BoundWindowExpression &window) {
+		                             window.LowerRangeFrame();
+		                             to_boolean(window.OrderByMutable()[0].expression);
+		                             to_boolean(window.StartExprMutable());
+		                             to_boolean(window.EndExprMutable());
+	                             }});
+	// an endpoint is the offset from the key, or NULL for a NULL offset: the exported text is written from the offset
+	defects.emplace_back(
+	    Defect {"an endpoint that does not refer to the key", held_back, [&](BoundWindowExpression &window) {
+		            ReplaceRangeReference(window.RangeStartMutable(), 0, constant(Value::INTEGER(1)));
+	            }});
+	defects.emplace_back(
+	    Defect {"an endpoint that does not refer to its offset", held_back, [&](BoundWindowExpression &window) {
+		            ReplaceRangeReference(window.RangeStartMutable(), 1, constant(Value::INTEGER(1)));
+	            }});
+	defects.emplace_back(
+	    Defect {"an endpoint that refers to its offset twice", held_back, [&](BoundWindowExpression &window) {
+		            vector<unique_ptr<Expression>> operands;
+		            operands.emplace_back(window.RangeStart()->Copy());
+		            operands.emplace_back(window.RangeStart()->Copy());
+		            FunctionBinder function_binder(context);
+		            window.RangeStartMutable() = function_binder.BindScalarFunction(
+		                Identifier::DefaultSchema(), Identifier("+"), std::move(operands), true);
+		            REQUIRE(window.RangeStart()->GetReturnType() == LogicalType::BIGINT);
+	            }});
+	defects.emplace_back(
+	    Defect {"a NULL endpoint over an offset that is not NULL", held_back, [&](BoundWindowExpression &window) {
+		            window.RangeStartMutable() = constant(Value(LogicalType::BIGINT))();
+	            }});
+	defects.emplace_back(Defect {"a constant endpoint that is not NULL", folded, [&](BoundWindowExpression &window) {
+		                             window.RangeStartMutable() = constant(Value::BIGINT(0))();
+	                             }});
+	defects.emplace_back(Defect {"the cast of the key before the cast does not refer to it", with_key,
+	                             [&](BoundWindowExpression &window) {
+		                             ReplaceRangeReference(window.RangeOrderMutable(), 0, constant(Value::BIGINT(1)));
+	                             }});
+	// what relates the parts of a frame to each other: the ordering key to the key before the cast, the two
+	// boundaries, and the sense of the ordering key to the arithmetic of the endpoints
+	defects.emplace_back(
+	    Defect {"an ordering key over another column than the key before the cast", with_key,
+	            [&](BoundWindowExpression &window) {
+		            auto &order = window.OrderByMutable()[0].expression;
+		            unique_ptr<Expression> other = make_uniq<BoundColumnRefExpression>(
+		                window.RangeKey()->GetReturnType(), ColumnBinding(TableIndex(99), ProjectionIndex(0)));
+		            order = BoundCastExpression::AddCastToType(context, std::move(other), order->GetReturnType());
+	            }});
+	defects.emplace_back(Defect {"a function of the key before the cast that is not its cast", with_key,
+	                             [&](BoundWindowExpression &window) {
+		                             vector<unique_ptr<Expression>> operands;
+		                             operands.emplace_back(std::move(window.RangeOrderMutable()));
+		                             FunctionBinder function_binder(context);
+		                             window.RangeOrderMutable() = function_binder.BindScalarFunction(
+		                                 Identifier::DefaultSchema(), Identifier("-"), std::move(operands), true);
+		                             REQUIRE(window.RangeOrder()->GetReturnType() == LogicalType::DOUBLE);
+	                             }});
+	for (auto boundary : {WindowBoundary::EXPR_FOLLOWING_ROWS, WindowBoundary::EXPR_FOLLOWING_GROUPS}) {
+		defects.emplace_back(Defect {"an offset in rows or groups next to the offset of a RANGE frame", held_back,
+		                             [boundary](BoundWindowExpression &window) {
+			                             window.RangeEndMutable().reset();
+			                             window.WindowEndMutable() = boundary;
+		                             }});
+	}
+	defects.emplace_back(
+	    Defect {"an ordering key that reads a column more than the key before the cast", with_key,
+	            [&](BoundWindowExpression &window) {
+		            auto &order = window.OrderByMutable()[0].expression;
+		            const auto frame_type = order->GetReturnType();
+		            vector<unique_ptr<Expression>> operands;
+		            operands.emplace_back(window.RangeKey()->Copy());
+		            operands.emplace_back(make_uniq<BoundColumnRefExpression>(
+		                window.RangeKey()->GetReturnType(), ColumnBinding(TableIndex(99), ProjectionIndex(0))));
+		            FunctionBinder function_binder(context);
+		            auto sum = function_binder.BindScalarFunction(Identifier::DefaultSchema(), Identifier("+"),
+		                                                          std::move(operands), true);
+		            order = BoundCastExpression::AddCastToType(context, std::move(sum), frame_type);
+	            }});
+	// the boundary next to a RANGE offset is one a RANGE frame has at that end: a current row in rows or groups gives
+	// the frame that unit in its text, and a frame does not start after its partition or end before it
+	for (auto boundary :
+	     {WindowBoundary::CURRENT_ROW_ROWS, WindowBoundary::CURRENT_ROW_GROUPS, WindowBoundary::UNBOUNDED_FOLLOWING}) {
+		defects.emplace_back(Defect {"a start that a RANGE frame does not have next to its offset", held_back,
+		                             [boundary](BoundWindowExpression &window) {
+			                             window.RangeStartMutable().reset();
+			                             window.StartExprMutable().reset();
+			                             window.WindowStartMutable() = boundary;
+		                             }});
+	}
+	for (auto boundary :
+	     {WindowBoundary::CURRENT_ROW_ROWS, WindowBoundary::CURRENT_ROW_GROUPS, WindowBoundary::UNBOUNDED_PRECEDING}) {
+		defects.emplace_back(Defect {"an end that a RANGE frame does not have next to its offset", held_back,
+		                             [boundary](BoundWindowExpression &window) {
+			                             window.RangeEndMutable().reset();
+			                             window.EndExprMutable().reset();
+			                             window.WindowEndMutable() = boundary;
+		                             }});
+	}
+	// the endpoint is the key minus or plus the offset, in that order and each below its casts only. The offset minus
+	// the key, and an endpoint over a function of one operand, have the references, the types and the function name of
+	// a valid endpoint
+	const auto start_operands = [](BoundWindowExpression &window) -> vector<unique_ptr<Expression>> & {
+		optional_ptr<Expression> call = window.RangeStartMutable().get();
+		while (BoundCastExpression::IsCast(*call)) {
+			call = BoundCastExpression::ChildMutable(call->Cast<BoundFunctionExpression>()).get();
+		}
+		auto &operands = call->Cast<BoundFunctionExpression>().GetChildrenMutable();
+		REQUIRE(operands.size() == 2);
+		return operands;
+	};
+	defects.emplace_back(
+	    Defect {"an endpoint that takes the offset before the key", no_cast, [&](BoundWindowExpression &window) {
+		            auto &operands = start_operands(window);
+		            REQUIRE(operands[0]->GetReturnType() == operands[1]->GetReturnType());
+		            std::swap(operands[0], operands[1]);
+	            }});
+	for (idx_t operand = 0; operand < 2; operand++) {
+		defects.emplace_back(Defect {"an endpoint that takes a function of the key or of the offset", no_cast,
+		                             [&, operand](BoundWindowExpression &window) {
+			                             auto &taken = start_operands(window)[operand];
+			                             const auto type = taken->GetReturnType();
+			                             vector<unique_ptr<Expression>> negated;
+			                             negated.emplace_back(std::move(taken));
+			                             FunctionBinder function_binder(context);
+			                             taken = function_binder.BindScalarFunction(
+			                                 Identifier::DefaultSchema(), Identifier("-"), std::move(negated), true);
+			                             REQUIRE(taken->GetReturnType() == type);
+		                             }});
+	}
+	const auto flip_sense = [](BoundWindowExpression &window) {
+		auto &sense = window.OrderByMutable()[0].type;
+		sense = sense == OrderType::ASCENDING ? OrderType::DESCENDING : OrderType::ASCENDING;
+	};
+	defects.emplace_back(
+	    Defect {"an ordering key of the other sense than its endpoints were bound for", held_back, flip_sense});
+	defects.emplace_back(
+	    Defect {"an ordering key of the other sense next to the key before the cast", date_key, flip_sense});
+
+	const auto read = [&](LogicalOperator &plan) {
+		Allocator allocator;
+		MemoryStream stream(allocator);
+		SerializationOptions options;
+		options.storage_compatibility = StorageCompatibility::Latest();
+		BinarySerializer::Serialize(plan, stream, options);
+		stream.Rewind();
+		bound_parameter_map_t parameters;
+		return BinaryDeserializer::Deserialize<LogicalOperator>(stream, context, parameters);
+	};
+	// the windows the binder builds are read, as they are and lowered
+	for (auto &query : {held_back, with_key, double_key, date_key, no_cast, folded}) {
+		for (auto lowered : {false, true}) {
+			CAPTURE(query, lowered);
+			auto plan = OptimizeLogicalPlanExportQuery(connection, query);
+			auto op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
+			REQUIRE(op);
+			auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
+			REQUIRE(window.HasRangeOffsets());
+			REQUIRE((window.RangeKey() != nullptr) == (query != held_back && query != no_cast && query != folded));
+			REQUIRE((window.RangeOrder() != nullptr) == (query != no_cast));
+			if (lowered) {
+				window.LowerRangeFrame();
+			}
+			REQUIRE(window.RangeFrameIsValid());
+			REQUIRE_NOTHROW(read(*plan));
+		}
+	}
+	for (auto &defect : defects) {
+		CAPTURE(defect.name);
+		auto plan = OptimizeLogicalPlanExportQuery(connection, defect.query);
+		auto op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
+		REQUIRE(op);
+		auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
+		REQUIRE(window.RangeFrameIsValid());
+		defect.apply(window);
+		REQUIRE(!window.RangeFrameIsValid());
+		REQUIRE_THROWS_WITH(
+		    read(*plan), Catch::Matchers::Contains("Window RANGE frame endpoints do not match the frame boundaries"));
+	}
+	connection.Rollback();
+}
+
+TEST_CASE("The endpoints of a RANGE frame count for what the window is and are compared",
+          "[sql_export][logical_plan_sql_export][window_sql_export]") {
+	// SQL cannot reach these: no + or - in the tree is volatile or inconsistent, no rule asks a window with boundary
+	// expressions whether it can throw, and no rule compares two windows of one operator that differ only in their
+	// endpoints. The members are Expression overrides and are read through that interface
+	DuckDB db(nullptr);
+	Connection connection(db);
+	connection.BeginTransaction();
+	const string query = "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) "
+	                     "FROM (VALUES (1),(2)) t(x)";
+	auto plan = OptimizeLogicalPlanExportQuery(connection, query);
+	auto op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
+	REQUIRE(op);
+	auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
+	// the children are a column and two constants. The endpoint arithmetic is checked for overflow
+	REQUIRE(!window.OrderBy()[0].expression->CanThrow());
+	REQUIRE(!window.StartExpr()->CanThrow());
+	REQUIRE(!window.EndExpr()->CanThrow());
+	REQUIRE(window.RangeStart()->CanThrow());
+	REQUIRE(window.CanThrow());
+	REQUIRE(!window.IsVolatile());
+	REQUIRE(window.IsConsistent());
+
+	// x - 1 and x + 1 over the same children
+	auto copy = window.Copy();
+	REQUIRE(window.Equals(*copy));
+	auto &other = copy->Cast<BoundWindowExpression>();
+	REQUIRE(!Expression::Equals(window.RangeStart(), window.RangeEnd()));
+	other.RangeStartMutable() = window.RangeEnd()->Copy();
+	REQUIRE(Expression::Equals(window.StartExpr(), other.StartExpr()));
+	REQUIRE(window.OrderBy()[0].Equals(other.OrderBy()[0]));
+	REQUIRE(!window.Equals(other));
+
+	// one key before the cast to the DOUBLE frame, and another under the same ordering key
+	auto key_plan = OptimizeLogicalPlanExportQuery(
+	    connection, "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) "
+	                "FROM (VALUES (1::BIGINT),(2)) t(x)");
+	auto key_op = FindLogicalPlanExportOperator(*key_plan, LogicalOperatorType::LOGICAL_WINDOW);
+	REQUIRE(key_op);
+	auto &key_window = key_op->expressions[0]->Cast<BoundWindowExpression>();
+	REQUIRE(key_window.RangeKey());
+	auto key_copy = key_window.Copy();
+	REQUIRE(key_window.Equals(*key_copy));
+	auto &other_key = key_copy->Cast<BoundWindowExpression>();
+	other_key.RangeKeyMutable() = make_uniq<BoundConstantExpression>(Value::BIGINT(1));
+	REQUIRE(key_window.OrderBy()[0].Equals(other_key.OrderBy()[0]));
+	REQUIRE(!key_window.Equals(other_key));
+
+	// a volatile endpoint
+	auto volatile_plan = OptimizeLogicalPlanExportQuery(connection, "SELECT (random() * 10)::INTEGER FROM range(2)");
+	auto projection = FindLogicalPlanExportOperator(*volatile_plan, LogicalOperatorType::LOGICAL_PROJECTION);
+	REQUIRE(projection);
+	REQUIRE(projection->expressions[0]->IsVolatile());
+	REQUIRE(projection->expressions[0]->GetReturnType() == window.RangeEnd()->GetReturnType());
+	other.RangeEndMutable() = projection->expressions[0]->Copy();
+	REQUIRE(other.IsVolatile());
+	REQUIRE(!other.IsConsistent());
+	connection.Rollback();
+}
+
+TEST_CASE("Lowering a RANGE frame keeps the statistics that describe its ordering key",
+          "[sql_export][logical_plan_sql_export][window_sql_export]") {
+	// SQL cannot reach these: the statistics of an ordering key are read by the sort layout, which takes only whether
+	// the key can be NULL. Statistics of another type than their expression are a defect all the same
+	DuckDB db(nullptr);
+	Connection connection(db);
+	REQUIRE_NO_FAIL(
+	    connection.Query("CREATE TABLE range_stats AS SELECT i::INTEGER AS x, i::BIGINT AS b FROM range(10) r(i)"));
+	connection.BeginTransaction();
+	// the cast of the INTEGER key is held back: the statistics of the key do not describe the BIGINT
+	auto plan = OptimizeLogicalPlanExportQuery(connection, "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING "
+	                                                       "AND 2::BIGINT FOLLOWING) FROM range_stats");
+	auto op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
+	REQUIRE(op);
+	auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
+	auto &order = window.OrderByMutable()[0];
+	REQUIRE(order.stats);
+	REQUIRE(order.stats->GetType() == LogicalType::INTEGER);
+	REQUIRE(NumericStats::HasMinMax(*order.stats));
+	const auto can_have_null = order.stats->CanHaveNull();
+	window.LowerRangeFrame();
+	REQUIRE(order.expression->GetReturnType() == LogicalType::BIGINT);
+	REQUIRE(order.stats->GetType() == LogicalType::BIGINT);
+	REQUIRE(!NumericStats::HasMinMax(*order.stats));
+	REQUIRE(order.stats->CanHaveNull() == can_have_null);
+
+	// the window orders by the cast key, whose statistics stay those of the lowered key
+	plan = OptimizeLogicalPlanExportQuery(connection, "SELECT count(*) OVER (ORDER BY b RANGE BETWEEN 1 PRECEDING AND "
+	                                                  "2::DOUBLE FOLLOWING) FROM range_stats");
+	op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
+	REQUIRE(op);
+	auto &cast_window = op->expressions[0]->Cast<BoundWindowExpression>();
+	auto &cast_order = cast_window.OrderByMutable()[0];
+	REQUIRE(cast_window.RangeKey());
+	REQUIRE(cast_order.stats);
+	REQUIRE(cast_order.stats->GetType() == LogicalType::DOUBLE);
+	REQUIRE(NumericStats::HasMinMax(*cast_order.stats));
+	cast_window.LowerRangeFrame();
+	REQUIRE(cast_order.expression->GetReturnType() == LogicalType::DOUBLE);
+	REQUIRE(cast_order.stats->GetType() == LogicalType::DOUBLE);
+	REQUIRE(NumericStats::HasMinMax(*cast_order.stats));
+	connection.Rollback();
+}
+
+TEST_CASE("Window SQL export writes the RANGE offset the window holds",
           "[sql_export][logical_plan_sql_export][window_sql_export]") {
 	DuckDB db(nullptr);
 	Connection connection(db);
@@ -276,109 +936,32 @@ TEST_CASE("Window SQL export rejects unrelated RANGE endpoints",
 	auto op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
 	REQUIRE(op);
 	auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
-	auto endpoint = window.StartExpr()->Copy();
-	for (bool missing_offset : {false, true}) {
-		window.StartExprMutable() = endpoint->Copy();
-		auto &arithmetic = window.StartExprMutable()->Cast<BoundFunctionExpression>();
-		if (missing_offset) {
-			// neither the recorded call nor the ordering key, which is the endpoint of a zero offset
-			window.StartExprMutable() = make_uniq<BoundConstantExpression>(Value::INTEGER(100));
-		} else {
-			arithmetic.GetChildrenMutable()[0] = make_uniq<BoundConstantExpression>(Value::INTEGER(100));
-		}
-		auto exported = LogicalPlanSQLExporter::Export(*connection.context, *plan);
-		REQUIRE(exported.HasError());
-		REQUIRE(exported.GetIssues()[0].code == LogicalPlanVerificationIssueCode::UNSUPPORTED_EXPORT_FEATURE);
-		REQUIRE(exported.GetIssues()[0].construct->identifier == "window_range_offset");
-	}
-	for (idx_t recovery = 0; recovery < 3; recovery++) {
-		window.StartExprMutable() = endpoint->Copy();
-		auto &function = window.StartExprMutable()->Cast<BoundFunctionExpression>().FunctionMutable();
-		auto definition = make_shared_ptr<ScalarFunction>(*function.GetDefinition());
-		if (recovery == 0) {
-			definition->SetUnbindCallback(
-			    [](FunctionUnbindInput &) -> unique_ptr<ParsedExpression> { return nullptr; });
-		} else if (recovery == 1) {
-			definition->GetProperties().SetCaptureArgumentAliases(true);
-		} else {
-			definition->GetProperties().SetRequiresExpressionNames(true);
-		}
-		function.SetDefinition(std::move(definition));
-		REQUIRE(LogicalPlanSQLExporter::Export(*connection.context, *plan).HasError());
-	}
-	window.StartExprMutable() = endpoint->Copy();
-	window.OrderByMutable()[0].type = OrderType::DESCENDING;
-	REQUIRE(LogicalPlanSQLExporter::Export(*connection.context, *plan).HasError());
-	window.OrderByMutable()[0].type = OrderType::ASCENDING;
-	window.WindowStartMutable() = WindowBoundary::EXPR_FOLLOWING_RANGE;
-	REQUIRE(LogicalPlanSQLExporter::Export(*connection.context, *plan).HasError());
-	window.WindowStartMutable() = WindowBoundary::EXPR_PRECEDING_RANGE;
-	window.StartExprMutable()->Cast<BoundFunctionExpression>().GetChildrenMutable()[1] =
-	    make_uniq<BoundConstantExpression>(Value::INTEGER(2));
-	auto changed = LogicalPlanSQLExporter::Export(*connection.context, *plan);
-	REQUIRE(changed.IsSuccess());
-	auto generated = connection.Query(changed.GetValue().query->ToString());
-	auto original = connection.Query("SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) "
-	                                 "FROM (VALUES (1),(2),(4)) t(x)");
-	REQUIRE_NO_FAIL(*generated);
-	REQUIRE_NO_FAIL(*original);
-	REQUIRE(SQLExportRows(*generated, false) == SQLExportRows(*original, false));
-	connection.Rollback();
-}
-
-TEST_CASE("Window SQL export rejects a fitted RANGE offset its logical argument type does not hold",
-          "[sql_export][logical_plan_sql_export][window_sql_export]") {
-	DuckDB db(nullptr);
-	Connection connection(db);
-	connection.BeginTransaction();
-	// the call is bound with an INTEGER offset and holds it as a constant of its DECIMAL result type
-	auto plan = OptimizeLogicalPlanExportQuery(
-	    connection, "SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) "
-	                "FROM (VALUES (1.0),(2.0),(4.0)) t(x)");
-	auto op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
-	REQUIRE(op);
-	auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
-	auto &origin = *window.SQLRangeStartBoundary();
-	REQUIRE(origin.result_casts.empty());
-	REQUIRE(origin.LogicalOffsetType() == LogicalType::INTEGER);
-	REQUIRE(origin.offset_type.id() == LogicalTypeId::DECIMAL);
-	auto &offset = window.StartExprMutable()->Cast<BoundFunctionExpression>().GetChildrenMutable()[1];
-
-	// another offset the logical argument type holds is exported in that type
-	offset = make_uniq<BoundConstantExpression>(Value::INTEGER(2).DefaultCastAs(origin.offset_type));
+	// the offset is a child of the window: the endpoint arithmetic refers to it by position
+	REQUIRE(window.StartExpr()->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT);
+	window.StartExprMutable() = make_uniq<BoundConstantExpression>(Value::INTEGER(2));
 	auto changed = LogicalPlanSQLExporter::Export(*connection.context, *plan);
 	REQUIRE(changed.IsSuccess());
 	auto text = changed.GetValue().query->ToString();
 	REQUIRE(text.find("CAST(2 AS INTEGER) PRECEDING") != string::npos);
 	auto generated = connection.Query(text);
 	auto original = connection.Query("SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) "
-	                                 "FROM (VALUES (1.0),(2.0),(4.0)) t(x)");
+	                                 "FROM (VALUES (1),(2),(4)) t(x)");
 	REQUIRE_NO_FAIL(*generated);
 	REQUIRE_NO_FAIL(*original);
 	REQUIRE(SQLExportRows(*generated, false) == SQLExportRows(*original, false));
 
-	// 1.5 is not an INTEGER: no offset of the recorded type binds this call
-	offset = make_uniq<BoundConstantExpression>(Value::DOUBLE(1.5).DefaultCastAs(origin.offset_type));
-	auto exported = LogicalPlanSQLExporter::Export(*connection.context, *plan);
-	REQUIRE(exported.HasError());
-	REQUIRE(exported.GetIssues()[0].code == LogicalPlanVerificationIssueCode::UNSUPPORTED_EXPORT_FEATURE);
-	REQUIRE(exported.GetIssues()[0].construct->identifier == "window_range_offset");
-
-	// a column offset is held under the cast of the call. The cast of the key is a cast to the same type, from another
-	// type than the call was bound with for its offset
+	// a constant offset over a DECIMAL key keeps the type it was written in: the endpoint arithmetic fits it
 	plan = OptimizeLogicalPlanExportQuery(connection,
-	                                      "SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN y PRECEDING AND CURRENT ROW) "
-	                                      "FROM (VALUES (1.0, 1),(2.0, 1),(4.0, 1)) t(x, y)");
+	                                      "SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) "
+	                                      "FROM (VALUES (1.0),(2.0),(4.0)) t(x)");
 	op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
 	REQUIRE(op);
-	auto &column_window = op->expressions[0]->Cast<BoundWindowExpression>();
-	REQUIRE(column_window.SQLRangeStartBoundary()->LogicalOffsetType() == LogicalType::INTEGER);
-	REQUIRE(LogicalPlanSQLExporter::Export(*connection.context, *plan).IsSuccess());
-	auto &call = column_window.StartExprMutable()->Cast<BoundFunctionExpression>();
-	call.GetChildrenMutable()[1] = call.GetChildren()[0]->Copy();
-	exported = LogicalPlanSQLExporter::Export(*connection.context, *plan);
-	REQUIRE(exported.HasError());
-	REQUIRE(exported.GetIssues()[0].construct->identifier == "window_range_offset");
+	auto &decimal_window = op->expressions[0]->Cast<BoundWindowExpression>();
+	REQUIRE(decimal_window.StartExpr()->GetReturnType() == LogicalType::INTEGER);
+	REQUIRE(decimal_window.RangeStart()->GetReturnType().id() == LogicalTypeId::DECIMAL);
+	auto exported = LogicalPlanSQLExporter::Export(*connection.context, *plan);
+	REQUIRE(exported.IsSuccess());
+	REQUIRE(exported.GetValue().query->ToString().find("CAST(1 AS INTEGER) PRECEDING") != string::npos);
 	connection.Rollback();
 }
 
