@@ -435,7 +435,24 @@ BindingMode Binder::GetBindingMode() {
 }
 
 bool Binder::OptimizerDisabled(OptimizerType type) const {
-	return Optimizer::OptimizerDisabled(context, type);
+	auto &optimizers = *global_binder_state->optimizers;
+	if (QueryOptimizers::Contains(optimizers.disabled, type) || Optimizer::OptimizerDisabled(context, type)) {
+		return true;
+	}
+	QueryOptimizers::Insert(optimizers.used, type);
+	return false;
+}
+
+void Binder::DisableOptimizer(OptimizerType type) {
+	auto &optimizers = *global_binder_state->optimizers;
+	if (QueryOptimizers::Contains(optimizers.used, type)) {
+		// e.g. the lateral unnest that was planned over its left rows needs the filter pushdown that follows
+		throw InvalidInputException(
+		    "Optimizer \"%s\" can no longer be disabled for this query: a part of it was planned with the optimizer "
+		    "enabled",
+		    OptimizerTypeToString(type));
+	}
+	QueryOptimizers::Insert(optimizers.disabled, type);
 }
 
 void Binder::SetCanContainNulls(bool can_contain_nulls_p) {

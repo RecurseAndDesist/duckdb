@@ -88,7 +88,7 @@ PreparedExecution Binder::ResolveExecute(ExecuteStatement &stmt) {
 
 BoundStatement Binder::BindExecute(PreparedExecution &execution) {
 	// plan the prepared statement again with the supplied parameter values
-	Planner prepared_planner(context);
+	Planner prepared_planner(*this);
 	prepared_planner.parameter_data = execution.bind_values;
 	auto prepared = prepared_planner.PrepareSQLStatement(execution.prepared->unbound_statement->Copy());
 	D_ASSERT(prepared->properties.bound_all_parameters);

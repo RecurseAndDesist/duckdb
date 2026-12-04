@@ -1,0 +1,469 @@
+#include "catch.hpp"
+#include "duckdb.hpp"
+#include "duckdb/common/enum_util.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/optimizer/optimizer.hpp"
+#include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/planner.hpp"
+#include "duckdb/planner/planner_extension.hpp"
+#include "test_exception_matcher.hpp"
+#include "test_helpers.hpp"
+
+using namespace duckdb;
+
+// These tests are C++ because Binder::DisableOptimizer has no SQL surface: it is called by the code that plans a
+// statement. Here that is a planner extension, an optimizer extension and the owner of a Planner. Everything the
+// statements return and every plan is read through SQL.
+
+namespace {
+
+enum class DisableAt : uint8_t { NEVER, PRE_BIND, POST_BIND, PRE_OPTIMIZE };
+
+//! What the extension hooks of these tests disable for the statements they see
+struct DisableRequest {
+	DisableAt at = DisableAt::NEVER;
+	set<OptimizerType> types;
+	//! Only for statements of this type, as the pre-bind hook sees them. INVALID_STATEMENT: for every statement
+	StatementType statement_type = StatementType::INVALID_STATEMENT;
+};
+
+DisableRequest request;
+
+void DisableOptimizers(Binder &binder) {
+	for (auto type : request.types) {
+		binder.DisableOptimizer(type);
+	}
+}
+
+void DisablePreBind(PlannerExtensionInput &input, SQLStatement &statement) {
+	if (request.at != DisableAt::PRE_BIND) {
+		return;
+	}
+	if (request.statement_type != StatementType::INVALID_STATEMENT && statement.type != request.statement_type) {
+		return;
+	}
+	DisableOptimizers(input.binder);
+}
+
+void DisablePostBind(PlannerExtensionInput &input, BoundStatement &) {
+	if (request.at == DisableAt::POST_BIND) {
+		DisableOptimizers(input.binder);
+	}
+}
+
+void DisablePreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &) {
+	if (request.at == DisableAt::PRE_OPTIMIZE) {
+		DisableOptimizers(input.optimizer.binder);
+	}
+}
+
+//! The error of a DisableOptimizer call for an optimizer that the query has used
+const string REFUSED = "can no longer be disabled for this query";
+
+ExceptionMatcher<Catch::Matchers::StdString::ContainsMatcher> Refused() {
+	return ExceptionMatches(ExceptionType::INVALID_INPUT, Catch::Contains(REFUSED));
+}
+
+void RegisterDisablingExtensions(DBConfig &config) {
+	PlannerExtension planner_extension;
+	planner_extension.pre_bind_function = DisablePreBind;
+	planner_extension.post_bind_function = DisablePostBind;
+	PlannerExtension::Register(config, planner_extension);
+	OptimizerExtension optimizer_extension;
+	optimizer_extension.pre_optimize_function = DisablePreOptimize;
+	OptimizerExtension::Register(config, std::move(optimizer_extension));
+}
+
+//! The result of the query as text, or its error
+string Run(Connection &con, const string &query) {
+	auto result = con.Query(query);
+	return result->HasError() ? "ERROR: " + result->GetError() : result->ToString();
+}
+
+//! The unoptimized, the optimized and the physical plan of the query. JSON, because it holds every expression in full
+string Plans(Connection &con, const string &query) {
+	return Run(con, "EXPLAIN (FORMAT JSON) " + query);
+}
+
+//! Runs the query with the optimizers disabled for it by an extension hook
+string RunDisabled(Connection &con, const string &query, DisableAt at, set<OptimizerType> types,
+                   StatementType statement_type = StatementType::INVALID_STATEMENT) {
+	request.at = at;
+	request.types = std::move(types);
+	request.statement_type = statement_type;
+	auto result = Run(con, query);
+	request = DisableRequest();
+	return result;
+}
+
+//! Runs the query with the optimizers disabled by the disabled_optimizers setting
+string RunWithSetting(Connection &con, const string &query, set<OptimizerType> types) {
+	auto &config = DBConfig::GetConfig(*con.context);
+	config.SetDisabledOptimizers(std::move(types));
+	auto result = Run(con, query);
+	config.SetDisabledOptimizers({});
+	return result;
+}
+
+void CreateTables(Connection &con) {
+	REQUIRE_NO_FAIL(con.Query("SET explain_output = 'all'"));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE t AS SELECT i::BIGINT a, (i % 7)::BIGINT b FROM range(40) r(i)"));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE u AS SELECT (i * 3)::BIGINT a, (i % 2)::BIGINT b FROM range(8) r(i)"));
+	REQUIRE_NO_FAIL(con.Query("INSERT INTO u VALUES (NULL, 1), (3, 5), (100, NULL)"));
+	REQUIRE_NO_FAIL(
+	    con.Query("CREATE TABLE l AS SELECT i::BIGINT a, [i, i + 1, NULL]::BIGINT[] xs FROM range(9) r(i)"));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE guarded(id INTEGER, s VARCHAR)"));
+	REQUIRE_NO_FAIL(con.Query("INSERT INTO guarded VALUES (1, '[1, 2]'), (2, 'not a list')"));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE names AS SELECT * FROM (VALUES (1, 'a'), (1, 'A'), (2, 'b')) v(g, s)"));
+	REQUIRE_NO_FAIL(con.Query("CREATE VIEW right_view AS SELECT t.a, u.b FROM u RIGHT JOIN t ON t.a = u.a"));
+	REQUIRE_NO_FAIL(con.Query("CREATE MACRO right_macro() AS TABLE SELECT t.a, u.b FROM u RIGHT JOIN t ON t.a = u.a"));
+	REQUIRE_NO_FAIL(con.Query("CREATE VIEW unnest_view AS SELECT l.a, x FROM l, LATERAL (SELECT unnest(l.xs) AS x)"));
+}
+
+struct DisabledCase {
+	OptimizerType type;
+	string query;
+};
+
+const string GUARDED_UNNEST =
+    "SELECT id, v FROM guarded, UNNEST(CAST(s AS INTEGER[])) AS u(v) WHERE s LIKE '[%' ORDER BY ALL";
+
+//! Statements whose plan depends on the optimizer. The first four optimizers are asked about while the statement is
+//! planned, before its plan reaches the Optimizer
+vector<DisabledCase> DisabledCases() {
+	return {
+	    // a RIGHT join is bound as a LEFT join with swapped children: at the top, in a view, in a table macro, in a
+	    // CTE and in a subquery
+	    {OptimizerType::BUILD_SIDE_PROBE_SIDE, "SELECT t.a, u.b FROM u RIGHT JOIN t ON t.a = u.a ORDER BY ALL"},
+	    {OptimizerType::BUILD_SIDE_PROBE_SIDE, "SELECT * FROM right_view ORDER BY ALL"},
+	    {OptimizerType::BUILD_SIDE_PROBE_SIDE, "SELECT * FROM right_macro() ORDER BY ALL"},
+	    {OptimizerType::BUILD_SIDE_PROBE_SIDE,
+	     "WITH c AS (SELECT t.a, u.b FROM u RIGHT JOIN t ON t.a = u.a) SELECT count(*), count(b), sum(a) FROM c"},
+	    {OptimizerType::BUILD_SIDE_PROBE_SIDE,
+	     "SELECT a FROM t WHERE a IN (SELECT t.a + u.b FROM u RIGHT JOIN t ON t.a = u.a) ORDER BY ALL"},
+	    // an inner lateral join over an unnest is planned as an UNNEST over its left side ...
+	    {OptimizerType::UNNEST_REWRITER,
+	     "SELECT l.a, x FROM l, LATERAL (SELECT unnest(l.xs) AS x) WHERE l.a > 5 ORDER BY ALL"},
+	    {OptimizerType::UNNEST_REWRITER, "SELECT * FROM unnest_view WHERE a > 5 ORDER BY ALL"},
+	    // ... which relies on the filter pushdown to move a filter on the left side below the UNNEST
+	    {OptimizerType::FILTER_PUSHDOWN,
+	     "SELECT l.a, x FROM l, LATERAL (SELECT unnest(l.xs) AS x) WHERE l.a > 5 ORDER BY ALL"},
+	    {OptimizerType::FILTER_PUSHDOWN, "SELECT * FROM unnest_view WHERE a > 5 ORDER BY ALL"},
+	    // the domain of a correlated subquery is eliminated while its dependent join is planned
+	    {OptimizerType::DELIMINATOR, "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a) ORDER BY ALL"},
+	    {OptimizerType::DELIMINATOR,
+	     "SELECT a, (SELECT sum(u.b) FROM u WHERE u.a = t.a) FROM t WHERE a < 20 ORDER BY ALL"},
+	    // an optimizer that only the Optimizer asks about
+	    {OptimizerType::DISTINCT_AGGREGATE_REWRITE, "SELECT count(DISTINCT a), count(DISTINCT b) FROM t"},
+	};
+}
+
+//! Whether the optimizer is asked about while a statement is planned, with the default settings
+bool AskedWhilePlanning(OptimizerType type) {
+	return type != OptimizerType::DISTINCT_AGGREGATE_REWRITE;
+}
+
+//! A statement whose answer depends on the optimizer: one spelling per group with the rewrite, every spelling without
+const string COLLATED_DISTINCT = "SELECT g, len(list(DISTINCT s COLLATE NOCASE)) FROM names GROUP BY g ORDER BY g";
+
+} // namespace
+
+TEST_CASE("An optimizer disabled on a binder is disabled for the query of that binder only", "[optimizer]") {
+	DuckDB db;
+	Connection con(db);
+	CreateTables(con);
+	auto &context = *con.context;
+	auto &config = DBConfig::GetConfig(context);
+	const auto pushdown = OptimizerType::FILTER_PUSHDOWN;
+	const auto deliminator = OptimizerType::DELIMINATOR;
+
+	con.BeginTransaction();
+
+	// there is one set per query: its binders and the Optimizers over them answer from it
+	{
+		Planner planner(context);
+		auto child_binder = Binder::CreateBinder(context, planner.binder.get());
+		planner.binder->DisableOptimizer(pushdown);
+		child_binder->DisableOptimizer(deliminator);
+		Optimizer first(*planner.binder, context);
+		Optimizer second(*child_binder, context);
+		for (auto type : {pushdown, deliminator}) {
+			REQUIRE(planner.binder->OptimizerDisabled(type));
+			REQUIRE(child_binder->OptimizerDisabled(type));
+			REQUIRE(first.OptimizerDisabled(type));
+			REQUIRE(second.OptimizerDisabled(type));
+		}
+		REQUIRE(!first.OptimizerDisabled(OptimizerType::JOIN_ORDER));
+
+		// the binder of another query, the settings and the database's set do not see it
+		Planner other_planner(context);
+		REQUIRE(!other_planner.binder->OptimizerDisabled(pushdown));
+		REQUIRE(!Optimizer::OptimizerDisabled(context, pushdown));
+		REQUIRE(config.GetDisabledOptimizers().empty());
+	}
+
+	// the binder answers for the settings as well
+	config.SetDisabledOptimizers({deliminator});
+	{
+		Planner planner(context);
+		REQUIRE(planner.binder->OptimizerDisabled(deliminator));
+		REQUIRE(!planner.binder->OptimizerDisabled(pushdown));
+	}
+	config.SetDisabledOptimizers({});
+
+	// an answer that was given stays: an optimizer the query was told is enabled cannot be disabled for it anymore
+	{
+		Planner planner(context);
+		REQUIRE(!planner.binder->OptimizerDisabled(pushdown));
+		REQUIRE_THROWS_MATCHES(planner.binder->DisableOptimizer(pushdown), std::exception, Refused());
+		REQUIRE(!planner.binder->OptimizerDisabled(pushdown));
+		// another optimizer can, and again after the query was told that it is disabled
+		planner.binder->DisableOptimizer(deliminator);
+		REQUIRE(planner.binder->OptimizerDisabled(deliminator));
+		planner.binder->DisableOptimizer(deliminator);
+		REQUIRE(planner.binder->OptimizerDisabled(deliminator));
+	}
+	// an optimizer that the settings disabled when the query asked can
+	config.SetDisabledOptimizers({pushdown});
+	{
+		Planner planner(context);
+		REQUIRE(planner.binder->OptimizerDisabled(pushdown));
+		config.SetDisabledOptimizers({});
+		planner.binder->DisableOptimizer(pushdown);
+		REQUIRE(planner.binder->OptimizerDisabled(pushdown));
+	}
+	REQUIRE_NO_FAIL(con.Query("SET enable_optimizer = false"));
+	{
+		Planner planner(context);
+		REQUIRE(planner.binder->OptimizerDisabled(pushdown));
+		planner.binder->DisableOptimizer(pushdown);
+	}
+	REQUIRE_NO_FAIL(con.Query("SET enable_optimizer = true"));
+
+	// the owner of a Planner disables before the statement is planned. Planner::Optimize and an Optimizer of the
+	// caller over the binder give the plan of the setting, and the next Planner is not affected
+	for (auto &test : DisabledCases()) {
+		INFO(EnumUtil::ToString(test.type) + ": " + test.query);
+		auto plan = [&](bool disable, bool own_optimizer) {
+			Parser parser(context);
+			parser.ParseQuery(test.query);
+			Planner planner(context);
+			if (disable) {
+				planner.binder->DisableOptimizer(test.type);
+			}
+			planner.CreatePlan(std::move(parser.statements[0]));
+			auto bound = planner.plan->ToString();
+			if (own_optimizer) {
+				Optimizer optimizer(*planner.binder, context);
+				planner.plan = optimizer.Optimize(std::move(planner.plan));
+			} else {
+				planner.Optimize();
+			}
+			if (disable) {
+				// the statement is planned: the optimizers it used can no longer be disabled
+				REQUIRE_THROWS_MATCHES(planner.binder->DisableOptimizer(OptimizerType::JOIN_ORDER), std::exception,
+				                       Refused());
+			}
+			return bound + planner.plan->ToString();
+		};
+		auto enabled = plan(false, false);
+		auto disabled = plan(true, false);
+		REQUIRE(disabled != enabled);
+		REQUIRE(plan(true, true) == disabled);
+		REQUIRE(plan(false, true) == enabled);
+		config.SetDisabledOptimizers({test.type});
+		auto setting = plan(false, false);
+		config.SetDisabledOptimizers({});
+		REQUIRE(disabled == setting);
+	}
+
+	con.Rollback();
+}
+
+TEST_CASE("A planner extension disables an optimizer for the statement it is called for", "[optimizer]") {
+	DBConfig db_config;
+	RegisterDisablingExtensions(db_config);
+	DuckDB db(nullptr, &db_config);
+	Connection con(db);
+	CreateTables(con);
+	auto &config = DBConfig::GetConfig(*con.context);
+
+	// with and without the rewrite of delim joins to CTEs, which decides where the DELIMINATOR is asked about
+	for (auto &delim_join_as_cte : {"true", "false"}) {
+		REQUIRE_NO_FAIL(con.Query(string("SET delim_join_as_cte = ") + delim_join_as_cte));
+		for (auto &test : DisabledCases()) {
+			INFO(EnumUtil::ToString(test.type) + ", delim_join_as_cte " + delim_join_as_cte + ": " + test.query);
+			auto rows = Run(con, test.query);
+			auto plans = Plans(con, test.query);
+			REQUIRE(rows.find("ERROR") == string::npos);
+
+			// disabled in the pre-bind hook, the statement has the plans it has under the setting and the same rows
+			auto disabled_rows = RunDisabled(con, test.query, DisableAt::PRE_BIND, {test.type});
+			auto disabled_plans =
+			    RunDisabled(con, "EXPLAIN (FORMAT JSON) " + test.query, DisableAt::PRE_BIND, {test.type});
+			REQUIRE(disabled_plans == RunWithSetting(con, "EXPLAIN (FORMAT JSON) " + test.query, {test.type}));
+			REQUIRE(disabled_plans != plans);
+			REQUIRE(disabled_rows == RunWithSetting(con, test.query, {test.type}));
+			REQUIRE(disabled_rows == rows);
+
+			// the setting is untouched and the next statement is planned with the optimizer
+			REQUIRE(config.GetDisabledOptimizers().empty());
+			REQUIRE(Plans(con, test.query) == plans);
+		}
+	}
+	REQUIRE_NO_FAIL(con.Query("RESET delim_join_as_cte"));
+
+	// several optimizers for one statement
+	const string right_join = "SELECT t.a, u.b FROM u RIGHT JOIN t ON t.a = u.a WHERE t.b = 3 ORDER BY ALL";
+	set<OptimizerType> both {OptimizerType::BUILD_SIDE_PROBE_SIDE, OptimizerType::FILTER_PUSHDOWN};
+	auto disabled_plans = RunDisabled(con, "EXPLAIN (FORMAT JSON) " + right_join, DisableAt::PRE_BIND, both);
+	REQUIRE(disabled_plans == RunWithSetting(con, "EXPLAIN (FORMAT JSON) " + right_join, both));
+	REQUIRE(disabled_plans !=
+	        RunWithSetting(con, "EXPLAIN (FORMAT JSON) " + right_join, {OptimizerType::FILTER_PUSHDOWN}));
+	REQUIRE(RunDisabled(con, right_join, DisableAt::PRE_BIND, both) == Run(con, right_join));
+
+	// a statement that answers differently without the optimizer does so for the one statement
+	auto rows = Run(con, COLLATED_DISTINCT);
+	auto disabled_rows =
+	    RunDisabled(con, COLLATED_DISTINCT, DisableAt::PRE_BIND, {OptimizerType::DISTINCT_AGGREGATE_REWRITE});
+	REQUIRE(disabled_rows == RunWithSetting(con, COLLATED_DISTINCT, {OptimizerType::DISTINCT_AGGREGATE_REWRITE}));
+	REQUIRE(disabled_rows != rows);
+	REQUIRE(Run(con, COLLATED_DISTINCT) == rows);
+}
+
+TEST_CASE("An optimizer that a query has used cannot be disabled for it anymore", "[optimizer]") {
+	DBConfig db_config;
+	RegisterDisablingExtensions(db_config);
+	DuckDB db(nullptr, &db_config);
+	Connection con(db);
+	CreateTables(con);
+
+	// the lateral unnest is planned over its left rows because the filter pushdown follows: the filter guards the
+	// cast. Disabled before the statement is planned, the join is kept. Disabled afterwards, the statement is
+	// refused instead of evaluating the cast for the row that the filter removes
+	auto result = con.Query(GUARDED_UNNEST);
+	REQUIRE(CHECK_COLUMN(result, 0, {1, 1}));
+	REQUIRE(CHECK_COLUMN(result, 1, {1, 2}));
+	auto rows = result->ToString();
+	REQUIRE(RunDisabled(con, GUARDED_UNNEST, DisableAt::PRE_BIND, {OptimizerType::FILTER_PUSHDOWN}) == rows);
+	REQUIRE(RunWithSetting(con, GUARDED_UNNEST, {OptimizerType::FILTER_PUSHDOWN}) == rows);
+	for (auto type : {OptimizerType::FILTER_PUSHDOWN, OptimizerType::UNNEST_REWRITER}) {
+		// the post-bind hook runs before the lateral join is planned, the hook of the Optimizer after it
+		REQUIRE(RunDisabled(con, GUARDED_UNNEST, DisableAt::POST_BIND, {type}) == rows);
+		REQUIRE(RunDisabled(con, GUARDED_UNNEST, DisableAt::PRE_OPTIMIZE, {type}).find(REFUSED) != string::npos);
+	}
+	REQUIRE(Run(con, GUARDED_UNNEST) == rows);
+
+	// a statement without such a join did not ask before the Optimizer: its hook disables the pushdown
+	const string filter = "SELECT a FROM t WHERE b = 3 ORDER BY ALL";
+	auto disabled_plans =
+	    RunDisabled(con, "EXPLAIN (FORMAT JSON) " + filter, DisableAt::PRE_OPTIMIZE, {OptimizerType::FILTER_PUSHDOWN});
+	REQUIRE(disabled_plans == RunWithSetting(con, "EXPLAIN (FORMAT JSON) " + filter, {OptimizerType::FILTER_PUSHDOWN}));
+	REQUIRE(disabled_plans != Plans(con, filter));
+	// the hook itself runs as an optimizer
+	REQUIRE(RunDisabled(con, filter, DisableAt::PRE_OPTIMIZE, {OptimizerType::EXTENSION}).find(REFUSED) !=
+	        string::npos);
+
+	// every statement asks about the deliminator when its delim joins are rewritten to CTEs. Without that rewrite
+	// the Optimizer is the first to ask, after its hook
+	const string exists = "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a) ORDER BY ALL";
+	for (auto &query : {filter, exists}) {
+		REQUIRE(RunDisabled(con, query, DisableAt::PRE_OPTIMIZE, {OptimizerType::DELIMINATOR}).find(REFUSED) !=
+		        string::npos);
+	}
+	REQUIRE_NO_FAIL(con.Query("SET delim_join_as_cte = false"));
+	disabled_plans =
+	    RunDisabled(con, "EXPLAIN (FORMAT JSON) " + exists, DisableAt::PRE_OPTIMIZE, {OptimizerType::DELIMINATOR});
+	REQUIRE(disabled_plans == RunWithSetting(con, "EXPLAIN (FORMAT JSON) " + exists, {OptimizerType::DELIMINATOR}));
+	REQUIRE(disabled_plans != Plans(con, exists));
+	REQUIRE(RunDisabled(con, exists, DisableAt::PRE_OPTIMIZE, {OptimizerType::DELIMINATOR}) == Run(con, exists));
+	REQUIRE_NO_FAIL(con.Query("RESET delim_join_as_cte"));
+
+	// the RIGHT join is swapped while the statement is bound, the other rewrites follow the post-bind hook
+	const string right_join = "SELECT t.a, u.b FROM u RIGHT JOIN t ON t.a = u.a ORDER BY ALL";
+	REQUIRE(RunDisabled(con, right_join, DisableAt::POST_BIND, {OptimizerType::BUILD_SIDE_PROBE_SIDE}).find(REFUSED) !=
+	        string::npos);
+	REQUIRE(RunDisabled(con, filter, DisableAt::POST_BIND, {OptimizerType::BUILD_SIDE_PROBE_SIDE}) == Run(con, filter));
+	for (auto &test : DisabledCases()) {
+		if (test.type == OptimizerType::BUILD_SIDE_PROBE_SIDE) {
+			continue;
+		}
+		INFO(EnumUtil::ToString(test.type) + ": " + test.query);
+		auto post_bind_plans =
+		    RunDisabled(con, "EXPLAIN (FORMAT JSON) " + test.query, DisableAt::POST_BIND, {test.type});
+		REQUIRE(post_bind_plans == RunWithSetting(con, "EXPLAIN (FORMAT JSON) " + test.query, {test.type}));
+	}
+}
+
+TEST_CASE("The statement of a PREPARE and an EXECUTE is planned with the optimizers disabled for the query",
+          "[optimizer]") {
+	DBConfig db_config;
+	RegisterDisablingExtensions(db_config);
+	DuckDB db(nullptr, &db_config);
+	Connection con(db);
+	CreateTables(con);
+
+	for (auto &test : DisabledCases()) {
+		INFO(EnumUtil::ToString(test.type) + ": " + test.query);
+		REQUIRE_NO_FAIL(con.Query("PREPARE prepared AS " + test.query));
+		auto rows = Run(con, "EXECUTE prepared");
+		auto plans = Plans(con, "EXECUTE prepared");
+		auto setting_plans = RunWithSetting(con, "EXPLAIN (FORMAT JSON) EXECUTE prepared", {test.type});
+		REQUIRE(setting_plans != plans);
+		REQUIRE(rows == Run(con, test.query));
+
+		// PREPARE and EXECUTE plan their statement through a Planner of their own, for which the planner extension
+		// is called again. Disabled for the query (the EXECUTE, the EXPLAIN around it), the optimizer is disabled
+		// for the nested statement
+		REQUIRE(RunDisabled(con, "EXPLAIN (FORMAT JSON) EXECUTE prepared", DisableAt::PRE_BIND, {test.type},
+		                    StatementType::EXPLAIN_STATEMENT) == setting_plans);
+		REQUIRE(RunDisabled(con, "EXECUTE prepared", DisableAt::PRE_BIND, {test.type},
+		                    StatementType::EXECUTE_STATEMENT) == rows);
+		// disabled for the nested statement (the SELECT), it is disabled for the query that the Optimizer runs on
+		REQUIRE(RunDisabled(con, "EXPLAIN (FORMAT JSON) EXECUTE prepared", DisableAt::PRE_BIND, {test.type},
+		                    StatementType::SELECT_STATEMENT) == setting_plans);
+		REQUIRE(RunDisabled(con, "EXECUTE prepared", DisableAt::PRE_BIND, {test.type},
+		                    StatementType::SELECT_STATEMENT) == rows);
+		// the same for the statement of a PREPARE
+		auto prepare_plans = Plans(con, "PREPARE other AS " + test.query);
+		auto prepare_setting_plans =
+		    RunWithSetting(con, "EXPLAIN (FORMAT JSON) PREPARE other AS " + test.query, {test.type});
+		// the Optimizer does not see the statement of a PREPARE that reads a table: every EXECUTE plans it again
+		REQUIRE((prepare_setting_plans != prepare_plans) == AskedWhilePlanning(test.type));
+		for (auto statement_type : {StatementType::EXPLAIN_STATEMENT, StatementType::SELECT_STATEMENT}) {
+			REQUIRE(RunDisabled(con, "EXPLAIN (FORMAT JSON) PREPARE other AS " + test.query, DisableAt::PRE_BIND,
+			                    {test.type}, statement_type) == prepare_setting_plans);
+		}
+
+		// the next EXECUTE is planned with the optimizer
+		REQUIRE(Plans(con, "EXECUTE prepared") == plans);
+		REQUIRE_NO_FAIL(con.Query("DEALLOCATE prepared"));
+	}
+
+	// the answer of a statement follows: disabled for the EXECUTE or for the SELECT nested in it
+	const set<OptimizerType> rewrite {OptimizerType::DISTINCT_AGGREGATE_REWRITE};
+	REQUIRE_NO_FAIL(con.Query("PREPARE collated AS " + COLLATED_DISTINCT));
+	auto rows = Run(con, "EXECUTE collated");
+	auto setting_rows = RunWithSetting(con, "EXECUTE collated", rewrite);
+	REQUIRE(setting_rows != rows);
+	for (auto statement_type : {StatementType::EXECUTE_STATEMENT, StatementType::SELECT_STATEMENT}) {
+		REQUIRE(RunDisabled(con, "EXECUTE collated", DisableAt::PRE_BIND, rewrite, statement_type) == setting_rows);
+	}
+	REQUIRE(Run(con, "EXECUTE collated") == rows);
+
+	// a statement that reads no table keeps the plan of its PREPARE, as it does under the setting: what was
+	// disabled then holds for a later EXECUTE, and what is disabled for the EXECUTE does not reach the stored plan
+	const string constant = "SELECT len(list(DISTINCT s COLLATE NOCASE)) FROM (VALUES ('a'), ('A')) v(s)";
+	rows = Run(con, constant);
+	setting_rows = RunWithSetting(con, constant, rewrite);
+	REQUIRE(setting_rows != rows);
+	REQUIRE_NO_FAIL(con.Query("PREPARE with_rewrite AS " + constant));
+	REQUIRE(RunDisabled(con, "PREPARE without_rewrite AS " + constant, DisableAt::PRE_BIND, rewrite,
+	                    StatementType::SELECT_STATEMENT)
+	            .find("ERROR") == string::npos);
+	REQUIRE(Run(con, "EXECUTE without_rewrite") == setting_rows);
+	REQUIRE(RunDisabled(con, "EXECUTE with_rewrite", DisableAt::PRE_BIND, rewrite) == rows);
+	REQUIRE(RunWithSetting(con, "EXECUTE with_rewrite", rewrite) == rows);
+}

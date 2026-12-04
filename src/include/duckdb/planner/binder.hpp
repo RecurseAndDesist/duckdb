@@ -206,6 +206,28 @@ private:
 	idx_t delim_index;
 };
 
+//! The optimizers of one query: which ones are disabled for it, and which ones it was told are enabled.
+//! Shared by the binders of the query and by the planners of the statements nested in it (PREPARE, EXECUTE)
+//! Both sets are indexed by OptimizerType: every statement asks about every optimizer
+struct QueryOptimizers {
+	//! Disabled for this query only (Binder::DisableOptimizer), in addition to the disabled_optimizers setting
+	vector<bool> disabled;
+	//! The optimizers the query asked about and was told are enabled. The plan may depend on that answer
+	vector<bool> used;
+
+	static bool Contains(const vector<bool> &optimizers, OptimizerType type) {
+		auto index = static_cast<idx_t>(type);
+		return index < optimizers.size() && optimizers[index];
+	}
+	static void Insert(vector<bool> &optimizers, OptimizerType type) {
+		auto index = static_cast<idx_t>(type);
+		if (index >= optimizers.size()) {
+			optimizers.resize(index + 1);
+		}
+		optimizers[index] = true;
+	}
+};
+
 //! GlobalBinderState is state shared over the ENTIRE query, including subqueries, views, etc
 struct GlobalBinderState {
 	//! The count of bound_tables
@@ -214,6 +236,8 @@ struct GlobalBinderState {
 	StatementProperties prop;
 	//! Binding mode
 	BindingMode mode = BindingMode::STANDARD_BINDING;
+	//! The optimizers disabled for this query and the ones it has used
+	shared_ptr<QueryOptimizers> optimizers = make_shared_ptr<QueryOptimizers>();
 	//! Table names extracted for BindingMode::EXTRACT_NAMES or BindingMode::EXTRACT_QUALIFIED_NAMES.
 	unordered_set<string> table_names;
 	//! Replacement Scans extracted for BindingMode::EXTRACT_REPLACEMENT_SCANS
@@ -248,6 +272,7 @@ struct GlobalBinderState {
 class Binder : public enable_shared_from_this<Binder> {
 	friend class ColumnQualifier;
 	friend class ExpressionBinder;
+	friend class Planner;
 	friend class RecursiveDependentJoinPlanner;
 
 public:
@@ -418,9 +443,15 @@ public:
 
 	void SetBindingMode(BindingMode mode);
 	BindingMode GetBindingMode();
-	//! Whether the optimizer is disabled for the query of this binder. The rewrites that are applied while a
-	//! statement is planned and the passes of the Optimizer that runs on its plan both ask this
+	//! Whether the optimizer is disabled for the query of this binder: by DisableOptimizer or by the settings.
+	//! The rewrites that are applied while a statement is planned and the passes of the Optimizer that runs on
+	//! its plan both ask this
 	DUCKDB_API bool OptimizerDisabled(OptimizerType type) const;
+	//! Disable an optimizer for the query of this binder only, in addition to the disabled_optimizers setting.
+	//! To be called before the statement is planned: by the owner of a Planner before CreatePlan, or by a planner
+	//! extension before the statement is bound (the remote pushdown has run by then). Throws if the query was
+	//! already told that the optimizer is enabled, because a part of its plan may rely on that
+	DUCKDB_API void DisableOptimizer(OptimizerType type);
 	void AddTableName(string table_name);
 	void AddReplacementScan(const Identifier &table_name, unique_ptr<TableRef> replacement);
 	const unordered_set<string> &GetTableNames();

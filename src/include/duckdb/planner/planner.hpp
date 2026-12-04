@@ -29,6 +29,9 @@ class Planner {
 
 public:
 	explicit Planner(ClientContext &context, PlanningMode mode = PlanningMode::FULL);
+	//! Plans a statement that is nested in the query of another binder (PREPARE, EXECUTE). The two share the
+	//! optimizers disabled for the query
+	explicit Planner(Binder &query_binder);
 
 public:
 	unique_ptr<LogicalOperator> plan;

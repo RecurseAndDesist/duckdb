@@ -6,7 +6,7 @@
 namespace duckdb {
 
 BoundStatement Binder::Bind(PrepareStatement &stmt) {
-	Planner prepared_planner(context);
+	Planner prepared_planner(*this);
 	auto prepared_data = prepared_planner.PrepareSQLStatement(std::move(stmt.statement));
 	global_binder_state->bound_tables = prepared_planner.binder->global_binder_state->bound_tables;
 

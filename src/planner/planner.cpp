@@ -36,6 +36,10 @@ Planner::Planner(ClientContext &context, PlanningMode mode)
     : binder(Binder::CreateBinder(context)), context(context), mode(mode) {
 }
 
+Planner::Planner(Binder &query_binder) : Planner(query_binder.context) {
+	binder->global_binder_state->optimizers = query_binder.global_binder_state->optimizers;
+}
+
 static void RenderSQLExplain(unique_ptr<LogicalOperator> &op, ClientContext &context, Binder &binder) {
 	if (op->type == LogicalOperatorType::LOGICAL_PREPARE) {
 		for (auto &child : op->children) {
