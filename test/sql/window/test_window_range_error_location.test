@@ -1,0 +1,53 @@
+# name: test/sql/window/test_window_range_error_location.test
+# description: A cast of the ordering key of a RANGE frame that fails reports the place of the key in the query
+# group: [window]
+
+statement ok
+CREATE TABLE range_far(id INTEGER, d DATE)
+
+statement ok
+INSERT INTO range_far VALUES (1, DATE '2024-01-01'), (2, DATE '2024-01-02'), (3, DATE '5881580-07-10')
+
+statement ok
+SET errors_as_json=true
+
+# The position is one in the statement as written. SQL generated from the plan holds the key at another place
+statement ok
+SET debug_verify_statement='none'
+
+# The frame of a DATE key over an INTERVAL offset is TIMESTAMP, and the last date is beyond the TIMESTAMP range.
+# The cast is bound for the frame, not written in the query: its error names the key it casts, at position 35
+foreach serializer false true
+
+statement ok
+SET debug_verify_serializer={serializer}
+
+foreach version latest v2.0.0
+
+statement ok
+SET storage_compatibility_version='{version}'
+
+statement error
+SELECT id, count(*) OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) FROM range_far
+----
+<REGEX>:.*Type INT32 with value 5881580-07-10 can't be cast to the destination type INT64 when casting from source column d.*"position":"35".*
+
+statement error
+SELECT id, count(*) OVER (ORDER BY d RANGE BETWEEN UNBOUNDED PRECEDING AND INTERVAL 1 DAY FOLLOWING) FROM range_far
+----
+<REGEX>:.*Type INT32 with value 5881580-07-10 can't be cast to the destination type INT64 when casting from source column d.*"position":"35".*
+
+statement error
+SELECT id, sum(id) OVER (PARTITION BY id % 2 ORDER BY d DESC RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND INTERVAL 2 DAY FOLLOWING) FROM range_far
+----
+<REGEX>:.*Type INT32 with value 5881580-07-10 can't be cast to the destination type INT64 when casting from source column d.*"position":"54".*
+
+# a key that is an expression
+statement error
+SELECT id, count(*) OVER (ORDER BY d - 0 RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) FROM range_far
+----
+<REGEX>:.*can't be cast to the destination type INT64.*"position":"37".*
+
+endloop
+
+endloop

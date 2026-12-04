@@ -55,6 +55,14 @@ static bool IsRangeType(const LogicalType &type) {
 	}
 }
 
+//! The reference to an operand of a RANGE frame expression: the key (0) or the offset (1). It stands at the place of
+//! its operand in the query, which is where a cast of the operand reports an error
+static unique_ptr<Expression> RangeOperandReference(const Expression &operand, idx_t index) {
+	auto reference = make_uniq<BoundReferenceExpression>(operand.GetReturnType(), index);
+	reference->SetQueryLocation(operand.GetQueryLocation());
+	return std::move(reference);
+}
+
 //! Binds the frame endpoint of a RANGE offset: the ordering key minus or plus the offset
 static unique_ptr<Expression> BindRangeEndpoint(ClientContext &context, const string &name, const Expression &order,
                                                 const Expression &offset) {
@@ -67,7 +75,7 @@ static unique_ptr<Expression> BindRangeEndpoint(ClientContext &context, const st
 	vector<unique_ptr<Expression>> children;
 	children.emplace_back(order.Copy());
 	if (offset.HasSubquery()) {
-		children.emplace_back(make_uniq<BoundReferenceExpression>(offset.GetReturnType(), 1));
+		children.emplace_back(RangeOperandReference(offset, 1));
 	} else {
 		children.emplace_back(offset.Copy());
 	}
@@ -120,10 +128,8 @@ static void ReferRangeOperands(ClientContext &context, unique_ptr<Expression> &e
 		// the function was selected for the value of a literal or a parameter
 		offset = BoundCastExpression::AddCastToType(context, std::move(offset), RangeOperandType(*endpoint, 1));
 	}
-	operands[0] = BoundCastExpression::AddCastToType(
-	    context, make_uniq<BoundReferenceExpression>(order.GetReturnType(), 0), order_type);
-	operands[1] = BoundCastExpression::AddCastToType(
-	    context, make_uniq<BoundReferenceExpression>(offset->GetReturnType(), 1), offset_type);
+	operands[0] = BoundCastExpression::AddCastToType(context, RangeOperandReference(order, 0), order_type);
+	operands[1] = BoundCastExpression::AddCastToType(context, RangeOperandReference(*offset, 1), offset_type);
 }
 
 //! COUNT(*) FILTER (WHERE p) counts the rows where p holds, which is what COUNT(v) counts for a v
@@ -464,8 +470,8 @@ BindResult BaseSelectBinder::BindWindowExpression(WindowExpression &window, idx_
 		range_start = CastWindowExpression(context, std::move(range_start), frame_type);
 		range_end = CastWindowExpression(context, std::move(range_end), frame_type);
 		if (key.GetReturnType() != frame_type) {
-			result->RangeOrderMutable() = BoundCastExpression::AddCastToType(
-			    context, make_uniq<BoundReferenceExpression>(key.GetReturnType(), 0), frame_type);
+			result->RangeOrderMutable() =
+			    BoundCastExpression::AddCastToType(context, RangeOperandReference(key, 0), frame_type);
 		}
 		result->RangeKeyMutable() = std::move(range_key);
 	}
