@@ -224,6 +224,12 @@
       ]
     },
     {
+      "reason": "Checks what the expression rewriter does to a RANGE frame over a key that it folds to NULL.",
+      "paths": [
+        "test/sql/sql_export/range_folded_key.test"
+      ]
+    },
+    {
       "reason": "Without the window self-join the window operator evaluates the aggregates, which fit in the memory limit.",
       "paths": [
         "test/sql/aggregate/aggregates/arena_states_memory_limit.test"

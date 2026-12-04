@@ -111,7 +111,8 @@ EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::INTEGER RANGE BETWEEN 1 PRECE
 ----
 The RANGE endpoint does not retain its SQL offset and ordering operand
 
-# A key that only the optimizer finds to be NULL is bound as any other key, and its offset runs
+# A key that is the NULL column of a subquery is bound as any other key and no rule folds it: its offset runs.
+# range_folded_key.test holds the keys that the expression rewriter folds
 statement error
 SELECT count(*) OVER (ORDER BY n RANGE BETWEEN (SELECT i FROM range(2) r(i)) PRECEDING AND CURRENT ROW) FROM (SELECT NULL::INTEGER AS n FROM range(3))
 ----
@@ -161,5 +162,12 @@ query TT
 EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY x RANGE BETWEEN CASE WHEN false THEN 1 END PRECEDING AND 1 FOLLOWING) FROM range_null
 ----
 sql	<REGEX>:.*ORDER BY r0\.column1 ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS INTEGER\) PRECEDING AND CAST\(1 AS INTEGER\) FOLLOWING.*
+
+# over a NULL key the window holds the NULL offsets as they were written: nothing is left to fold, and the frame is
+# not lowered
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::INTEGER RANGE BETWEEN NULL::BIGINT PRECEDING AND NULL::INTEGER FOLLOWING) FROM range_null
+----
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS INTEGER\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS BIGINT\) PRECEDING AND CAST\(NULL AS INTEGER\) FOLLOWING.*
 
 endloop

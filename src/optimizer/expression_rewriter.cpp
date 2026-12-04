@@ -49,6 +49,7 @@ vector<unique_ptr<Rule>> ExpressionRewriter::CreateDefaultRules(ExpressionRewrit
 	rules.push_back(make_uniq<OrderedAggregateOptimizer>(rewriter));
 	rules.push_back(make_uniq<DistinctAggregateOptimizer>(rewriter));
 	rules.push_back(make_uniq<DistinctWindowedOptimizer>(rewriter));
+	rules.push_back(make_uniq<NullRangeKeyRule>(rewriter));
 	rules.push_back(make_uniq<RegexOptimizationRule>(rewriter));
 	rules.push_back(make_uniq<RegexpReplaceExtractRule>(rewriter));
 	rules.push_back(make_uniq<EmptyNeedleRemovalRule>(rewriter));
