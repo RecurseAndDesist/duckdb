@@ -678,6 +678,40 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 	                             [&](BoundWindowExpression &window) {
 		                             ReplaceRangeReference(window.RangeOrderMutable(), 0, constant(Value::BIGINT(1)));
 	                             }});
+	// what relates the parts of a frame to each other: the ordering key to the key before the cast, the two
+	// boundaries, and the sense of the ordering key to the arithmetic of the endpoints
+	defects.emplace_back(
+	    Defect {"an ordering key over another column than the key before the cast", with_key,
+	            [&](BoundWindowExpression &window) {
+		            auto &order = window.OrderByMutable()[0].expression;
+		            unique_ptr<Expression> other = make_uniq<BoundColumnRefExpression>(
+		                window.RangeKey()->GetReturnType(), ColumnBinding(TableIndex(99), ProjectionIndex(0)));
+		            order = BoundCastExpression::AddCastToType(context, std::move(other), order->GetReturnType());
+	            }});
+	defects.emplace_back(Defect {"a function of the key before the cast that is not its cast", with_key,
+	                             [&](BoundWindowExpression &window) {
+		                             vector<unique_ptr<Expression>> operands;
+		                             operands.emplace_back(std::move(window.RangeOrderMutable()));
+		                             FunctionBinder function_binder(context);
+		                             window.RangeOrderMutable() = function_binder.BindScalarFunction(
+		                                 Identifier::DefaultSchema(), Identifier("-"), std::move(operands), true);
+		                             REQUIRE(window.RangeOrder()->GetReturnType() == LogicalType::DOUBLE);
+	                             }});
+	for (auto boundary : {WindowBoundary::EXPR_FOLLOWING_ROWS, WindowBoundary::EXPR_FOLLOWING_GROUPS}) {
+		defects.emplace_back(Defect {"an offset in rows or groups next to the offset of a RANGE frame", held_back,
+		                             [boundary](BoundWindowExpression &window) {
+			                             window.RangeEndMutable().reset();
+			                             window.WindowEndMutable() = boundary;
+		                             }});
+	}
+	const auto flip_sense = [](BoundWindowExpression &window) {
+		auto &sense = window.OrderByMutable()[0].type;
+		sense = sense == OrderType::ASCENDING ? OrderType::DESCENDING : OrderType::ASCENDING;
+	};
+	defects.emplace_back(
+	    Defect {"an ordering key of the other sense than its endpoints were bound for", held_back, flip_sense});
+	defects.emplace_back(
+	    Defect {"an ordering key of the other sense next to the key before the cast", date_key, flip_sense});
 
 	const auto read = [&](LogicalOperator &plan) {
 		Allocator allocator;
