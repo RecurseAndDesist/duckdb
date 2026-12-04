@@ -10,11 +10,53 @@
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/type_expression.hpp"
 
+#include <cmath>
+
 namespace duckdb {
 
 //===--------------------------------------------------------------------===//
 // Extension Type Info
 //===--------------------------------------------------------------------===//
+
+//! Whether two values are the same value of the same type. Comparing two values casts them to a common type, also
+//! inside a VARIANT, and equates the two zeros of a floating point type: a DECIMAL and a DOUBLE 0.5 compare equal,
+//! and so do 0.0 and -0.0. A function that is bound with such a value tells them apart.
+static bool ValuesAreIdentical(const Value &lhs, const Value &rhs);
+
+static bool ChildrenAreIdentical(const vector<Value> &lhs, const vector<Value> &rhs) {
+	if (lhs.size() != rhs.size()) {
+		return false;
+	}
+	for (idx_t i = 0; i < lhs.size(); i++) {
+		if (!ValuesAreIdentical(lhs[i], rhs[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool ValuesAreIdentical(const Value &lhs, const Value &rhs) {
+	if (lhs.type() != rhs.type() || lhs.IsNull() != rhs.IsNull()) {
+		return false;
+	}
+	if (lhs.IsNull()) {
+		return true;
+	}
+	switch (lhs.type().InternalType()) {
+	case PhysicalType::STRUCT:
+		// a VARIANT is compared in its encoded form, which holds the type of the value next to its bytes
+		return ChildrenAreIdentical(StructValue::GetChildren(lhs), StructValue::GetChildren(rhs));
+	case PhysicalType::LIST:
+		return ChildrenAreIdentical(ListValue::GetChildren(lhs), ListValue::GetChildren(rhs));
+	case PhysicalType::ARRAY:
+		return ChildrenAreIdentical(ArrayValue::GetChildren(lhs), ArrayValue::GetChildren(rhs));
+	case PhysicalType::FLOAT:
+	case PhysicalType::DOUBLE:
+		return lhs == rhs && std::signbit(lhs.GetValue<double>()) == std::signbit(rhs.GetValue<double>());
+	default:
+		return lhs == rhs;
+	}
+}
 
 bool ExtensionTypeInfo::Equals(optional_ptr<ExtensionTypeInfo> lhs, optional_ptr<ExtensionTypeInfo> rhs) {
 	// Either both are null, or both are the same, so they are equal
@@ -34,25 +76,7 @@ bool ExtensionTypeInfo::Equals(optional_ptr<ExtensionTypeInfo> lhs, optional_ptr
 	const auto &rhs_mods = rhs->modifiers;
 	const auto common_mods = MinValue(lhs_mods.size(), rhs_mods.size());
 	for (idx_t i = 0; i < common_mods; i++) {
-		// If the types are not strictly equal, they are not equal
-		auto &lhs_val = lhs_mods[i].value;
-		auto &rhs_val = rhs_mods[i].value;
-
-		if (lhs_val.type() != rhs_val.type()) {
-			return false;
-		}
-
-		// If both are null, its fine
-		if (lhs_val.IsNull() && rhs_val.IsNull()) {
-			continue;
-		}
-
-		// If one is null, the other must be null too
-		if (lhs_val.IsNull() != rhs_val.IsNull()) {
-			return false;
-		}
-
-		if (lhs_val != rhs_val) {
+		if (!ValuesAreIdentical(lhs_mods[i].value, rhs_mods[i].value)) {
 			return false;
 		}
 	}
@@ -67,7 +91,7 @@ bool ExtensionTypeInfo::Equals(optional_ptr<ExtensionTypeInfo> lhs, optional_ptr
 			// Continue
 			continue;
 		}
-		if (kv.second != it->second) {
+		if (!ValuesAreIdentical(kv.second, it->second)) {
 			// Mismatch!
 			return false;
 		}

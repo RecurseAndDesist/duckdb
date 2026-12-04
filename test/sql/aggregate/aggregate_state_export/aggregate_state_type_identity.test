@@ -1,0 +1,124 @@
+# name: test/sql/aggregate/aggregate_state_export/aggregate_state_type_identity.test
+# description: A state is only read under the aggregate and the arguments it was exported with
+# group: [aggregate_state_export]
+
+statement ok
+CREATE TABLE numbers AS SELECT i, i % 5 AS g FROM range(40) t(i);
+
+# the states are kept in temporary tables: a storage version before v2.0.0 does not store a state column
+
+# the same fraction as a DECIMAL and as a DOUBLE: the two quantiles differ, and so do their states
+statement ok
+CREATE TEMP TABLE dec AS SELECT quantile_disc(i, 0.5000000000000001) EXPORT_STATE AS st FROM numbers WHERE g = 0;
+
+statement ok
+CREATE TEMP TABLE dbl AS SELECT quantile_disc(i, 0.5000000000000001::DOUBLE) EXPORT_STATE AS st FROM numbers WHERE g = 0;
+
+query II
+SELECT finalize(dec.st), finalize(dbl.st) FROM dec, dbl;
+----
+20	15
+
+statement error
+SELECT finalize(combine(dec.st, dbl.st)) FROM dec, dbl;
+----
+Cannot COMBINE aggregate states of "quantile_disc" that were created with different parameters
+
+statement error
+SELECT finalize(combine(dbl.st, dec.st)) FROM dec, dbl;
+----
+Cannot COMBINE aggregate states of "quantile_disc" that were created with different parameters
+
+query I
+SELECT finalize(st) FROM dec;
+----
+20
+
+# an ascending and a descending zero fraction: 0.0 and -0.0 are equal values of one type
+statement ok
+CREATE TEMP TABLE zero_asc AS SELECT quantile_disc(i, 0.0) EXPORT_STATE AS st FROM numbers;
+
+statement ok
+CREATE TEMP TABLE zero_desc AS SELECT quantile_disc(i, 0.0 ORDER BY i DESC) EXPORT_STATE AS st FROM numbers;
+
+query II
+SELECT finalize(zero_asc.st), finalize(zero_desc.st) FROM zero_asc, zero_desc;
+----
+0	39
+
+statement error
+SELECT finalize(combine(zero_asc.st, zero_desc.st)) FROM zero_asc, zero_desc;
+----
+Cannot COMBINE aggregate states of "quantile_disc" that were created with different parameters
+
+# a constant is compared as it was bound: two DECIMAL types of one value are two bindings
+statement error
+SELECT finalize(combine(x.st, y.st))
+FROM (SELECT quantile_disc(i, 0.5) EXPORT_STATE AS st FROM numbers) x,
+     (SELECT quantile_disc(i, 0.50) EXPORT_STATE AS st FROM numbers) y;
+----
+Cannot COMBINE aggregate states of "quantile_disc" that were created with different parameters
+
+# states of one binding still unify, wherever they come from
+statement ok
+CREATE TEMP TABLE halves AS SELECT quantile_disc(i, 0.25) EXPORT_STATE AS st FROM numbers WHERE g < 2;
+
+statement ok
+INSERT INTO halves SELECT quantile_disc(i, 0.25) EXPORT_STATE FROM numbers WHERE g >= 2;
+
+query II
+SELECT finalize(combine_aggr(st)), count(*) FROM halves;
+----
+9	2
+
+query I
+SELECT finalize(st) FROM (SELECT quantile_disc(i, 0.25) EXPORT_STATE AS st FROM numbers WHERE g < 2
+                          UNION ALL SELECT quantile_disc(i, 0.25) EXPORT_STATE FROM numbers WHERE g >= 2) ORDER BY 1;
+----
+6
+9
+
+query I
+SELECT finalize(CASE WHEN o = 1 THEN x.st ELSE y.st END)
+FROM (SELECT quantile_disc(i, 0.25) EXPORT_STATE AS st FROM numbers WHERE g < 2) x,
+     (SELECT quantile_disc(i, 0.25) EXPORT_STATE AS st FROM numbers WHERE g >= 2) y, (VALUES (1), (2)) v(o) ORDER BY o;
+----
+6
+9
+
+query I
+SELECT finalize(combine(x.st, y.st))
+FROM (SELECT quantile_disc(i, 0.25) EXPORT_STATE AS st FROM numbers WHERE g < 2) x,
+     (SELECT quantile_disc(i, 0.25) EXPORT_STATE AS st FROM numbers WHERE g >= 2) y;
+----
+9
+
+# a fraction that is no DECIMAL is bound as a DOUBLE, whatever its type was
+query I
+SELECT finalize(st) FROM (SELECT quantile_disc(i, 0.5::FLOAT) EXPORT_STATE AS st FROM numbers
+                          UNION ALL SELECT quantile_disc(i, 0.5::DOUBLE) EXPORT_STATE FROM numbers);
+----
+19
+19
+
+query I
+SELECT finalize(st) FROM (SELECT quantile_disc(i, 1) EXPORT_STATE AS st FROM numbers
+                          UNION ALL SELECT quantile_disc(i, 1.0::DOUBLE) EXPORT_STATE FROM numbers);
+----
+39
+39
+
+# the descending quantile, spelled both ways
+query I
+SELECT finalize(st) FROM (SELECT quantile_disc(i, -0.25) EXPORT_STATE AS st FROM numbers
+                          UNION ALL SELECT quantile_disc(i, 0.25 ORDER BY i DESC) EXPORT_STATE FROM numbers);
+----
+30
+30
+
+# an aggregate without constant arguments: the arguments' types are its binding
+query I
+SELECT finalize(st) FROM (SELECT sum(i) EXPORT_STATE AS st FROM numbers UNION ALL SELECT sum(i + 1) EXPORT_STATE FROM numbers);
+----
+780
+820
