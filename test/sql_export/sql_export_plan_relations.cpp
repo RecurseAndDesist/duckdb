@@ -704,6 +704,20 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 			                             window.WindowEndMutable() = boundary;
 		                             }});
 	}
+	defects.emplace_back(
+	    Defect {"an ordering key that reads a column more than the key before the cast", with_key,
+	            [&](BoundWindowExpression &window) {
+		            auto &order = window.OrderByMutable()[0].expression;
+		            const auto frame_type = order->GetReturnType();
+		            vector<unique_ptr<Expression>> operands;
+		            operands.emplace_back(window.RangeKey()->Copy());
+		            operands.emplace_back(make_uniq<BoundColumnRefExpression>(
+		                window.RangeKey()->GetReturnType(), ColumnBinding(TableIndex(99), ProjectionIndex(0))));
+		            FunctionBinder function_binder(context);
+		            auto sum = function_binder.BindScalarFunction(Identifier::DefaultSchema(), Identifier("+"),
+		                                                          std::move(operands), true);
+		            order = BoundCastExpression::AddCastToType(context, std::move(sum), frame_type);
+	            }});
 	// the boundary next to a RANGE offset is one a RANGE frame has at that end: a current row in rows or groups gives
 	// the frame that unit in its text, and a frame does not start after its partition or end before it
 	for (auto boundary :
