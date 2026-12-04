@@ -236,6 +236,12 @@
       ]
     },
     {
+      "reason": "Checks what the optimizer rules do to a RANGE offset that the window holds apart from its ordering key.",
+      "paths": [
+        "test/sql/window/test_window_range_offset_rewrites.test"
+      ]
+    },
+    {
       "reason": "Counts the calls of a volatile RANGE offset, which follow from what window fusion and top-N window elimination do.",
       "paths": [
         "test/sql/window/test_window_range_frame_cast_rules.test"
