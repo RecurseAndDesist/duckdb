@@ -81,7 +81,7 @@ ClientContext &Optimizer::GetContext() {
 }
 
 bool Optimizer::OptimizerDisabled(OptimizerType type) {
-	return OptimizerDisabled(context, type);
+	return binder.OptimizerDisabled(type);
 }
 
 bool Optimizer::OptimizerDisabled(ClientContext &context_p, OptimizerType type) {
