@@ -230,6 +230,12 @@
       ]
     },
     {
+      "reason": "Checks what statistics propagation does to the key of a RANGE frame.",
+      "paths": [
+        "test/sql/sql_export/range_statistics_key.test"
+      ]
+    },
+    {
       "reason": "Counts the calls of a volatile RANGE offset, which follow from what window fusion and top-N window elimination do.",
       "paths": [
         "test/sql/window/test_window_range_frame_cast_rules.test"

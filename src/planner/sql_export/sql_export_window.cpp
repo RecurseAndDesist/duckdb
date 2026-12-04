@@ -6,7 +6,11 @@
 #include "duckdb/planner/sql_export_helpers.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/function/window_function.hpp"
+#include "duckdb/main/settings.hpp"
+#include "duckdb/optimizer/expression_rewriter.hpp"
+#include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 
 namespace duckdb {
 
@@ -73,6 +77,32 @@ static unique_ptr<Expression> LoweredRangeOffset(optional_ptr<ClientContext> con
 	}
 }
 
+//! Whether the expression rewriter folds the key of a RANGE frame to NULL when the exported text is optimized. The
+//! frame is lowered there and loses its offsets (NullRangeKeyRule), which the plan runs: its rewriter has not folded
+//! that key. Statistics propagation leaves such a key, since it runs after the rewriter and replaces a condition that
+//! the statistics decide by a constant
+static bool RangeKeyFoldsToNull(optional_ptr<ClientContext> context, const Expression &key) {
+	if (key.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		return false;
+	}
+	if (!context) {
+		// the optimizer that takes the text is not known
+		return true;
+	}
+	if (Optimizer::OptimizerDisabled(*context, OptimizerType::EXPRESSION_REWRITER) ||
+	    Settings::Get<DebugDisableOptimizerSetting>(*context)) {
+		return false;
+	}
+	vector<unique_ptr<Expression>> select_list;
+	select_list.push_back(key.Copy());
+	LogicalProjection projection(TableIndex(0), std::move(select_list));
+	ExpressionRewriter rewriter(*context);
+	rewriter.VisitOperator(projection);
+	auto &folded = *projection.expressions[0];
+	return folded.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+	       folded.Cast<BoundConstantExpression>().GetValue().IsNull();
+}
+
 BoundExpressionSQLExportResult BoundExpressionSQLExportState::ExportWindow(const BoundWindowExpression &expression,
                                                                            const LogicalPlanVerificationPath &path) {
 	if (expression.AggregateFunction()) {
@@ -126,13 +156,27 @@ BoundExpressionSQLExportState::ExportWindowFunction(const BoundWindowExpression 
 		return BoundExpressionSQLExportResult::Failure({BoundExpressionSQLExportState::UnsupportedFeature(
 		    path, "window_range_offset", "The RANGE endpoint does not retain its SQL offset and ordering operand")});
 	}
+	// the functions of a RANGE frame are selected for the key before a cast that only the ordering key shows
+	auto &range_key = expression.RangeKey();
+	if (expression.HasRangeOffsets()) {
+		// a frame that holds its offsets runs them. The text of a constant offset runs nothing either way
+		const auto runs = [](WindowBoundary boundary, const unique_ptr<Expression> &offset) {
+			return BoundWindowExpression::IsRangeOffset(boundary) && !offset->IsFoldable();
+		};
+		auto &key = range_key ? *range_key : *expression.OrderBy()[0].expression;
+		if ((runs(expression.WindowStart(), expression.StartExpr()) ||
+		     runs(expression.WindowEnd(), expression.EndExpr())) &&
+		    RangeKeyFoldsToNull(context.client_context, key)) {
+			return BoundExpressionSQLExportResult::Failure({BoundExpressionSQLExportState::UnsupportedFeature(
+			    path, "window_range_offset",
+			    "The RANGE ordering key folds to NULL when it is optimized again, which drops the frame offsets")});
+		}
+	}
 
 	vector<ChildExpression> source_children;
 	for (auto &partition : expression.Partitions()) {
 		source_children.emplace_back(partition.get());
 	}
-	// the functions of a RANGE frame are selected for the key before a cast that only the ordering key shows
-	auto &range_key = expression.RangeKey();
 	for (auto &order : expression.OrderBy()) {
 		source_children.emplace_back(range_key ? range_key.get() : order.expression.get());
 	}
