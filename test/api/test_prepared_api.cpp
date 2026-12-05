@@ -86,6 +86,31 @@ TEST_CASE("Test prepared EXPLAIN ANALYZE", "[api]") {
 	}
 }
 
+TEST_CASE("Test prepared SET VARIABLE with a parameter", "[api]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	duckdb::unique_ptr<QueryResult> result;
+
+	// PREPARE does not take a SET statement, so the parameter is only reachable through the API
+	auto prepared = con.Prepare("SET VARIABLE v = $1");
+	REQUIRE(!prepared->HasError());
+
+	// every execution assigns the value it is given, not the one of an earlier execution
+	REQUIRE_NO_FAIL(prepared->Execute(1));
+	result = con.Query("SELECT getvariable('v'), typeof(getvariable('v'))");
+	REQUIRE(CHECK_COLUMN(result, 0, {1}));
+	REQUIRE(CHECK_COLUMN(result, 1, {"INTEGER"}));
+
+	REQUIRE_NO_FAIL(prepared->Execute(2));
+	result = con.Query("SELECT getvariable('v')");
+	REQUIRE(CHECK_COLUMN(result, 0, {2}));
+
+	REQUIRE_NO_FAIL(prepared->Execute("two"));
+	result = con.Query("SELECT getvariable('v'), typeof(getvariable('v'))");
+	REQUIRE(CHECK_COLUMN(result, 0, {"two"}));
+	REQUIRE(CHECK_COLUMN(result, 1, {"VARCHAR"}));
+}
+
 TEST_CASE("Test prepared statements and dependencies", "[api]") {
 	duckdb::unique_ptr<QueryResult> result;
 	DuckDB db(nullptr);

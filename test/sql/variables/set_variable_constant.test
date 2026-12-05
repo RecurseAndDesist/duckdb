@@ -219,7 +219,8 @@ SELECT getvariable('w'), typeof(getvariable('w'))
 ----
 NULL	"NULL"
 
-# a collation is part of a nested constant's type, and of a table's column; a VARCHAR variable has none
+# a collation is part of a nested constant's type, and of a table's column; a VARCHAR variable that is not NULL has
+# none
 statement ok
 SET VARIABLE v = 'abc' COLLATE NOCASE
 
@@ -251,6 +252,64 @@ query III
 SELECT getvariable('v'), typeof(getvariable('v')), getvariable('v')[1] = 'ABC'
 ----
 [abc]	VARCHAR('NOCASE')[]	true
+
+# a NULL keeps its type, collation included
+statement ok
+SET VARIABLE v = NULL::VARCHAR COLLATE NOCASE
+
+query II
+SELECT getvariable('v'), typeof(getvariable('v'))
+----
+NULL	VARCHAR('NOCASE')
+
+# the collation of a field, of a key, of a value, of an element and of a member
+statement ok
+SET VARIABLE v = {'a': 'abc' COLLATE NOCASE}
+
+query III
+SELECT getvariable('v'), typeof(getvariable('v')), getvariable('v').a = 'ABC'
+----
+{'a': abc}	STRUCT(a VARCHAR('NOCASE'))	true
+
+statement ok
+SET VARIABLE v = {'a': NULL::VARCHAR COLLATE NOCASE}
+
+query II
+SELECT getvariable('v'), typeof(getvariable('v'))
+----
+{'a': NULL}	STRUCT(a VARCHAR('NOCASE'))
+
+statement ok
+SET VARIABLE v = MAP {'k' COLLATE NOCASE: 1}
+
+query II
+SELECT getvariable('v'), typeof(getvariable('v'))
+----
+{k=1}	MAP(VARCHAR('NOCASE'), INTEGER)
+
+statement ok
+SET VARIABLE v = MAP {'k': 'abc' COLLATE NOCASE}
+
+query III
+SELECT getvariable('v'), typeof(getvariable('v')), getvariable('v')['k'] = 'ABC'
+----
+{k=abc}	MAP(VARCHAR, VARCHAR('NOCASE'))	true
+
+statement ok
+SET VARIABLE v = array_value('abc' COLLATE NOCASE, 'def' COLLATE NOCASE)
+
+query III
+SELECT getvariable('v'), typeof(getvariable('v')), getvariable('v')[1] = 'ABC'
+----
+[abc, def]	VARCHAR('NOCASE')[2]	true
+
+statement ok
+SET VARIABLE v = union_value(s := 'abc' COLLATE NOCASE)
+
+query III
+SELECT getvariable('v'), typeof(getvariable('v')), getvariable('v').s = 'ABC'
+----
+abc	UNION(s VARCHAR('NOCASE'))	true
 
 # values that are not constants of the plan
 statement ok
@@ -305,6 +364,43 @@ query II
 SELECT getvariable('v'), typeof(getvariable('v'))
 ----
 {kept=1}	MAP(VARCHAR, INTEGER)
+
+# a constant above a plan that produces no row is not assigned: no row reaches the variable
+statement ok
+SET VARIABLE v = 'unset'
+
+statement ok
+SET VARIABLE v = UNNEST([]::INT[]) IS NULL OR true
+
+query I
+SELECT getvariable('v')
+----
+unset
+
+# an assignment that fails inside a transaction aborts it and assigns nothing, and neither does one that follows
+statement ok
+SET VARIABLE v = 'before'
+
+statement ok
+BEGIN
+
+statement error
+SET VARIABLE v = 'abc'::INTEGER
+----
+Could not convert string 'abc' to INT32
+
+statement error
+SET VARIABLE v = 'after'
+----
+Current transaction is aborted
+
+statement ok
+ROLLBACK
+
+query I
+SELECT getvariable('v')
+----
+before
 
 # the assignment is not undone by a rollback, constant or not
 statement ok
