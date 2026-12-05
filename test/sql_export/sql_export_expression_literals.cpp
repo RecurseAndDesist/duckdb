@@ -157,4 +157,44 @@ TEST_CASE("Nested SQL cast reconstruction distinguishes collation and error sema
 	connection.Rollback();
 }
 
+// A state type has no name in SQL, so no statement spells a TRY_CAST to one: TRY(cast_to_type(...)) is the TRY
+// operator over a cast. A bound TRY cast between two state types gives NULL where the cast is a conversion error.
+// The cast is written as a call of cast_to_type, which cannot say TRY, so the TRY cast has no text.
+TEST_CASE("A TRY cast between two aggregate state types has no SQL text", "[sql_export][bound_expression_sql_export]") {
+	DuckDB db;
+	Connection connection(db);
+	auto states = connection.Query("SELECT stddev_pop(i) EXPORT_STATE, stddev_samp(i) EXPORT_STATE FROM range(3) t(i)");
+	REQUIRE_NO_FAIL(*states);
+	const auto target = states->GetTypes()[0];
+	const auto source = states->GetTypes()[1];
+	REQUIRE(target.IsAggregateState());
+	REQUIRE(source.IsAggregateState());
+	REQUIRE(source != target);
+	connection.BeginTransaction();
+	BoundExpressionSQLExportContext context;
+	context.client_context = connection.context.get();
+	LogicalPlanVerificationPath path;
+	path.root = LogicalPlanVerificationPathRoot::STANDALONE_EXPRESSION;
+	GetCastFunctionInput input(*connection.context);
+	for (bool try_cast : {false, true}) {
+		CAPTURE(try_cast);
+		auto cast_info = CastFunctionSet::Get(*connection.context).GetCastFunction(source, target, input);
+		auto expression = BoundCastExpression::Create(make_uniq<BoundConstantExpression>(Value(source)), target,
+		                                              std::move(cast_info), try_cast);
+		auto exported = BoundExpressionSQLExporter::Export(*expression, context);
+		if (try_cast) {
+			RequireIssue(exported, LogicalPlanVerificationIssueCode::UNSUPPORTED_EXPORT_FEATURE, path);
+			REQUIRE(exported.GetIssues()[0].construct ==
+			        LogicalPlanVerificationConstructIdentity::ExportFeature("aggregate_state_try_cast"));
+		} else {
+			REQUIRE(exported.IsSuccess());
+			auto rebound = connection.Query("SELECT " + exported.GetValue()->ToString());
+			REQUIRE_NO_FAIL(*rebound);
+			REQUIRE(rebound->GetTypes()[0] == target);
+			REQUIRE(rebound->Collection().GetValue(0, 0).IsNull());
+		}
+	}
+	connection.Rollback();
+}
+
 } // namespace bound_expression_sql_export_test
