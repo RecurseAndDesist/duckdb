@@ -565,6 +565,10 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 	    Defect {"a key of another type than the frame without its cast", with_key, [](BoundWindowExpression &window) {
 		            window.RangeOrderMutable().reset();
 	            }});
+	defects.emplace_back(
+	    Defect {"an ordering key without its expression", held_back, [](BoundWindowExpression &window) {
+		            window.OrderByMutable()[0].expression.reset();
+	            }});
 	defects.emplace_back(Defect {"a lowered frame without its endpoint", held_back, [](BoundWindowExpression &window) {
 		                             window.LowerRangeFrame();
 		                             window.StartExprMutable().reset();
@@ -593,12 +597,20 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 		            window.LowerRangeFrame();
 		            without_sense(window);
 	            }});
+	// a frame that is well formed in every other respect: one cast of the key, and each endpoint under one cast
 	defects.emplace_back(
-	    Defect {"a frame type the window operator cannot look up", with_key, [&](BoundWindowExpression &window) {
-		            to_boolean(window.OrderByMutable()[0].expression);
+	    Defect {"a frame type the window operator cannot look up", held_back, [&](BoundWindowExpression &window) {
+		            window.RangeOrderMutable() = make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0U);
 		            to_boolean(window.RangeOrderMutable());
-		            to_boolean(window.RangeStartMutable());
-		            to_boolean(window.RangeEndMutable());
+		            for (auto endpoint : {&window.RangeStartMutable(), &window.RangeEndMutable()}) {
+			            if (BoundCastExpression::IsCast(**endpoint)) {
+				            auto &cast = (*endpoint)->Cast<BoundFunctionExpression>();
+				            auto call = std::move(BoundCastExpression::ChildMutable(cast));
+				            *endpoint = std::move(call);
+			            }
+			            REQUIRE(!BoundCastExpression::IsCast(**endpoint));
+			            to_boolean(*endpoint);
+		            }
 	            }});
 	defects.emplace_back(Defect {"a lowered frame of a type the window operator cannot look up", held_back,
 	                             [&](BoundWindowExpression &window) {
@@ -675,17 +687,20 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 			                             window.WindowEndMutable() = boundary;
 		                             }});
 	}
-	// the endpoint is the key minus or plus the offset, in that order and each below its casts only. The offset minus
-	// the key, and an endpoint over a function of one operand, have the references, the types and the function name of
-	// a valid endpoint
-	const auto start_operands = [](BoundWindowExpression &window) -> vector<unique_ptr<Expression>> & {
-		optional_ptr<Expression> call = window.RangeStartMutable().get();
+	// the endpoint is the key minus or plus the offset, in that order and each below one cast at most. The offset
+	// minus the key, and an endpoint over a function of one operand, have the references, the types and the function
+	// name of a valid endpoint
+	const auto endpoint_operands = [](unique_ptr<Expression> &endpoint) -> vector<unique_ptr<Expression>> & {
+		optional_ptr<Expression> call = endpoint.get();
 		while (BoundCastExpression::IsCast(*call)) {
 			call = BoundCastExpression::ChildMutable(call->Cast<BoundFunctionExpression>()).get();
 		}
 		auto &operands = call->Cast<BoundFunctionExpression>().GetChildrenMutable();
 		REQUIRE(operands.size() == 2);
 		return operands;
+	};
+	const auto start_operands = [&](BoundWindowExpression &window) -> vector<unique_ptr<Expression>> & {
+		return endpoint_operands(window.RangeStartMutable());
 	};
 	defects.emplace_back(
 	    Defect {"an endpoint that takes the offset before the key", no_cast, [&](BoundWindowExpression &window) {
@@ -706,6 +721,77 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 			                             REQUIRE(taken->GetReturnType() == type);
 		                             }});
 	}
+	// a cast that the binder does not put there. The exporter writes the frame from the key and the offsets, and the
+	// text binds the endpoint without it: a narrowing cast raises or, as a TRY_CAST, makes the endpoint NULL
+	for (idx_t operand = 0; operand < 2; operand++) {
+		defects.emplace_back(Defect {"an endpoint that takes the key or the offset under a second cast", no_cast,
+		                             [&, operand](BoundWindowExpression &window) {
+			                             auto &taken = start_operands(window)[operand];
+			                             const auto type = taken->GetReturnType();
+			                             taken = BoundCastExpression::AddCastToType(context, std::move(taken),
+			                                                                        LogicalType::TINYINT);
+			                             taken = BoundCastExpression::AddCastToType(context, std::move(taken), type);
+			                             REQUIRE(BoundCastExpression::IsCast(*taken));
+		                             }});
+	}
+	defects.emplace_back(Defect {"an endpoint under a second cast", held_back, [&](BoundWindowExpression &window) {
+		                             auto &start = window.RangeStartMutable();
+		                             REQUIRE(BoundCastExpression::IsCast(*start));
+		                             const auto type = start->GetReturnType();
+		                             start = BoundCastExpression::AddCastToType(context, std::move(start),
+		                                                                        LogicalType::TINYINT);
+		                             start = BoundCastExpression::AddCastToType(context, std::move(start), type);
+	                             }});
+	defects.emplace_back(
+	    Defect {"an endpoint that takes the key under a TRY_CAST", held_back, [&](BoundWindowExpression &window) {
+		            auto &key = endpoint_operands(window.RangeEndMutable())[0];
+		            REQUIRE(BoundCastExpression::IsCast(*key));
+		            const auto type = key->GetReturnType();
+		            auto &cast = key->Cast<BoundFunctionExpression>();
+		            auto operand = std::move(BoundCastExpression::ChildMutable(cast));
+		            key = BoundCastExpression::AddCastToType(context, std::move(operand), type, true);
+		            REQUIRE(BoundCastExpression::IsTryCast(key->Cast<BoundFunctionExpression>()));
+	            }});
+	defects.emplace_back(
+	    Defect {"a TRY_CAST of the key to the frame type", held_back, [&](BoundWindowExpression &window) {
+		            auto &order = window.RangeOrderMutable();
+		            const auto type = order->GetReturnType();
+		            auto &cast = order->Cast<BoundFunctionExpression>();
+		            auto operand = std::move(BoundCastExpression::ChildMutable(cast));
+		            order = BoundCastExpression::AddCastToType(context, std::move(operand), type, true);
+		            REQUIRE(BoundCastExpression::IsTryCast(order->Cast<BoundFunctionExpression>()));
+	            }});
+	// the cast of the key is a cast of the reference to it, of a frame that holds offsets
+	defects.emplace_back(
+	    Defect {"a reference to the key in place of its cast", no_cast, [](BoundWindowExpression &window) {
+		            window.RangeOrderMutable() = make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0U);
+	            }});
+	defects.emplace_back(
+	    Defect {"the cast of a key of another type than the ordering key", no_cast, [&](BoundWindowExpression &window) {
+		            window.RangeOrderMutable() = BoundCastExpression::AddCastToType(
+		                context, make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0U), LogicalType::INTEGER);
+		            REQUIRE(BoundCastExpression::IsCast(*window.RangeOrder()));
+	            }});
+	const auto integer_boundaries = [](BoundWindowExpression &window) {
+		window.RangeStartMutable().reset();
+		window.RangeEndMutable().reset();
+		window.StartExprMutable() = make_uniq<BoundConstantExpression>(Value::INTEGER(1));
+		window.EndExprMutable() = make_uniq<BoundConstantExpression>(Value::INTEGER(1));
+	};
+	defects.emplace_back(
+	    Defect {"a lowered frame that still holds the cast of its key", held_back, [&](BoundWindowExpression &window) {
+		            integer_boundaries(window);
+		            REQUIRE(window.RangeOrder());
+	            }});
+	defects.emplace_back(
+	    Defect {"the cast of the key of a frame without offsets", held_back, [&](BoundWindowExpression &window) {
+		            integer_boundaries(window);
+		            window.StartExprMutable().reset();
+		            window.EndExprMutable().reset();
+		            window.WindowStartMutable() = WindowBoundary::UNBOUNDED_PRECEDING;
+		            window.WindowEndMutable() = WindowBoundary::CURRENT_ROW_RANGE;
+		            REQUIRE(window.RangeOrder());
+	            }});
 	const auto flip_sense = [](BoundWindowExpression &window) {
 		auto &sense = window.OrderByMutable()[0].type;
 		sense = sense == OrderType::ASCENDING ? OrderType::DESCENDING : OrderType::ASCENDING;
@@ -750,6 +836,8 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 		auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
 		REQUIRE(window.RangeFrameIsValid());
 		defect.apply(window);
+		// a refusal, and no internal error about a part that is missing
+		REQUIRE_NOTHROW(window.RangeFrameIsValid());
 		REQUIRE(!window.RangeFrameIsValid());
 		REQUIRE_THROWS_WITH(
 		    read(*plan), Catch::Matchers::Contains("Window RANGE frame endpoints do not match the frame boundaries"));
