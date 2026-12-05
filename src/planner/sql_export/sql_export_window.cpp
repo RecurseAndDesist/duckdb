@@ -175,14 +175,11 @@ BoundExpressionSQLExportState::ExportWindowFunction(const BoundWindowExpression 
 	for (auto &order : expression.OrderBy()) {
 		source_children.emplace_back(frame.order ? frame.order : order.expression.get());
 	}
-	vector<unique_ptr<Expression>> bind_constants;
-	if (expression.AggregateFunction()) {
-		bind_constants = AggregateBindConstants(*expression.AggregateFunction(), expression.BindInfo().get(),
-		                                        expression.GetChildren());
-	}
+	auto bind_constants = AggregateBindConstants(expression.AggregateFunction().get(), expression.BindInfo().get(),
+	                                             expression.GetChildren());
 	for (idx_t i = 0; i < expression.GetChildren().size(); i++) {
-		auto has_bind_constant = i < bind_constants.size() && bind_constants[i];
-		source_children.emplace_back(has_bind_constant ? bind_constants[i].get() : expression.GetChildren()[i].get());
+		auto &bind_constant = bind_constants[i];
+		source_children.emplace_back(bind_constant ? bind_constant.get() : expression.GetChildren()[i].get());
 	}
 	if (expression.Filter()) {
 		source_children.emplace_back(expression.Filter().get(), LogicalType::BOOLEAN);

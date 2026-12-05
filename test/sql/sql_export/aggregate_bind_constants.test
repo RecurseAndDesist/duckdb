@@ -45,6 +45,26 @@ EXPLAIN (SQL) SELECT quantile_disc(i, 0.5000000000000001) OVER (ORDER BY i ROWS 
 ----
 sql	<REGEX>:(?s).*quantile_disc[(]\s*r0[.]column0,\s*CAST[(]0[.]5000000000000001 AS DECIMAL[(]17, 16[)][)][)] OVER.*
 
+# the fraction keeps the type it was bound with, also where that is no type of the literal
+query TT
+EXPLAIN (SQL) SELECT quantile_disc(i, 0.5000000000000001::DECIMAL(38,16)) FROM numbers WHERE g = 0;
+----
+sql	<REGEX>:(?s).*quantile_disc[(]\s*r0[.]column0,\s*CAST[(]0[.]5000000000000001 AS DECIMAL[(]38, 16[)][)][)].*
+
+# a list that repeats a fraction, with the cast of the fraction left unfolded in the plan: the repeated entry is a
+# column of a projection below the aggregate, so the list that stays in the expression is no constant. The text holds
+# the list the quantile was bound with
+statement ok
+SET disabled_optimizers = 'expression_rewriter';
+
+query TT
+EXPLAIN (SQL) SELECT quantile_disc(i, [0.5000000000000001, 0.25, 0.75, 0.25]) FROM numbers WHERE g = 0;
+----
+sql	<REGEX>:(?s).*quantile_disc[(]\s*r[0-9]+[.]c0,\s*CAST[(].*list_value[(]0[.]5000000000000001, 0[.]2500000000000000, 0[.]7500000000000000, 0[.]2500000000000000[)] AS DECIMAL[(]17, 16[)] \[\][)][)].*
+
+statement ok
+RESET disabled_optimizers;
+
 # Protection: a constant that the aggregate is bound with under the type of the signature is written as before
 query TT
 EXPLAIN (SQL) SELECT approx_quantile(i, 0.25), string_agg(i::VARCHAR, ','), lttb(i, i::DOUBLE, 3) FROM numbers;
@@ -175,6 +195,39 @@ SELECT quantile_disc(i, [0.25, 0.5000000000000001]), quantile_disc(i, 0.50000000
 FROM numbers WHERE g = 0;
 ----
 [5, 20]	15
+
+# a list that repeats a fraction is no constant of the plan
+query T
+SELECT quantile_disc(i, [0.5000000000000001, 0.25, 0.75, 0.25]) FROM numbers WHERE g = 0;
+----
+[20, 5, 25, 5]
+
+query T
+SELECT quantile_cont(i, [0.5000000000000001, 0.25, 0.25]) FROM numbers WHERE g = 0;
+----
+[17.500000000000004, 8.75, 8.75]
+
+query T
+SELECT DISTINCT quantile_disc(i, [0.5000000000000001, 0.25, 0.75, 0.25]) OVER () FROM numbers WHERE g = 0;
+----
+[20, 5, 25, 5]
+
+query T
+SELECT finalize(quantile_disc(i, [0.5000000000000001, 0.25, 0.75, 0.25]) EXPORT_STATE) FROM numbers WHERE g = 0;
+----
+[20, 5, 25, 5]
+
+# the other aggregates that record a constant, where a part of it is shared with another aggregate
+query TR
+SELECT approx_quantile(i, [0.25::FLOAT, 0.5, 0.25::FLOAT]), max(0.25::FLOAT) FROM numbers WHERE g = 0;
+----
+[8, 18, 8]	0.25
+
+query TT
+SELECT list_sort(string_split(string_agg(i::VARCHAR, concat('|', 1::VARCHAR)), '|1')), max(1::VARCHAR)
+FROM numbers WHERE g = 0;
+----
+[0, 10, 15, 20, 25, 30, 35, 5]	1
 
 statement ok
 RESET disabled_optimizers;

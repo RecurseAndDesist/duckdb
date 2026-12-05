@@ -161,8 +161,8 @@ private:
 	BoundExpressionSQLExportResult ExportScalarFunction(const BoundFunctionExpression &expression,
 	                                                    const LogicalPlanVerificationPath &path);
 	//! The constants an aggregate was bound with, by argument index. An argument the bind did not consume as a
-	//! constant has no entry (nullptr)
-	static vector<unique_ptr<Expression>> AggregateBindConstants(const BoundAggregateFunction &function,
+	//! constant has no entry (nullptr), and neither has any argument of a window function that is no aggregate
+	static vector<unique_ptr<Expression>> AggregateBindConstants(optional_ptr<const BoundAggregateFunction> function,
 	                                                             optional_ptr<const FunctionData> bind_info,
 	                                                             const vector<unique_ptr<Expression>> &arguments);
 	BoundAggregateSQLExportResult BuildAggregateCall(const BoundAggregateExpression &expression,

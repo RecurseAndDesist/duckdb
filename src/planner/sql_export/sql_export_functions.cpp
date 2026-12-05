@@ -245,7 +245,7 @@ BoundExpressionSQLExportState::ExportScalarFunction(const BoundFunctionExpressio
 }
 
 vector<unique_ptr<Expression>>
-BoundExpressionSQLExportState::AggregateBindConstants(const BoundAggregateFunction &function,
+BoundExpressionSQLExportState::AggregateBindConstants(optional_ptr<const BoundAggregateFunction> function,
                                                       optional_ptr<const FunctionData> bind_info,
                                                       const vector<unique_ptr<Expression>> &arguments) {
 	// A bind callback sees the arguments before they are cast to the argument types of the function. An aggregate
@@ -253,25 +253,20 @@ BoundExpressionSQLExportState::AggregateBindConstants(const BoundAggregateFuncti
 	// argument that stays in the expression is its cast: quantile_disc(x, 0.5) is bound with a DECIMAL fraction and
 	// keeps a DOUBLE argument. A call written from that argument binds another aggregate wherever the bind tells the
 	// two types apart. The constants an aggregate has to be bound with again are part of its state layout, so the
-	// call is written with those.
+	// call is written with those. The argument that stays in the expression need not be a constant any more: one
+	// that it shares with another expression is a column of a projection below the aggregate.
 	vector<unique_ptr<Expression>> result;
 	result.resize(arguments.size());
-	bool has_constant_argument = false;
-	for (auto &argument : arguments) {
-		has_constant_argument = has_constant_argument || argument->IsFoldable();
-	}
-	if (!has_constant_argument || !function.HasGetStateTypeCallback()) {
+	if (!function || !function->HasGetStateTypeCallback()) {
 		return result;
 	}
 	// EXPORT_STATE replaced the return type of the function, which its state layout can be derived from
-	auto aggregate = function;
-	if (function.ReturnsExportedState()) {
-		aggregate.SetReturnType(function.GetLogicalReturnType());
+	auto aggregate = *function;
+	if (function->ReturnsExportedState()) {
+		aggregate.SetReturnType(function->GetLogicalReturnType());
 	}
 	for (auto &constant : aggregate.GetStateType(bind_info).constant_parameters) {
-		if (constant.first < arguments.size()) {
-			result[constant.first] = make_uniq<BoundConstantExpression>(constant.second);
-		}
+		result[constant.first] = make_uniq<BoundConstantExpression>(constant.second);
 	}
 	return result;
 }
@@ -307,7 +302,7 @@ BoundExpressionSQLExportState::BuildAggregateCall(const BoundAggregateExpression
 		return BoundAggregateSQLExportResult::Failure({BoundExpressionSQLExportState::UnsupportedFunction(
 		    path, std::move(identity), "The bound aggregate requires argument aliases that are not retained")});
 	}
-	auto bind_constants = AggregateBindConstants(function, expression.BindInfo().get(), expression.GetChildren());
+	auto bind_constants = AggregateBindConstants(&function, expression.BindInfo().get(), expression.GetChildren());
 	vector<ChildExpression> source_children;
 	for (idx_t child_index = 0; child_index < expression.GetChildren().size(); child_index++) {
 		auto &bind_constant = bind_constants[child_index];
