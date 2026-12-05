@@ -727,7 +727,15 @@ static LogicalTypeComparisonResult RequiresCast(const LogicalType &source_type, 
 		return LogicalTypeComparisonResult::IDENTICAL_TYPE;
 	}
 	if (source_type.id() == LogicalTypeId::LIST && target_type.id() == LogicalTypeId::LIST) {
-		return RequiresCast(ListType::GetChildType(source_type), ListType::GetChildType(target_type));
+		auto &source_child = ListType::GetChildType(source_type);
+		auto &target_child = ListType::GetChildType(target_type);
+		if (source_child == target_child) {
+			// Two LIST types that are not equal and have the same child type differ in their alias or extension info:
+			// the state of an aggregate is not the LIST of its layout, nor the state of another aggregate with that
+			// layout
+			return LogicalTypeComparisonResult::DIFFERENT_TYPES;
+		}
+		return RequiresCast(source_child, target_child);
 	}
 	if (source_type.id() == LogicalTypeId::ARRAY && target_type.id() == LogicalTypeId::ARRAY) {
 		auto target_size = ArrayType::GetSize(target_type);

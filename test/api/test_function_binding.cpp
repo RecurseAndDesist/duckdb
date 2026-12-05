@@ -281,3 +281,22 @@ TEST_CASE("A named argument passed twice matches no overload", "[api][function_b
 	REQUIRE(selection.GetError().Cast<FunctionBindError::DuplicateArgument>().argument == 1);
 	REQUIRE(StringUtil::Contains(GetErrorMessage(selection), "Duplicate named argument"));
 }
+
+// A LIST parameter over ARRAYs of any size takes a LIST of ARRAYs of a fixed size as it is: the two LIST types are not
+// equal, and their child types need no cast. No function in the tree declares a nested ARRAY of any size, so no SQL
+// statement reaches this through CastToParameterType.
+TEST_CASE("A nested ARRAY of a fixed size fills a parameter of any size without a cast", "[api][function_binding]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &context = *con.context;
+
+	auto triple = Value::ARRAY(LogicalType::INTEGER, {Value::INTEGER(1), Value::INTEGER(2), Value::INTEGER(3)});
+	auto any_size = LogicalType::ARRAY(LogicalType::INTEGER, optional_idx());
+	auto list_of_triples = Value::LIST(triple.type(), {triple});
+	auto array_of_triples = Value::ARRAY(triple.type(), {triple, triple});
+	REQUIRE(FunctionBinder::CastToParameterType(context, list_of_triples, LogicalType::LIST(any_size)).type() ==
+	        list_of_triples.type());
+	REQUIRE(FunctionBinder::CastToParameterType(context, array_of_triples, LogicalType::ARRAY(any_size, 2)).type() ==
+	        array_of_triples.type());
+	REQUIRE(FunctionBinder::CastToParameterType(context, triple, any_size).type() == triple.type());
+}

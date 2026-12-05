@@ -19,9 +19,9 @@ static unique_ptr<Expression> AddCastExpressionInternal(unique_ptr<Expression> e
 	}
 	auto &expr_type = expr->GetReturnType();
 	if (target_type.id() == LogicalTypeId::LIST && expr_type.id() == LogicalTypeId::LIST) {
-		auto &target_list = ListType::GetChildType(target_type);
-		auto &expr_list = ListType::GetChildType(expr_type);
-		if (target_list.id() == LogicalTypeId::ANY || expr_list == target_list) {
+		// Two LIST types that are not equal and have the same child differ in their alias or extension info: that
+		// cast is kept. The state of an aggregate is not the LIST of its layout, nor another state with that layout.
+		if (ListType::GetChildType(target_type).id() == LogicalTypeId::ANY) {
 			return expr;
 		}
 	}
