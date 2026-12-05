@@ -1436,6 +1436,12 @@ static LogicalType ForceMaxLogicalTypeInternal(optional_ptr<ClientContext> conte
 	if (TryGetMaxLogicalTypeInternal(logical_type_resolver, left, right, result)) {
 		return result;
 	}
+	if (left.IsAggregateState() && right.IsAggregateState()) {
+		// two different aggregate state types have no common type and no cast between them, whatever their layouts
+		// are. The left one is kept, as for any two types that have an alias: a NULL of the right one casts to it and
+		// a state does not
+		return left;
+	}
 	// we prefer the type with the highest score
 	auto left_score = GetLogicalTypeScore(left);
 	auto right_score = GetLogicalTypeScore(right);

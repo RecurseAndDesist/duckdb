@@ -347,6 +347,78 @@ SELECT finalize(a), finalize(b) FROM quartiles;
 ----
 1	5
 
+# a set operation over two state types has the type of its left side, whatever the two layouts are. The right side
+# casts to it: no row and a NULL do, a state does not
+query R
+SELECT finalize(st) FROM (SELECT pop AS st FROM deviations UNION ALL SELECT a FROM quartiles WHERE false);
+----
+2.0
+
+query I
+SELECT finalize(st) FROM (SELECT a AS st FROM quartiles UNION ALL SELECT pop FROM deviations WHERE false);
+----
+1
+
+query R
+SELECT finalize(st)
+FROM (SELECT pop AS st FROM deviations UNION ALL SELECT a FROM (VALUES (1)) v(o) LEFT JOIN quartiles ON false) ORDER BY ALL;
+----
+2.0
+NULL
+
+query R
+SELECT finalize(st) FROM (SELECT pop AS st FROM deviations EXCEPT SELECT a FROM quartiles WHERE false);
+----
+2.0
+
+query R
+SELECT finalize(st) FROM (SELECT pop AS st FROM deviations UNION ALL BY NAME SELECT a AS st FROM quartiles WHERE false);
+----
+2.0
+
+query R
+SELECT finalize(l[1]) FROM (SELECT [pop] AS l FROM deviations UNION ALL SELECT [a] FROM quartiles WHERE false);
+----
+2.0
+
+query R
+SELECT finalize(s.v) FROM (SELECT {'v': pop} AS s FROM deviations UNION ALL SELECT {'v': a} FROM quartiles WHERE false);
+----
+2.0
+
+query R
+SELECT finalize(st)
+FROM (SELECT pop AS st FROM deviations UNION ALL SELECT a FROM quartiles WHERE false UNION ALL SELECT samp FROM deviations WHERE false);
+----
+2.0
+
+# the left side is the one without rows: the states of the right side are not states of its type
+statement error
+SELECT finalize(st) FROM (SELECT pop AS st FROM deviations WHERE false UNION ALL SELECT a FROM quartiles);
+----
+Unimplemented type for cast (AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.25::DOUBLE)> -> AGGREGATE_STATE<stddev_pop(DOUBLE)>)
+
+statement error
+SELECT finalize(st) FROM (SELECT a AS st FROM quartiles WHERE false UNION ALL SELECT pop FROM deviations);
+----
+Unimplemented type for cast (AGGREGATE_STATE<stddev_pop(DOUBLE)> -> AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.25::DOUBLE)>)
+
+statement error
+SELECT finalize(st) FROM (SELECT pop AS st FROM deviations WHERE false UNION ALL SELECT samp FROM deviations);
+----
+Unimplemented type for cast (AGGREGATE_STATE<stddev_samp(DOUBLE)> -> AGGREGATE_STATE<stddev_pop(DOUBLE)>)
+
+# Protection: a state and a plain value still take the type whose layout scores higher, on either side
+query T
+SELECT typeof(st) FROM (SELECT pop AS st FROM deviations WHERE false UNION ALL SELECT [1::BIGINT]);
+----
+BIGINT[]
+
+query T
+SELECT typeof(st) FROM (SELECT [1::BIGINT] AS st UNION ALL SELECT pop FROM deviations WHERE false);
+----
+BIGINT[]
+
 statement error
 SELECT finalize(st) FROM (SELECT a AS st FROM quartiles UNION ALL SELECT b FROM quartiles);
 ----
