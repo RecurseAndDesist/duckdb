@@ -751,6 +751,10 @@ static LogicalTypeComparisonResult RequiresCast(const LogicalType &source_type, 
 //! type that still contains ANY - ANY has no physical representation, so building such a vector throws. This happens
 //! e.g. when an ARRAY argument fills a LIST(ANY) parameter (the file list of the multi-file readers).
 static LogicalType ResolveAnyInParameterType(const LogicalType &target, const LogicalType &source) {
+	if (!TypeVisitor::Contains(target, LogicalTypeId::ANY)) {
+		// nothing to substitute: the target is the type to cast to, with its alias and extension info
+		return target;
+	}
 	if (target.id() == LogicalTypeId::ANY) {
 		return source;
 	}

@@ -300,3 +300,35 @@ TEST_CASE("A nested ARRAY of a fixed size fills a parameter of any size without 
 	        array_of_triples.type());
 	REQUIRE(FunctionBinder::CastToParameterType(context, triple, any_size).type() == triple.type());
 }
+
+// A LIST parameter that has an alias and extension info is the type a constant argument is cast to. The state of a
+// quantile is such a LIST, and so is the state of the same quantile bound with another fraction. A state type has no
+// name in SQL and no function in the tree declares one as a parameter, so no SQL statement reaches
+// CastToParameterType with it.
+TEST_CASE("A constant argument is cast to a LIST parameter with its alias and extension info",
+          "[api][function_binding]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &context = *con.context;
+
+	auto states = con.Query("SELECT quantile_disc(i, 0.25::DOUBLE) EXPORT_STATE, "
+	                        "quantile_disc(i, 0.75::DOUBLE) EXPORT_STATE FROM range(8) t(i)");
+	REQUIRE_NO_FAIL(*states);
+	auto first_quartile = states->Collection().GetValue(0, 0);
+	auto third_quartile = states->Collection().GetValue(1, 0);
+	auto &parameter_type = first_quartile.type();
+	REQUIRE(parameter_type.IsAggregateState());
+	REQUIRE(parameter_type.id() == LogicalTypeId::LIST);
+	REQUIRE(third_quartile.type() != parameter_type);
+	REQUIRE(ListType::GetChildType(third_quartile.type()) == ListType::GetChildType(parameter_type));
+
+	// a state of the parameter's type is taken as it is
+	REQUIRE(FunctionBinder::CastToParameterType(context, first_quartile, parameter_type).type() == parameter_type);
+	// a state of the other quantile has no cast to it, and its NULL stays NULL
+	REQUIRE_THROWS(FunctionBinder::CastToParameterType(context, third_quartile, parameter_type));
+	REQUIRE(FunctionBinder::CastToParameterType(context, Value(third_quartile.type()), parameter_type).type() ==
+	        parameter_type);
+	// a value of the layout is cast to the state type
+	auto layout = Value::LIST(LogicalType::BIGINT, {Value::BIGINT(1)});
+	REQUIRE(FunctionBinder::CastToParameterType(context, layout, parameter_type).type() == parameter_type);
+}
