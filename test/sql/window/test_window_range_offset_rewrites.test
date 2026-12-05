@@ -1,0 +1,69 @@
+# name: test/sql/window/test_window_range_offset_rewrites.test
+# description: The optimizer rewrites the offset of a RANGE frame apart from the ordering key, not as one endpoint
+# group: [window]
+
+statement ok
+SET threads=1
+
+statement ok
+CREATE TABLE range_apart AS SELECT i::INTEGER AS id, ((i * 7) % 10)::BIGINT AS k, (i % 3)::INTEGER AS x FROM range(1, 13) r(i)
+
+statement ok
+CREATE SEQUENCE apart_seq START 1
+
+statement ok
+SET debug_verify_serializer=false;
+
+# The offset overflows. The endpoint, the key plus the offset, does not once its constants are merged: -10 + (c + MAX)
+# is (MAX - 10) + c. The window holds the offset apart from the key, the rules do not merge the two, and the offset is
+# evaluated as it is written
+statement error
+SELECT count(*) OVER (ORDER BY -10::BIGINT RANGE BETWEEN UNBOUNDED PRECEDING AND (nextval('apart_seq') + 9223372036854775807::BIGINT) FOLLOWING) FROM range(1)
+----
+Overflow in addition of INT64
+
+# as it is outside a frame
+statement error
+SELECT nextval('apart_seq') + 9223372036854775807::BIGINT
+----
+Overflow in addition of INT64
+
+# The endpoint takes the key before the offset, and a key that is a constant NULL skips the offset: x holds no value
+# above 100, which the statistics decide. The rules do not move a constant offset in front of the key, so an offset
+# that raises is not evaluated there
+query I
+SELECT DISTINCT count(*) OVER (ORDER BY CASE WHEN x > 100 THEN k END RANGE BETWEEN CURRENT ROW AND 9223372036854775807 + 1 FOLLOWING) FROM range_apart
+----
+12
+
+# a key that is not NULL evaluates it
+statement error
+SELECT count(*) OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND 9223372036854775807 + 1 FOLLOWING) FROM range_apart
+----
+Overflow in addition of INT64
+
+# A plan that is written for a reader before v2.1.0 holds the endpoints in place of the offsets. The serializer
+# verification writes and reads the plan before the rules run, so they rewrite each endpoint as one expression there
+statement ok
+SET storage_compatibility_version='v2.0.0';
+
+statement ok
+SET debug_verify_serializer=true;
+
+statement ok
+CREATE OR REPLACE SEQUENCE apart_seq START 1
+
+query I
+SELECT count(*) OVER (ORDER BY -10::BIGINT RANGE BETWEEN UNBOUNDED PRECEDING AND (nextval('apart_seq') + 9223372036854775807::BIGINT) FOLLOWING) FROM range(1)
+----
+1
+
+statement error
+SELECT count(*) OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND 9223372036854775807 + 1 FOLLOWING) FROM range_apart
+----
+Overflow in addition of INT64
+
+statement error
+SELECT DISTINCT count(*) OVER (ORDER BY CASE WHEN x > 100 THEN k END RANGE BETWEEN CURRENT ROW AND 9223372036854775807 + 1 FOLLOWING) FROM range_apart
+----
+Overflow in addition of INT64

@@ -1,0 +1,391 @@
+# name: test/sql/sql_export/range_null_key.test
+# description: The offset of a RANGE frame over a NULL ordering key is dead and does not run
+# group: [sql_export]
+
+require skip_reload
+
+# the calls of a sequence are counted
+statement ok
+SET threads=1
+
+statement ok
+CREATE TABLE range_null AS SELECT i::INTEGER AS id, (i % 3)::INTEGER AS x, (i * 10)::BIGINT AS y FROM range(1, 4) r(i)
+
+foreach serializer false true
+
+statement ok
+SET debug_verify_serializer={serializer};
+
+# A NULL operand folds the frame endpoint when it is bound: NULL - offset is NULL whatever the offset is. The frame
+# does not use the offset, so the window does not hold it: a scalar subquery of two rows is not planned and does not
+# raise
+foreach key NULL::INTEGER NULL NULL::INTEGER+1 NULL::BIGINT
+
+query I
+SELECT count(*) OVER (ORDER BY {key} RANGE BETWEEN (SELECT i FROM range(2) r(i)) PRECEDING AND CURRENT ROW) FROM range(3)
+----
+3
+3
+3
+
+query I
+SELECT count(*) OVER (ORDER BY {key} DESC RANGE BETWEEN UNBOUNDED PRECEDING AND (SELECT i FROM range(2) r(i)) FOLLOWING) FROM range(3)
+----
+3
+3
+3
+
+# a subquery that fails
+query I
+SELECT count(*) OVER (ORDER BY {key} RANGE BETWEEN (SELECT 'x'::INTEGER) PRECEDING AND CURRENT ROW) FROM range(3)
+----
+3
+3
+3
+
+# a volatile subquery is not called, and neither is a volatile offset
+statement ok
+CREATE OR REPLACE SEQUENCE null_seq START 1
+
+query I
+SELECT count(*) OVER (ORDER BY {key} RANGE BETWEEN (SELECT nextval('null_seq')) PRECEDING AND nextval('null_seq') FOLLOWING) FROM range(3)
+----
+3
+3
+3
+
+query I
+SELECT nextval('null_seq')
+----
+1
+
+# a column offset, next to an offset that is NULL itself
+query II
+SELECT id, count(*) OVER (ORDER BY {key} RANGE BETWEEN x PRECEDING AND NULL::BIGINT FOLLOWING) FROM range_null ORDER BY id
+----
+1	3
+2	3
+3	3
+
+# a parameter
+statement ok
+PREPARE range_null_parameter AS SELECT count(*) OVER (ORDER BY {key} RANGE BETWEEN ? PRECEDING AND CURRENT ROW) FROM range(3)
+
+query I
+EXECUTE range_null_parameter(1)
+----
+3
+3
+3
+
+statement ok
+DEALLOCATE range_null_parameter
+
+endloop
+
+# The window holds the endpoints in place of the offsets, so the column of the offset is not read
+statement ok
+SET explain_output='optimized_only';
+
+query II
+EXPLAIN SELECT id, count(*) OVER (ORDER BY NULL::INTEGER RANGE BETWEEN y PRECEDING AND CURRENT ROW) FROM range_null
+----
+logical_opt	<!REGEX>:.*y PRECEDING.*
+
+statement ok
+RESET explain_output;
+
+# The frame is exported with a NULL offset in place of each NULL endpoint: that is the endpoint a NULL offset binds
+# to, so the text binds to the frame the window holds. The offset that was written is not in the text
+query TT
+EXPLAIN (SQL) SELECT id, count(*) OVER (ORDER BY NULL::INTEGER RANGE BETWEEN x PRECEDING AND CURRENT ROW) FROM range_null
+----
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS INTEGER\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS INTEGER\) PRECEDING AND CURRENT ROW.*
+
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::INTEGER RANGE BETWEEN (SELECT 1) PRECEDING AND CURRENT ROW) FROM range(3)
+----
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS INTEGER\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS INTEGER\) PRECEDING AND CURRENT ROW.*
+
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::INTEGER RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
+----
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS INTEGER\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS INTEGER\) PRECEDING AND CURRENT ROW.*
+
+# The NULL offset has a type that the ordering key of the lowered frame takes an offset in: the frame type for a
+# number, INTEGER for a DATE, INTERVAL for a TIMESTAMP and an INTERVAL
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::BIGINT DESC RANGE BETWEEN 1.5::DOUBLE PRECEDING AND x FOLLOWING) FROM range_null
+----
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS DOUBLE\) DESC NULLS LAST RANGE BETWEEN CAST\(NULL AS DOUBLE\) PRECEDING AND CAST\(NULL AS DOUBLE\) FOLLOWING.*
+
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::HUGEINT RANGE BETWEEN 1::DECIMAL(18,2) PRECEDING AND CURRENT ROW) FROM range_null
+----
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS DECIMAL\(41, 2\)\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS DOUBLE\) PRECEDING AND CURRENT ROW.*
+
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::DATE RANGE BETWEEN x PRECEDING AND CURRENT ROW) FROM range_null
+----
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS DATE\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS INTEGER\) PRECEDING AND CURRENT ROW.*
+
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::DATE RANGE BETWEEN to_days(x) PRECEDING AND INTERVAL 1 DAY FOLLOWING) FROM range_null
+----
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS TIMESTAMP_US\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS INTERVAL\) PRECEDING AND CAST\(NULL AS INTERVAL\) FOLLOWING.*
+
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::TIMESTAMP_NS RANGE BETWEEN to_days(x) PRECEDING AND CURRENT ROW) FROM range_null
+----
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS TIMESTAMP_NS\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS INTERVAL\) PRECEDING AND CURRENT ROW.*
+
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::INTERVAL RANGE BETWEEN to_days(x) PRECEDING AND CURRENT ROW) FROM range_null
+----
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS INTERVAL\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS INTERVAL\) PRECEDING AND CURRENT ROW.*
+
+# without the expression rewriter the endpoint is the cast of the NULL that the binder folded
+statement ok
+SET disabled_optimizers='expression_rewriter';
+
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::INTEGER RANGE BETWEEN x PRECEDING AND 1::BIGINT FOLLOWING) FROM range_null
+----
+sql	<REGEX>:.*RANGE BETWEEN CAST\(NULL AS BIGINT\) PRECEDING AND CAST\(NULL AS BIGINT\) FOLLOWING.*
+
+statement ok
+RESET disabled_optimizers;
+
+# the exported statements return the rows of the statements
+statement ok
+SET debug_verify_statement='explain_sql_strict';
+
+query II
+SELECT id, count(*) OVER (ORDER BY NULL::INTEGER RANGE BETWEEN x PRECEDING AND CURRENT ROW) FROM range_null ORDER BY id
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT id, count(*) OVER (ORDER BY NULL::BIGINT DESC RANGE BETWEEN 1.5::DOUBLE PRECEDING AND x FOLLOWING) FROM range_null ORDER BY id
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT id, count(*) OVER (ORDER BY NULL::HUGEINT RANGE BETWEEN 1::DECIMAL(18,2) PRECEDING AND CURRENT ROW) FROM range_null ORDER BY id
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT id, count(*) OVER (ORDER BY NULL::DATE RANGE BETWEEN x PRECEDING AND CURRENT ROW) FROM range_null ORDER BY id
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT id, count(*) OVER (ORDER BY NULL::DATE RANGE BETWEEN to_days(x) PRECEDING AND INTERVAL 1 DAY FOLLOWING) FROM range_null ORDER BY id
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT id, count(*) OVER (ORDER BY NULL::TIMESTAMP_NS RANGE BETWEEN to_days(x) PRECEDING AND CURRENT ROW) FROM range_null ORDER BY id
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT id, count(*) OVER (ORDER BY NULL::INTERVAL RANGE BETWEEN to_days(x) PRECEDING AND CURRENT ROW) FROM range_null ORDER BY id
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT id, count(*) OVER (ORDER BY NULL::TIME RANGE BETWEEN to_days(x) PRECEDING AND CURRENT ROW) FROM range_null ORDER BY id
+----
+1	3
+2	3
+3	3
+
+statement ok
+SET debug_verify_statement='none';
+
+# An endpoint that is not NULL does not stand for an offset, and a frame that holds one is not exported: a literal key
+# that its two endpoints take in two types, whose endpoints fold to 6 and 8, and a NULL endpoint next to another
+statement error
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY 7 RANGE BETWEEN 1::INTEGER PRECEDING AND 1::TINYINT FOLLOWING) FROM range_null
+----
+The RANGE endpoint does not retain its SQL offset and ordering operand
+
+statement error
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY 7 RANGE BETWEEN y::UHUGEINT PRECEDING AND NULL::UHUGEINT FOLLOWING) FROM range_null
+----
+The RANGE endpoint does not retain its SQL offset and ordering operand
+
+statement error
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY 7 RANGE BETWEEN NULL::UHUGEINT PRECEDING AND y::UHUGEINT FOLLOWING) FROM range_null
+----
+The RANGE endpoint does not retain its SQL offset and ordering operand
+
+# The NULL offset of a lowered DECIMAL frame is written as a DOUBLE. The difference of two DECIMALs has one digit more
+# than they have, and whether a session has that digit is its max_decimal_width: a DECIMAL offset over a key of the
+# frame type binds in one session and fails in another. A DOUBLE offset binds over a DECIMAL key of every width, so
+# the text does not depend on the limit of the session that exports it. 38 is the widest fixed-size DECIMAL, where
+# the frame keeps the width of the key, and a smaller setting is that limit as well
+foreach width 40 39 38 20
+
+statement ok
+SET max_decimal_width={width};
+
+query I
+SELECT count(*) OVER (ORDER BY NULL::DECIMAL(38,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
+----
+3
+3
+3
+
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::DECIMAL(38,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
+----
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS DECIMAL\(3[89], 0\)\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS DOUBLE\) PRECEDING AND CURRENT ROW.*
+
+statement ok
+SET debug_verify_statement='explain_sql_strict';
+
+query I
+SELECT count(*) OVER (ORDER BY NULL::DECIMAL(38,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
+----
+3
+3
+3
+
+query I
+SELECT count(*) OVER (ORDER BY CASE WHEN FALSE THEN i::DECIMAL(38,0) END RANGE BETWEEN i PRECEDING AND CURRENT ROW) FROM range(3) r(i)
+----
+3
+3
+3
+
+query I
+SELECT count(*) OVER (ORDER BY NULL::DECIMAL(37,0) RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING) FROM range(3)
+----
+3
+3
+3
+
+statement ok
+SET debug_verify_statement='none';
+
+endloop
+
+# the frame of a DECIMAL(38,0) key is a DECIMAL(39,0) where the session has that digit, and a DECIMAL(38,0) where the
+# limit is the widest fixed-size DECIMAL
+statement ok
+SET max_decimal_width=39;
+
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::DECIMAL(38,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
+----
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS DECIMAL\(39, 0\)\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS DOUBLE\) PRECEDING AND CURRENT ROW.*
+
+# The text of that frame binds at the limit it was written under, which the DECIMAL offset main's rule would write
+# does not: DECIMAL(39,0) minus DECIMAL(39,0) needs a DECIMAL of 40 digits
+query I
+SELECT count(*) OVER (ORDER BY CAST(NULL AS DECIMAL(39, 0)) ASC NULLS LAST RANGE BETWEEN CAST(NULL AS DOUBLE) PRECEDING AND CURRENT ROW) FROM range(3)
+----
+3
+3
+3
+
+statement error
+SELECT count(*) OVER (ORDER BY CAST(NULL AS DECIMAL(39, 0)) ASC NULLS LAST RANGE BETWEEN CAST(NULL AS DECIMAL(39, 0)) PRECEDING AND CURRENT ROW) FROM range(3)
+----
+Addition needs a DECIMAL of 40 digits
+
+statement ok
+SET max_decimal_width=38;
+
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::DECIMAL(38,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
+----
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS DECIMAL\(38, 0\)\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS DOUBLE\) PRECEDING AND CURRENT ROW.*
+
+# A session cannot name a type that is wider than its limit, in a frame or anywhere else: the text of a plan that
+# holds a DECIMAL(39,0) does not bind under a limit of 38
+statement error
+SELECT count(*) OVER (ORDER BY CAST(NULL AS DECIMAL(39, 0)) ASC NULLS LAST RANGE BETWEEN CAST(NULL AS DOUBLE) PRECEDING AND CURRENT ROW) FROM range(3)
+----
+DECIMAL type width 39 exceeds the maximum DECIMAL width of 38
+
+statement ok
+RESET max_decimal_width;
+
+# A key that is the NULL column of a subquery is bound as any other key and no rule folds it: its offset runs.
+# range_folded_key.test holds the keys that the expression rewriter folds
+statement error
+SELECT count(*) OVER (ORDER BY n RANGE BETWEEN (SELECT i FROM range(2) r(i)) PRECEDING AND CURRENT ROW) FROM (SELECT NULL::INTEGER AS n FROM range(3))
+----
+More than one row returned by a subquery used as an expression
+
+# A NULL offset folds its endpoint as well. The window holds it as the NULL constant it is, and the frame is exported
+foreach mode none explain_sql_strict
+
+statement ok
+SET debug_verify_statement='{mode}';
+
+query II
+SELECT id, count(*) OVER (ORDER BY x RANGE BETWEEN NULL::BIGINT PRECEDING AND 1 FOLLOWING) FROM range_null ORDER BY id
+----
+1	2
+2	1
+3	2
+
+query II
+SELECT id, count(*) OVER (ORDER BY x RANGE BETWEEN CASE WHEN false THEN 1 END PRECEDING AND 1 FOLLOWING) FROM range_null ORDER BY id
+----
+1	2
+2	1
+3	2
+
+query II
+SELECT id, count(*) OVER (ORDER BY y DESC RANGE BETWEEN 10 PRECEDING AND NULL::INTEGER + 1 FOLLOWING) FROM range_null ORDER BY id
+----
+1	2
+2	2
+3	1
+
+# over a NULL key too
+query II
+SELECT id, count(*) OVER (ORDER BY NULL::INTEGER RANGE BETWEEN NULL::BIGINT PRECEDING AND NULL::INTEGER FOLLOWING) FROM range_null ORDER BY id
+----
+1	3
+2	3
+3	3
+
+endloop
+
+statement ok
+SET debug_verify_statement='none';
+
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY x RANGE BETWEEN CASE WHEN false THEN 1 END PRECEDING AND 1 FOLLOWING) FROM range_null
+----
+sql	<REGEX>:.*ORDER BY r0\.column1 ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS INTEGER\) PRECEDING AND CAST\(1 AS INTEGER\) FOLLOWING.*
+
+# over a NULL key the window holds the NULL offsets as they were written: nothing is left to fold, and the frame is
+# not lowered
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::INTEGER RANGE BETWEEN NULL::BIGINT PRECEDING AND NULL::INTEGER FOLLOWING) FROM range_null
+----
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS INTEGER\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS BIGINT\) PRECEDING AND CAST\(NULL AS INTEGER\) FOLLOWING.*
+
+endloop

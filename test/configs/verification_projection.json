@@ -18,7 +18,8 @@
     {
       "reason": "TopNWindowElimination::TraverseProjectionBindings rejects extra projections.",
       "paths": [
-        "test/sql/copy/partitioned/partitioned_window.test"
+        "test/sql/copy/partitioned/partitioned_window.test",
+        "test/sql/window/test_window_range_frame_cast_rules.test"
       ]
     },
     {

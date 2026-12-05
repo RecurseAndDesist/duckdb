@@ -1041,19 +1041,37 @@ EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY 5::DOUBLE RANGE BETWEEN 0 PRECEDING
 ----
 sql	<REGEX>:.*RANGE BETWEEN CAST\(0\.0 AS DOUBLE\) PRECEDING AND CURRENT ROW.*
 
+# the window holds the offset, so an endpoint that folds to the ordering key keeps the offset it was written with
 query TT
 EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY 1e300::DOUBLE RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range_edge
 ----
-sql	<REGEX>:.*RANGE BETWEEN CAST\(0\.0 AS DOUBLE\) PRECEDING AND CURRENT ROW.*
+sql	<REGEX>:.*RANGE BETWEEN CAST\(1\.0 AS DOUBLE\) PRECEDING AND CURRENT ROW.*
 
-# an endpoint that is neither the recorded call nor the ordering key is refused: a constant key with a non-zero offset
-# folded into it, and a zero offset that is not numeric
-statement error
+# and so does an endpoint that folds over a constant key, or whose zero offset is not numeric
+query TT
 EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY 5::INTEGER RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range_edge
 ----
-The RANGE endpoint does not retain its SQL offset and ordering operand
+sql	<REGEX>:.*ORDER BY CAST\(5 AS INTEGER\) ASC NULLS LAST RANGE BETWEEN CAST\(1 AS INTEGER\) PRECEDING AND CURRENT ROW.*
 
-statement error
-EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY TIMESTAMP '2020-01-01' RANGE BETWEEN INTERVAL 0 DAY PRECEDING AND CURRENT ROW) FROM range_edge
+foreach mode none explain_sql_strict
+
+statement ok
+SET debug_verify_statement='{mode}';
+
+query I
+SELECT count(*) OVER (ORDER BY 5::INTEGER RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range_edge
 ----
-The RANGE endpoint does not retain its SQL offset and ordering operand
+4
+4
+4
+4
+
+query I
+SELECT count(*) OVER (ORDER BY TIMESTAMP '2020-01-01' RANGE BETWEEN INTERVAL 0 DAY PRECEDING AND CURRENT ROW) FROM range_edge
+----
+4
+4
+4
+4
+
+endloop
