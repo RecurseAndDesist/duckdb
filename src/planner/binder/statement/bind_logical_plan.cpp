@@ -17,13 +17,18 @@ TableIndex GetMaxTableIndex(LogicalOperator &op) {
 	return result;
 }
 
+LogicalPlanStatement::LogicalPlanStatement(unique_ptr<LogicalOperator> plan_p, const Binder &planner)
+    : SQLStatement(StatementType::LOGICAL_PLAN_STATEMENT), plan(std::move(plan_p)),
+      optimizers(planner.GetQueryOptimizers()) {
+}
+
 BoundStatement Binder::Bind(LogicalPlanStatement &stmt) {
 	if (parent) {
 		throw InternalException("LogicalPlanStatement should be bound in root binder");
 	}
-	// nothing is known about the planner of the plan, which may depend on any optimizer. This refuses what was
-	// disabled on this binder, so it comes before the plan is taken out of the statement
-	UseEveryOptimizer();
+	// the plan is optimized with the optimizers of the query that planned it. This can refuse what was disabled
+	// on this binder, so it comes before the plan is taken out of the statement
+	AdoptQueryOptimizers(stmt.optimizers);
 
 	BoundStatement result;
 	result.types = stmt.plan->types;

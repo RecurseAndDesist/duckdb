@@ -819,3 +819,228 @@ TEST_CASE("No optimizer is disabled for a plan statement whose planner is not kn
 	}
 	con.Rollback();
 }
+
+TEST_CASE("The optimizers of a query travel with a plan that is handed to another planner", "[optimizer]") {
+	DBConfig db_config;
+	RegisterDisablingExtensions(db_config);
+	DuckDB db(nullptr, &db_config);
+	Connection con(db);
+	CreateTables(con);
+	auto &context = *con.context;
+	auto &config = DBConfig::GetConfig(context);
+
+	// how a plan leaves the Planner that planned it
+	struct HandOn {
+		//! Disabled on the binder of the Planner before the statement is planned
+		set<OptimizerType> disabled;
+		//! Whether the owner of the Planner runs an Optimizer of its own on the plan
+		bool optimize;
+		//! Whether the statement carries the optimizers of the query
+		bool with_optimizers;
+	};
+	auto planned = [&](const string &query, const HandOn &hand_on) {
+		Parser parser(context);
+		parser.ParseQuery(query);
+		Planner planner(context);
+		for (auto type : hand_on.disabled) {
+			planner.binder->DisableOptimizer(type);
+		}
+		planner.CreatePlan(std::move(parser.statements[0]));
+		if (hand_on.optimize) {
+			Optimizer optimizer(*planner.binder, context);
+			planner.plan = optimizer.Optimize(std::move(planner.plan));
+		}
+		planner.plan->ResolveOperatorTypes();
+		if (!hand_on.with_optimizers) {
+			return make_uniq<LogicalPlanStatement>(std::move(planner.plan));
+		}
+		// the statement reads the optimizers from the binder, now that the plan leaves its planner
+		return make_uniq<LogicalPlanStatement>(std::move(planner.plan), *planner.binder);
+	};
+	// the plan reaches another planner as a statement, whose extension hooks may disable optimizers for it. The
+	// setting holds from the first planner on
+	auto run = [&](const string &query, const HandOn &hand_on, DisableAt at = DisableAt::NEVER,
+	               set<OptimizerType> types = {}, set<OptimizerType> setting = {}) {
+		config.SetDisabledOptimizers(std::move(setting));
+		con.BeginTransaction();
+		auto statement = planned(query, hand_on);
+		request.at = at;
+		request.types = std::move(types);
+		optimized_plans.clear();
+		auto result = con.Query(std::move(statement));
+		request = DisableRequest();
+		con.Rollback();
+		config.SetDisabledOptimizers({});
+		return result->HasError() ? "ERROR: " + result->GetError() : result->ToString();
+	};
+	// the plan that the Optimizer of the second planner produces for the statement
+	auto run_plan = [&](const string &query, const HandOn &hand_on, DisableAt at = DisableAt::NEVER,
+	                    set<OptimizerType> types = {}, set<OptimizerType> setting = {}) {
+		auto rows = run(query, hand_on, at, std::move(types), std::move(setting));
+		REQUIRE(rows.find("ERROR") == string::npos);
+		REQUIRE(optimized_plans.size() == 1);
+		return optimized_plans.back();
+	};
+	const set<OptimizerType> rewrite {OptimizerType::DISTINCT_AGGREGATE_REWRITE};
+	const auto hook_positions = {DisableAt::PRE_BIND, DisableAt::POST_BIND, DisableAt::PRE_OPTIMIZE};
+
+	// what was disabled for the plan is disabled for the planner that binds it: the plan is that of the setting,
+	// whether the first planner has optimized the plan or not
+	auto rows = run(DISTINCT_COUNTS, {{}, false, true});
+	REQUIRE(rows.find("ERROR") == string::npos);
+	for (auto optimize : {false, true}) {
+		auto plain_plan = run_plan(DISTINCT_COUNTS, {{}, optimize, true});
+		auto setting_plan = run_plan(DISTINCT_COUNTS, {{}, optimize, true}, DisableAt::NEVER, {}, rewrite);
+		REQUIRE(setting_plan != plain_plan);
+		REQUIRE(run_plan(DISTINCT_COUNTS, {rewrite, optimize, true}) == setting_plan);
+		REQUIRE(run(DISTINCT_COUNTS, {rewrite, optimize, true}) == rows);
+		// a statement that does not carry the optimizers has the plan of an unknown planner: what was disabled for
+		// it is lost, and the settings alone decide how it is optimized
+		REQUIRE(run_plan(DISTINCT_COUNTS, {rewrite, optimize, false}) != setting_plan);
+		REQUIRE(run_plan(DISTINCT_COUNTS, {rewrite, optimize, false}, DisableAt::NEVER, {}, rewrite) == setting_plan);
+		if (!optimize) {
+			REQUIRE(run_plan(DISTINCT_COUNTS, {rewrite, optimize, false}) == plain_plan);
+		}
+	}
+
+	// the planner that binds the plan can disable what the plan does not depend on, with the result of the setting
+	const string right_join = "SELECT t.a, u.b FROM u RIGHT JOIN t ON t.a = u.a ORDER BY ALL";
+	const set<OptimizerType> harmless {OptimizerType::COMPRESSED_MATERIALIZATION, OptimizerType::JOIN_ORDER};
+	auto right_join_rows = run(right_join, {{}, false, true}, DisableAt::NEVER, {}, harmless);
+	REQUIRE(right_join_rows.find("ERROR") == string::npos);
+	auto setting_plan = run_plan(DISTINCT_COUNTS, {{}, false, true}, DisableAt::NEVER, {}, rewrite);
+	for (auto at : hook_positions) {
+		REQUIRE(run(right_join, {{}, false, true}, at, harmless) == right_join_rows);
+		REQUIRE(run_plan(DISTINCT_COUNTS, {{}, false, true}, at, rewrite) == setting_plan);
+		// the RIGHT join was swapped when the plan was bound
+		REQUIRE(run(right_join, {{}, false, true}, at, {OptimizerType::BUILD_SIDE_PROBE_SIDE}).find(REFUSED) !=
+		        string::npos);
+		// the statement holds the optimizers as they are when the plan leaves its planner: the Optimizer of the
+		// first planner has asked about every pass by then, so nothing can be disabled for a plan that it has
+		// optimized
+		REQUIRE(run(right_join, {{}, true, true}, at, harmless).find(REFUSED) != string::npos);
+		REQUIRE(run(DISTINCT_COUNTS, {{}, true, true}, at, rewrite).find(REFUSED) != string::npos);
+		// the lateral unnest was planned over its left rows, with the filter pushdown enabled
+		REQUIRE(run(GUARDED_UNNEST, {{}, false, true}, at, {OptimizerType::FILTER_PUSHDOWN}).find(REFUSED) !=
+		        string::npos);
+		// the error for a statement without the optimizers of its query names what is missing
+		REQUIRE(run(right_join, {{}, false, false}, at, harmless).find("does not carry the optimizers") !=
+		        string::npos);
+	}
+	auto guarded_rows = run(GUARDED_UNNEST, {{}, false, true}, DisableAt::PRE_BIND, harmless);
+	REQUIRE(guarded_rows.find("ERROR") == string::npos);
+	REQUIRE(guarded_rows == run(GUARDED_UNNEST, {{}, false, true}));
+	REQUIRE(guarded_rows == run(GUARDED_UNNEST, {{}, false, false}));
+
+	// the same for the owner of the second Planner
+	con.BeginTransaction();
+	{
+		Planner planner(context);
+		planner.binder->DisableOptimizer(OptimizerType::FILTER_PUSHDOWN);
+		REQUIRE_THROWS_MATCHES(planner.CreatePlan(planned(GUARDED_UNNEST, {{}, false, true})), std::exception,
+		                       Refused());
+	}
+	{
+		Planner planner(context);
+		planner.binder->DisableOptimizer(OptimizerType::JOIN_ORDER);
+		planner.CreatePlan(planned(GUARDED_UNNEST, {rewrite, false, true}));
+		REQUIRE(planner.binder->OptimizerDisabled(OptimizerType::JOIN_ORDER));
+		REQUIRE(planner.binder->OptimizerDisabled(OptimizerType::DISTINCT_AGGREGATE_REWRITE));
+		REQUIRE_THROWS_MATCHES(planner.binder->DisableOptimizer(OptimizerType::FILTER_PUSHDOWN), std::exception,
+		                       Refused());
+	}
+	// a statement that is refused keeps its plan
+	{
+		auto binder = Binder::CreateBinder(context);
+		binder->DisableOptimizer(OptimizerType::FILTER_PUSHDOWN);
+		auto plan_statement = planned(GUARDED_UNNEST, {{}, false, true});
+		SQLStatement &statement = *plan_statement;
+		REQUIRE_THROWS_MATCHES(binder->Bind(statement), std::exception, Refused());
+		REQUIRE(plan_statement->plan);
+	}
+	con.Rollback();
+}
+
+TEST_CASE("A binder that adopts the optimizers of a query continues that query", "[optimizer]") {
+	DBConfig db_config;
+	RegisterDisablingExtensions(db_config);
+	DuckDB db(nullptr, &db_config);
+	Connection con(db);
+	CreateTables(con);
+	auto &context = *con.context;
+	const auto pushdown = OptimizerType::FILTER_PUSHDOWN;
+	const auto rewrite = OptimizerType::DISTINCT_AGGREGATE_REWRITE;
+
+	con.BeginTransaction();
+	// the lateral unnest is planned over its left rows, with the filter pushdown enabled and the rewrite disabled
+	Parser parser(context);
+	parser.ParseQuery(GUARDED_UNNEST);
+	Planner planner(context);
+	planner.binder->DisableOptimizer(rewrite);
+	planner.CreatePlan(std::move(parser.statements[0]));
+	auto &planned = planner.binder->GetQueryOptimizers();
+	REQUIRE(planned.used[static_cast<idx_t>(pushdown)]);
+	REQUIRE(planned.disabled[static_cast<idx_t>(rewrite)]);
+
+	// a binder that did not plan the plan knows what the plan depends on once it has adopted the optimizers. Both
+	// sets are unions: it keeps what it has disabled and what it was told itself
+	{
+		auto binder = Binder::CreateBinder(context);
+		binder->DisableOptimizer(OptimizerType::JOIN_ORDER);
+		REQUIRE(!binder->OptimizerDisabled(OptimizerType::TOP_N));
+		REQUIRE(!planned.used[static_cast<idx_t>(OptimizerType::TOP_N)]);
+		binder->AdoptQueryOptimizers(*planner.binder);
+		REQUIRE(binder->OptimizerDisabled(rewrite));
+		REQUIRE(binder->OptimizerDisabled(OptimizerType::JOIN_ORDER));
+		REQUIRE(!binder->OptimizerDisabled(pushdown));
+		REQUIRE_THROWS_MATCHES(binder->DisableOptimizer(pushdown), std::exception, Refused());
+		REQUIRE_THROWS_MATCHES(binder->DisableOptimizer(OptimizerType::TOP_N), std::exception, Refused());
+		binder->DisableOptimizer(OptimizerType::COMPRESSED_MATERIALIZATION);
+		// it has a copy: the binder that planned does not see what the other one disables
+		REQUIRE(!planned.disabled[static_cast<idx_t>(OptimizerType::JOIN_ORDER)]);
+	}
+	// what the binder has disabled must not be what the plan depends on ...
+	{
+		auto binder = Binder::CreateBinder(context);
+		binder->DisableOptimizer(pushdown);
+		REQUIRE_THROWS_MATCHES(binder->AdoptQueryOptimizers(*planner.binder), std::exception, Refused());
+		// a refused call changes nothing
+		REQUIRE(!binder->OptimizerDisabled(rewrite));
+	}
+	// ... and what was disabled for the plan must not be what the binder was told is enabled
+	{
+		auto binder = Binder::CreateBinder(context);
+		REQUIRE(!binder->OptimizerDisabled(rewrite));
+		REQUIRE_THROWS_MATCHES(binder->AdoptQueryOptimizers(*planner.binder), std::exception, Refused());
+		binder->DisableOptimizer(pushdown);
+	}
+	// the record is read when it is adopted: what the first binder is asked afterwards is not seen
+	{
+		auto binder = Binder::CreateBinder(context);
+		binder->AdoptQueryOptimizers(*planner.binder);
+		REQUIRE(!planner.binder->OptimizerDisabled(OptimizerType::LIMIT_PUSHDOWN));
+		binder->DisableOptimizer(OptimizerType::LIMIT_PUSHDOWN);
+	}
+
+	// an Optimizer over such a binder refuses the call of its extension like the Optimizer of the first planner does
+	{
+		auto binder = Binder::CreateBinder(context);
+		binder->AdoptQueryOptimizers(*planner.binder);
+		// the plan has its table indexes from the first binder
+		for (idx_t i = 0; i < 100; i++) {
+			binder->GenerateTableIndex();
+		}
+		Optimizer optimizer(*binder, context);
+		request.at = DisableAt::PRE_OPTIMIZE;
+		request.types = {pushdown};
+		REQUIRE_THROWS_MATCHES(optimizer.Optimize(planner.plan->Copy(context)), std::exception, Refused());
+		request.types = {OptimizerType::COMPRESSED_MATERIALIZATION};
+		auto plan = optimizer.Optimize(std::move(planner.plan));
+		request = DisableRequest();
+		plan->ResolveOperatorTypes();
+		auto result = con.Query(make_uniq<LogicalPlanStatement>(std::move(plan), *binder));
+		REQUIRE(CHECK_COLUMN(result, 0, {1, 1}));
+		REQUIRE(CHECK_COLUMN(result, 1, {1, 2}));
+	}
+	con.Rollback();
+}
