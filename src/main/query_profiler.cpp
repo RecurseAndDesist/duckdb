@@ -240,6 +240,8 @@ void QueryProfiler::EndQuery() {
 	unique_lock<std::mutex> guard(lock);
 	query_started = false;
 	if (!running) {
+		// the flag is that of the query that ends here, whether the query is profiled or not
+		is_explain_analyze = false;
 		return;
 	}
 	if (!IsEnabled()) {
@@ -1151,8 +1153,9 @@ void QueryProfiler::Initialize(const PhysicalOperator &root_op) {
 	}
 	query_requires_profiling = false;
 	root = CreateTree(root_op, 0);
-	if (!query_requires_profiling) {
-		// query does not require profiling: disable profiling for this query
+	if (!query_requires_profiling && !is_explain_analyze) {
+		// no operator of the query is one that profiling_coverage lists, and the profile was not asked for by
+		// EXPLAIN ANALYZE: disable profiling for this query
 		running = false;
 		tree_map.clear();
 		root = nullptr;
