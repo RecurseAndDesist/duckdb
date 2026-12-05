@@ -1,0 +1,101 @@
+# name: test/sql/aggregate/aggregate_state_export/aggregate_state_of_state_reattach.test
+# description: The state type of an aggregate over a state is the same type bound in this session and read from a file
+# group: [aggregate_state_export]
+
+statement ok
+CREATE TABLE numbers AS SELECT i FROM range(40) t(i);
+
+statement ok
+ATTACH '{TEST_DIR}/aggregate_state_of_state_reattach.db' AS stored (STORAGE_VERSION 'v2.0.0');
+
+statement ok
+CREATE TABLE stored.half AS SELECT quantile_disc(i, 0.5) EXPORT_STATE AS st FROM numbers;
+
+statement ok
+CREATE TABLE stored.ordered AS SELECT string_agg(i::VARCHAR, ',' ORDER BY i DESC) EXPORT_STATE AS st FROM numbers WHERE i < 3;
+
+# the argument type of the outer aggregate is the state type of the inner one, recorded in the outer state type
+statement ok
+CREATE TABLE stored.nested AS
+SELECT first(st) EXPORT_STATE AS f, min(st) EXPORT_STATE AS m, arg_max(st, 1) EXPORT_STATE AS a FROM stored.half;
+
+statement ok
+CREATE TABLE stored.nested_ordered AS SELECT first(st) EXPORT_STATE AS f FROM stored.ordered;
+
+# in the session that created the tables
+query I
+SELECT finalize(finalize(combine(x.f, y.f))) FROM stored.nested x, (SELECT first(st) EXPORT_STATE AS f FROM stored.half) y;
+----
+19
+
+statement ok
+DETACH stored;
+
+statement ok
+ATTACH '{TEST_DIR}/aggregate_state_of_state_reattach.db' AS stored;
+
+# the stored outer state type against the same aggregate bound again over the stored inner state
+query I
+SELECT finalize(finalize(combine(x.f, y.f))) FROM stored.nested x, (SELECT first(st) EXPORT_STATE AS f FROM stored.half) y;
+----
+19
+
+query I
+SELECT finalize(finalize(combine(x.m, y.m))) FROM stored.nested x, (SELECT min(st) EXPORT_STATE AS m FROM stored.half) y;
+----
+19
+
+query I
+SELECT finalize(finalize(combine(x.a, y.a))) FROM stored.nested x, (SELECT arg_max(st, 1) EXPORT_STATE AS a FROM stored.half) y;
+----
+19
+
+query T
+SELECT finalize(finalize(combine(x.f, y.f)))
+FROM stored.nested_ordered x, (SELECT first(st) EXPORT_STATE AS f FROM stored.ordered) y;
+----
+2,1,0
+
+query I
+SELECT finalize(finalize(combine_aggr(f)))
+FROM (SELECT f FROM stored.nested UNION ALL SELECT first(st) EXPORT_STATE FROM stored.half);
+----
+19
+
+query I
+SELECT finalize(finalize(CASE WHEN o = 1 THEN x.f ELSE y.f END))
+FROM stored.nested x, (SELECT first(st) EXPORT_STATE AS f FROM stored.half) y, (VALUES (1), (2)) v(o);
+----
+19
+19
+
+statement ok
+INSERT INTO stored.nested
+SELECT first(st) EXPORT_STATE, min(st) EXPORT_STATE, arg_max(st, 1) EXPORT_STATE FROM stored.half;
+
+statement ok
+INSERT INTO stored.nested_ordered SELECT first(st) EXPORT_STATE FROM stored.ordered;
+
+query IIII
+SELECT count(*), min(finalize(finalize(f))), min(finalize(finalize(m))), min(finalize(finalize(a))) FROM stored.nested;
+----
+2	19	19	19
+
+query IT
+SELECT count(*), min(finalize(finalize(f))) FROM stored.nested_ordered;
+----
+2	2,1,0
+
+# the inner aggregate bound in this session is the stored inner type as well
+statement ok
+INSERT INTO stored.nested(f) SELECT first(st) EXPORT_STATE FROM (SELECT quantile_disc(i, 0.5) EXPORT_STATE AS st FROM numbers);
+
+# and another inner aggregate is not: the two outer types are told apart
+statement error
+SELECT finalize(finalize(combine(x.f, y.f)))
+FROM stored.nested x, (SELECT first(st) EXPORT_STATE AS f FROM (SELECT quantile_disc(i, 0.75) EXPORT_STATE AS st FROM numbers)) y;
+----
+Cannot COMBINE aggregate states of "first" that were created with different parameters
+
+statement ok
+DETACH stored;
