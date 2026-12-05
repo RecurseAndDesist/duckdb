@@ -19,7 +19,7 @@ struct DBConfig;
 struct ConfigurationOption;
 struct ExtensionOption;
 
-//! PhysicalSet represents a SET operation (e.g. SET a = 42), or a SET VARIABLE whose value is a constant of the plan
+//! PhysicalSet represents a SET operation (e.g. SET a = 42)
 class PhysicalSet : public PhysicalOperator {
 public:
 	static constexpr const PhysicalOperatorType TYPE = PhysicalOperatorType::SET;

@@ -221,6 +221,8 @@ bool QueryProfiler::OperatorRequiresProfiling(const PhysicalOperatorType op_type
 	case PhysicalOperatorType::RECURSIVE_KEY_JOIN:
 	case PhysicalOperatorType::EMPTY_RESULT:
 	case PhysicalOperatorType::EXTENSION:
+	// evaluates a SELECT, also when the plan generator took its value as a constant
+	case PhysicalOperatorType::SET_VARIABLE:
 		return true;
 	default:
 		return false;

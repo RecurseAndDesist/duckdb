@@ -3,7 +3,6 @@
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/database.hpp"
-#include "duckdb/main/client_config.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/settings.hpp"
 
@@ -132,10 +131,6 @@ void PhysicalSet::SetVariable(ClientContext &context, const Identifier &name, Se
 
 SourceResultType PhysicalSet::GetDataInternal(ExecutionContext &context, DataChunk &chunk,
                                               OperatorSourceInput &input) const {
-	if (scope == SetScope::VARIABLE) {
-		ClientConfig::GetConfig(context.client).SetUserVariable(name, value);
-		return SourceResultType::FINISHED;
-	}
 	SetVariable(context.client, Identifier(std::string_view(name.data(), name.size())), scope, value);
 	return SourceResultType::FINISHED;
 }

@@ -12,13 +12,17 @@
 
 namespace duckdb {
 
-//! PhysicalSet represents a SET of a variable (e.g. SET $a = 42)
+//! PhysicalSetVariable represents a SET of a variable (e.g. SET VARIABLE a = 42): to the one row of its child, or to a
+//! constant of the plan
 class PhysicalSetVariable : public PhysicalOperator {
 public:
 	static constexpr const PhysicalOperatorType TYPE = PhysicalOperatorType::SET_VARIABLE;
 
 public:
 	PhysicalSetVariable(PhysicalPlan &physical_plan, const Identifier &name_p, idx_t estimated_cardinality);
+	//! Set the variable to a constant: the operator has no child and is not a sink
+	PhysicalSetVariable(PhysicalPlan &physical_plan, const Identifier &name_p, Value constant_p,
+	                    idx_t estimated_cardinality);
 
 public:
 	// Source interface
@@ -34,11 +38,13 @@ public:
 	SinkResultType Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const override;
 
 	bool IsSink() const override {
-		return true;
+		return !constant;
 	}
 
 public:
 	String name;
+	//! The value to set, when it is a constant of the plan rather than the row of the child
+	optional<Value> constant;
 };
 
 } // namespace duckdb

@@ -20,10 +20,11 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalSet &op) {
 	    child.expressions[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
 		auto &constant = child.expressions[0]->Cast<BoundConstantExpression>();
 		auto &type = constant.GetReturnType();
-		// A VARCHAR that is read back out of a chunk has no collation. A constant that has one keeps going through
-		// the chunk, so that the variable holds the same value either way.
+		// A non-NULL VARCHAR that is read back out of a chunk has no collation, a NULL keeps the type of the chunk. A
+		// constant of a collated VARCHAR type keeps going through the chunk, so that the variable holds the same
+		// value either way.
 		if (type.id() != LogicalTypeId::VARCHAR || StringType::GetCollation(type).empty()) {
-			return Make<PhysicalSet>(op.name, constant.GetValue(), op.scope, op.estimated_cardinality);
+			return Make<PhysicalSetVariable>(op.name, constant.GetValue(), op.estimated_cardinality);
 		}
 	}
 

@@ -1,0 +1,73 @@
+# name: test/sql/variables/set_variable_constant_profiling.test
+# description: SET VARIABLE to a constant is profiled like any other SET VARIABLE
+# group: [variables]
+
+# EXPLAIN ANALYZE runs the assignment and shows its operator
+query II
+EXPLAIN ANALYZE SET VARIABLE v = MAP {'analyzed': 1}
+----
+analyzed_plan	<REGEX>:(?s).*Set Variable.*
+
+query I
+SELECT getvariable('v')
+----
+{analyzed=1}
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON) SET VARIABLE v = 42
+----
+analyzed_plan	<REGEX>:(?s).*"SET_VARIABLE".*
+
+query I
+SELECT getvariable('v')
+----
+42
+
+# as does one whose value the plan computes
+query II
+EXPLAIN ANALYZE SET VARIABLE v = (SELECT max(i) FROM range(10) t(i))
+----
+analyzed_plan	<REGEX>:(?s).*Set Variable.*Projection.*
+
+# the statement that follows an analyzed assignment writes its profile
+statement ok
+SET profiling_coverage = 'SELECT'
+
+statement ok
+SET enable_profiling = 'json'
+
+statement ok
+SET profiling_output = '{TEST_DIR}/set_variable_constant_profile.json'
+
+statement ok
+SELECT 'profiled_before'
+
+statement ok
+EXPLAIN (ANALYZE, FORMAT JSON) SET VARIABLE v = 43
+
+statement ok
+SELECT 'profiled_after'
+
+statement ok
+PRAGMA disable_profiling
+
+query I
+SELECT count(*) FROM read_text('{TEST_DIR}/set_variable_constant_profile.json') WHERE content LIKE '%profiled_after%'
+----
+1
+
+# and the assignment writes its own
+statement ok
+SET enable_profiling = 'json'
+
+statement ok
+SET VARIABLE v = 44
+
+statement ok
+PRAGMA disable_profiling
+
+query I
+SELECT count(*) FROM read_text('{TEST_DIR}/set_variable_constant_profile.json')
+WHERE content LIKE '%SET VARIABLE v = 44%' AND content LIKE '%"SET_VARIABLE"%'
+----
+1

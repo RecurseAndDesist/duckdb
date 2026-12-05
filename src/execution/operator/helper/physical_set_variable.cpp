@@ -11,8 +11,17 @@ PhysicalSetVariable::PhysicalSetVariable(PhysicalPlan &physical_plan, const Iden
       name(physical_plan.ArenaRef().MakeString(name_p.GetIdentifierName())) {
 }
 
+PhysicalSetVariable::PhysicalSetVariable(PhysicalPlan &physical_plan, const Identifier &name_p, Value constant_p,
+                                         idx_t estimated_cardinality)
+    : PhysicalSetVariable(physical_plan, name_p, estimated_cardinality) {
+	constant = std::move(constant_p);
+}
+
 SourceResultType PhysicalSetVariable::GetDataInternal(ExecutionContext &context, DataChunk &chunk,
                                                       OperatorSourceInput &input) const {
+	if (constant) {
+		ClientConfig::GetConfig(context.client).SetUserVariable(name, *constant);
+	}
 	return SourceResultType::FINISHED;
 }
 
