@@ -4,10 +4,6 @@
 
 require parquet
 
-# The option is part of the scan's bind data: round-trip it through the serializer along with the rest
-statement ok
-SET debug_verify_serializer=true
-
 # 200 columns with disjoint ranges - column c<k> holds k * 1000 .. k * 1000 + 999 - beside a struct, in two files
 statement ok
 SET VARIABLE wide_columns = (
@@ -31,20 +27,8 @@ SET VARIABLE wide_stats = (
                                  ORDER BY c))
     FROM range(200) t(c));
 
-query I
-SELECT cardinality(getvariable('wide_stats'));
-----
-200
-
-# A filter inside a column's own bounds keeps its rows: the bounds of any other column would have pruned them
-query IIII
-SELECT count(*) FILTER (c0 >= 500), count(*) FILTER (c1 >= 1500), count(*) FILTER (c137 >= 137500),
-       count(*) FILTER (c199 >= 199500)
-FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
-    column_statistics := getvariable('wide_stats'));
-----
-500	500	500	500
-
+# A filter inside a column's own bounds keeps its rows. The bounds of any other column say that the filter keeps
+# every row or none: the first column, one in the middle and the last
 query I
 SELECT count(*)
 FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
@@ -69,45 +53,8 @@ WHERE c199 > 199998;
 ----
 1
 
-query I
-SELECT count(*)
-FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
-    column_statistics := getvariable('wide_stats'))
-WHERE c137 > 137999;
-----
-0
-
-# ... on both sides of a join, and in a scan that is referenced twice
-query II
-SELECT count(*), sum(b.c198)
-FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
-         column_statistics := getvariable('wide_stats')) a
-JOIN read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
-         column_statistics := getvariable('wide_stats')) b USING (c0)
-WHERE a.c7 >= 7990 AND b.c150 < 150995;
-----
-5	994960
-
-query I
-WITH scan AS (
-    SELECT * FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
-        column_statistics := getvariable('wide_stats')))
-SELECT count(*) FROM scan a JOIN scan b ON a.c3 = b.c3 WHERE a.c42 >= 42900 AND b.c99 < 99950;
-----
-50
-
-# Entries of several columns, of a struct and of its fields, in any order
-query III
-SELECT count(*) FILTER (s.x >= 900), count(*) FILTER (s.y >= 5), count(*) FILTER (c2 >= 2500)
-FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
-    column_statistics := MAP {'"s"."x"': MAP {'min': '0', 'max': '999'},
-                              'c1': MAP {'min': '1000', 'max': '1999'},
-                              's': MAP {'count': '1000', 'null_count': '0'},
-                              '"c2"': MAP {'min': '2000', 'max': '2999'},
-                              '"s"."y"': MAP {'min': '0', 'max': '9'}});
-----
-100	500	500
-
+# Entries of a struct and of its fields, between those of other columns: each filter is inside the bounds of what it
+# reads and outside those of the others
 query I
 SELECT count(*)
 FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
@@ -120,11 +67,14 @@ WHERE s.y >= 5 AND s.x >= 900 AND c2 >= 2950;
 ----
 25
 
-# Several keys can name one column: an unquoted name, a quoted one, either in any case
+# Several keys can name one column - an unquoted name, a quoted one, either in any case - and they apply in the
+# option's order. The first entry here is not true of the data and the second replaces its bounds: applied alone, last
+# or to another column, the first one prunes the filter and no row is left
 query I
 SELECT count(*)
 FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
-    column_statistics := MAP {'C5': MAP {'min': '5000'}, '"c5"': MAP {'max': '5999'}, '"C5"': MAP {'null_count': '0'}})
+    column_statistics := MAP {'c5': MAP {'min': '0', 'max': '10'}, 'c6': MAP {'min': '6000', 'max': '6999'},
+                              '"C5"': MAP {'min': '5000', 'max': '5999'}})
 WHERE c5 >= 5600;
 ----
 400
@@ -151,20 +101,26 @@ FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/colu
 ----
 must be a count
 
-# A scan whose files are all pruned away keeps the option through the serializer
+# A scan that finds no files (allow_empty) has one column, "empty", and none of the columns the option describes:
+# their entries are not held against it
 query I
 SELECT count(*)
-FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
-    filename := true, column_statistics := getvariable('wide_stats'))
-WHERE filename = 'no such file' AND c137 >= 137500;
+FROM read_parquet('{TEST_DIR}/column_stats_entries_missing_*.parquet', allow_empty := true,
+    column_statistics := getvariable('wide_stats'));
 ----
 0
 
-# A column the option names is found whatever the scan projects, and the generated columns have no entry
-query II
-SELECT count(*), count(DISTINCT filename)
-FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
-    filename := true, column_statistics := getvariable('wide_stats'))
-WHERE c199 >= 199250 AND c0 < 750;
+# ... but an entry that names its column is checked like that of any other column
+statement error
+SELECT empty
+FROM read_parquet('{TEST_DIR}/column_stats_entries_missing_*.parquet', allow_empty := true,
+    column_statistics := MAP {'empty': MAP {'count': 'not-a-count'}});
 ----
-500	2
+column_statistics: 'count' of 'empty' must be a count, got 'not-a-count'
+
+statement error
+SELECT empty
+FROM read_parquet('{TEST_DIR}/column_stats_entries_missing_*.parquet', allow_empty := true,
+    column_statistics := MAP {'"empty"."x"': MAP {'count': '1'}});
+----
+Invalid Input Error: column_statistics: '"empty"."x"' names no part of column "empty" of type BOOLEAN

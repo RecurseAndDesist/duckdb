@@ -70,6 +70,9 @@ unique_ptr<FunctionData> MultiFileBindData::Copy() const {
 	result->file_options = file_options;
 	result->types = types;
 	result->names = names;
+	for (auto &stats : column_statistics) {
+		result->column_statistics.push_back(stats ? stats->ToUnique() : nullptr);
+	}
 	result->virtual_columns = virtual_columns;
 	result->table_columns = table_columns;
 	return std::move(result);
@@ -1627,19 +1630,21 @@ static optional_ptr<BaseStatistics> DescendColumnStatistics(BaseStatistics &stat
 	}
 }
 
-void MultiFileOptions::VerifyColumnStatistics(Context &context, const vector<Identifier> &names,
-                                              const vector<LogicalType> &types) {
-	column_statistics_entries.clear();
+vector<unique_ptr<BaseStatistics>> MultiFileOptions::BindColumnStatistics(Context &context,
+                                                                          const vector<Identifier> &names,
+                                                                          const vector<LogicalType> &types,
+                                                                          bool ignore_unknown_columns) const {
+	vector<unique_ptr<BaseStatistics>> result;
 	if (column_statistics.IsNull()) {
-		return;
+		return result;
 	}
+	result.resize(names.size());
 	identifier_map_t<idx_t> columns;
 	for (idx_t i = 0; i < names.size(); i++) {
 		columns.emplace(names[i], i);
 	}
-	auto &entries = MapValue::GetChildren(column_statistics);
-	for (idx_t entry_idx = 0; entry_idx < entries.size(); entry_idx++) {
-		auto &key_value = StructValue::GetChildren(entries[entry_idx]);
+	for (auto &entry : MapValue::GetChildren(column_statistics)) {
+		auto &key_value = StructValue::GetChildren(entry);
 		if (key_value[0].IsNull() || key_value[1].IsNull()) {
 			continue;
 		}
@@ -1647,40 +1652,23 @@ void MultiFileOptions::VerifyColumnStatistics(Context &context, const vector<Ide
 		auto path = ParseColumnStatisticsKey(key);
 		auto column = columns.find(Identifier(path[0]));
 		if (column == columns.end()) {
+			if (ignore_unknown_columns) {
+				continue;
+			}
 			throw InvalidInputException("column_statistics: '%s' names no column of the scan", key);
 		}
 		auto &type = types[column->second];
+		auto &stats = result[column->second];
+		if (!stats) {
+			// Nothing is claimed about the column, or any part of it, that the option does not say
+			stats = BaseStatistics::CreateUnknown(type).ToUnique();
+		}
 		// Build the statistics once here, so a key that names nothing of the column, a count that is not one or a
 		// bound that does not cast to the column's type fails at bind rather than when the optimizer first asks
-		auto stats = BaseStatistics::CreateUnknown(type);
-		auto target = DescendColumnStatistics(stats, path, 1);
+		auto target = DescendColumnStatistics(*stats, path, 1);
 		if (!target) {
 			throw InvalidInputException("column_statistics: '%s' names no part of column \"%s\" of type %s", key,
 			                            path[0], type.ToString());
-		}
-		ApplyColumnStatistics(context, *target, key_value[1], key);
-		column_statistics_entries[column->first].push_back(entry_idx);
-	}
-}
-
-unique_ptr<BaseStatistics> MultiFileOptions::GetColumnStatistics(Context &context, const Identifier &column_name,
-                                                                 const LogicalType &type) const {
-	auto column_entries = column_statistics_entries.find(column_name);
-	if (column_entries == column_statistics_entries.end()) {
-		return nullptr;
-	}
-	auto &entries = MapValue::GetChildren(column_statistics);
-	// Nothing is claimed about the column, or any part of it, that the option does not say
-	auto result = BaseStatistics::CreateUnknown(type).ToUnique();
-	for (auto entry_idx : column_entries->second) {
-		auto &key_value = StructValue::GetChildren(entries[entry_idx]);
-		auto &key = StringValue::Get(key_value[0]);
-		auto path = ParseColumnStatisticsKey(key);
-		auto target = DescendColumnStatistics(*result, path, 1);
-		if (!target) {
-			// checked at bind, see VerifyColumnStatistics
-			throw InternalException("column_statistics: '%s' names no part of column \"%s\"", key,
-			                        column_name.GetIdentifierName());
 		}
 		ApplyColumnStatistics(context, *target, key_value[1], key);
 	}

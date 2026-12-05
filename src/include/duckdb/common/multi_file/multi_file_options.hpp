@@ -59,10 +59,6 @@ struct MultiFileOptions {
 	//! They never set the scan's cardinality: that is the reader's estimate or, when given, explicit_cardinality.
 	//! A column's "count" only tells, against its "null_count", whether the column has any non-NULL values.
 	Value column_statistics;
-	//! For each column of the scan that "column_statistics" names, or names a part of: the positions of its entries
-	//! in the option's MAP, in the option's order. Resolved once at bind by VerifyColumnStatistics, so that the
-	//! statistics of a column are built from its own entries instead of a walk over every entry of the option.
-	identifier_map_t<vector<idx_t>> column_statistics_entries;
 
 	case_insensitive_map_t<LogicalType> hive_types_schema;
 
@@ -94,14 +90,15 @@ struct MultiFileOptions {
 	DUCKDB_API void SetColumnStatistics(Context &context, const Identifier &key, const Value &val);
 	//! Check "column_statistics" against the scan's columns once they are bound: every key must name a column, or a
 	//! part of one, and every value must parse for it. Errors here, at bind, rather than when the optimizer asks.
-	//! Records which entries name which column (column_statistics_entries) for GetColumnStatistics.
-	DUCKDB_API void VerifyColumnStatistics(Context &context, const vector<Identifier> &names,
-	                                       const vector<LogicalType> &types);
-	//! The statistics the "column_statistics" option gives for a column of the given type, or nullptr when it says
-	//! nothing about it. The bounds are cast to the column's type; a value that does not cast is an error.
-	//! Reads the entries VerifyColumnStatistics recorded for the column.
-	DUCKDB_API unique_ptr<BaseStatistics> GetColumnStatistics(Context &context, const Identifier &column_name,
-	                                                          const LogicalType &type) const;
+	//! Returns the statistics the option gives, one per column of the scan: the entries that name the column or a
+	//! part of it, applied in the option's order, with the bounds cast to the column's type. nullptr where the
+	//! option says nothing about a column, and no statistics at all when it is not given.
+	//! With ignore_unknown_columns a key that names no column is skipped: a scan that found no files (allow_empty)
+	//! has none of the columns the option describes.
+	DUCKDB_API vector<unique_ptr<BaseStatistics>> BindColumnStatistics(Context &context,
+	                                                                   const vector<Identifier> &names,
+	                                                                   const vector<LogicalType> &types,
+	                                                                   bool ignore_unknown_columns = false) const;
 	//! Set "maximum_sample_files" from an option value - a positive count, or -1 for all files
 	DUCKDB_API void SetMaximumSampleFiles(Context &context, const Identifier &key, const Value &val);
 	//! Set "maximum_sample_files" from an option value, returning false if it is not a valid count

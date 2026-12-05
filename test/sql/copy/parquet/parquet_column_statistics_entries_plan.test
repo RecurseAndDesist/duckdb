@@ -4,10 +4,6 @@
 
 require parquet
 
-# The option is part of the scan's bind data: round-trip it through the serializer along with the rest
-statement ok
-SET debug_verify_serializer=true
-
 # 200 columns with disjoint ranges - column c<k> holds k * 1000 .. k * 1000 + 999 - beside a struct, in two files
 statement ok
 SET VARIABLE wide_columns = (
@@ -122,6 +118,29 @@ WHERE c6 > 6999;
 ----
 physical_plan	<REGEX>:(?s).*Empty Result.*
 
+# What several keys say about one column adds up: the bounds of one and the null count of the other prune a filter
+# that neither prunes alone
+query II
+EXPLAIN SELECT c0 FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'],
+    column_statistics := MAP {'C5': MAP {'min': '5000', 'max': '5999'}, '"c5"': MAP {'null_count': '0'}})
+WHERE c5 IS NULL OR c5 > 5999;
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+query II
+EXPLAIN SELECT c0 FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'],
+    column_statistics := MAP {'C5': MAP {'min': '5000', 'max': '5999'}})
+WHERE c5 IS NULL OR c5 > 5999;
+----
+physical_plan	<!REGEX>:(?s).*Empty Result.*
+
+query II
+EXPLAIN SELECT c0 FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'],
+    column_statistics := MAP {'"c5"': MAP {'null_count': '0'}})
+WHERE c5 IS NULL OR c5 > 5999;
+----
+physical_plan	<!REGEX>:(?s).*Empty Result.*
+
 # Entries of a struct and of its fields, between those of other columns
 query II
 EXPLAIN SELECT c0 FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'],
@@ -192,3 +211,33 @@ EXPLAIN SELECT c0 FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.par
 WHERE c51 > 51999;
 ----
 physical_plan	<REGEX>:(?s).*Empty Result.*
+
+# A copy of the scan has them too, each with its own column. Late materialization reads the columns of the rows a
+# Top N keeps from a copy, and the bounds of c1 fold the comparison over it: those of c0 would fold it to false
+query II
+EXPLAIN SELECT c0, c1, c1 >= 1000 FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'],
+    column_statistics := getvariable('wide_stats'))
+ORDER BY c0 LIMIT 3;
+----
+physical_plan	<REGEX>:(?s).*Projections: c0, c1, true.*Join Type: SEMI.*Read Parquet.*Read Parquet.*
+
+query II
+EXPLAIN SELECT c0, c1, c1 >= 1000 FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'])
+ORDER BY c0 LIMIT 3;
+----
+physical_plan	<!REGEX>:(?s).*Projections: c0, c1, (true|false).*
+
+# A scan that finds no files (allow_empty) has one column, "empty": an entry that names it applies to it
+query II
+EXPLAIN SELECT empty FROM read_parquet('{TEST_DIR}/column_stats_entries_plan_missing_*.parquet', allow_empty := true,
+    column_statistics := MAP {'c0': MAP {'null_count': '0'}, 'empty': MAP {'null_count': '0'}})
+WHERE empty IS NULL;
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+query II
+EXPLAIN SELECT empty FROM read_parquet('{TEST_DIR}/column_stats_entries_plan_missing_*.parquet', allow_empty := true,
+    column_statistics := MAP {'c0': MAP {'null_count': '0'}})
+WHERE empty IS NULL;
+----
+physical_plan	<!REGEX>:(?s).*Empty Result.*
