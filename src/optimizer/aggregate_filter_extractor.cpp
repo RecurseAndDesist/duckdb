@@ -43,8 +43,7 @@ static unique_ptr<Expression> CreateInputFilter(unique_ptr<Expression> predicate
 
 AggregateFilterExtractor::AggregateFilterExtractor(Optimizer &optimizer, LogicalAggregate &aggr)
     : optimizer(optimizer), aggr(aggr) {
-	if (optimizer.OptimizerDisabled(OptimizerType::FILTER_PUSHDOWN) || !aggr.groups.empty() ||
-	    aggr.grouping_sets.size() > 1) {
+	if (!aggr.groups.empty() || aggr.grouping_sets.size() > 1) {
 		can_filter_input = false;
 	}
 }
@@ -71,6 +70,12 @@ unique_ptr<Expression> AggregateFilterExtractor::Extract(const vector<idx_t> &ag
 		if (seen.insert(*filter).second) {
 			predicates.push_back(filter->Copy());
 		}
+	}
+	// asked once there are filters to extract: asking makes the query depend on the pushdown
+	// (Binder::OptimizerDisabled)
+	if (optimizer.OptimizerDisabled(OptimizerType::FILTER_PUSHDOWN)) {
+		can_filter_input = false;
+		return nullptr;
 	}
 	const bool shared_filter = predicates.size() == 1;
 	LogicalFilter rewritten;

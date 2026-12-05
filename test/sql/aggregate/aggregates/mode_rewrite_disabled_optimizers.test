@@ -1,0 +1,35 @@
+# name: test/sql/aggregate/aggregates/mode_rewrite_disabled_optimizers.test
+# description: Aggregates that are always lowered give the same rows with the optimizers of the lowering disabled
+# group: [aggregates]
+
+statement ok
+CREATE TABLE m AS SELECT * FROM (VALUES (1, 5, 1), (1, 5, 1), (1, 6, 0), (2, 7, 1), (2, 8, 1), (2, 8, 0), (2, 8, 0), (NULL, NULL, 1)) v(g, x, w);
+
+# the lowering moves the FILTER of an ungrouped aggregate into the input, as a part of the filter pushdown and with
+# the expression rewriter. It asks about them when there is such a FILTER
+foreach disabled none filter_pushdown expression_rewriter filter_pushdown,expression_rewriter
+
+statement ok
+SET disabled_optimizers = replace('{disabled}', 'none', '')
+
+query III
+SELECT mode(x), mode(x) FILTER (WHERE w = 1), histogram(x) FILTER (WHERE w = 1) FROM m
+----
+8	5	{5=2, 7=1, 8=1}
+
+query II
+SELECT round(entropy(x), 6), round(entropy(x) FILTER (WHERE w = 1), 6) FROM m
+----
+1.842371	1.5
+
+query III
+SELECT g, mode(x), histogram(x) FILTER (WHERE w = 1) FROM m GROUP BY g ORDER BY g
+----
+1	5	{5=2}
+2	8	{7=1, 8=1}
+NULL	NULL	NULL
+
+endloop
+
+statement ok
+SET disabled_optimizers = ''

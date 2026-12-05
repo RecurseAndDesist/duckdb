@@ -433,8 +433,8 @@ public:
 	//! Throws a BinderException
 	//! - for a value that is not an optimizer,
 	//! - for an optimizer that the query was told is enabled, because a part of its plan may rely on that. That
-	//!   includes REMOTE_PUSHDOWN in a planner extension, which is called after the pushdown, while a remote catalog
-	//!   is attached. It includes the questions of a statement nested
+	//!   includes REMOTE_PUSHDOWN in a planner extension, which is called after the pushdown, for a statement that
+	//!   the pushdown looks at while a remote catalog is attached. It includes the questions of a statement nested
 	//!   in this one (PREPARE, EXECUTE), which is planned before the post-bind planner extensions of the outer
 	//!   statement are called. And it includes every optimizer once this binder has bound a LogicalPlanStatement
 	//!   that does not carry the optimizers of its planner.

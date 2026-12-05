@@ -89,6 +89,9 @@ public:
 	explicit RemotePushdownOptimizer(optional_ptr<RemotePushdownOptimizer> parent);
 
 	void Rewrite(unique_ptr<SQLStatement> &statement);
+	//! Whether Rewrite looks at a statement of this type at all. For the other statements the pushdown is not
+	//! asked about, so it can still be disabled for them afterwards (Binder::DisableOptimizer)
+	static bool RewritesStatement(const SQLStatement &statement);
 
 	//! Drop the given catalog qualifier from every name in the tree. A two-part name (e.g. "db1.t") parses as
 	//! schema.name, so the catalog can sit in either slot

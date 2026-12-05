@@ -862,14 +862,7 @@ static BindingReplacementGraph PlanLateralUnnest(Binder &binder, unique_ptr<Logi
 		return replacements;
 	}
 	auto &join = op->Cast<LogicalDependentJoin>();
-	if (join.join_type != JoinType::INNER || join.any_join ||
-	    binder.OptimizerDisabled(OptimizerType::UNNEST_REWRITER)) {
-		return replacements;
-	}
-	if (binder.OptimizerDisabled(OptimizerType::FILTER_PUSHDOWN) ||
-	    Settings::Get<DebugDisableOptimizerSetting>(binder.context)) {
-		// a filter on the left columns above the join guards the list: the join does not unnest the rows that the
-		// filter removes. Above an UNNEST that takes the filter pushdown
+	if (join.join_type != JoinType::INNER || join.any_join) {
 		return replacements;
 	}
 	const auto original_bindings = join.children[0]->GetColumnBindings();
@@ -933,6 +926,15 @@ static BindingReplacementGraph PlanLateralUnnest(Binder &binder, unique_ptr<Logi
 		// the ON condition becomes a filter over the joined rows. The join does not evaluate its condition once for
 		// every one of them, so only a condition that gives the same result however often and on whichever of these
 		// rows it is evaluated can move there
+		return replacements;
+	}
+	// the optimizers are asked about last, for a join that is rewritten if they are enabled: asking makes the query
+	// depend on them (Binder::OptimizerDisabled)
+	if (Settings::Get<DebugDisableOptimizerSetting>(binder.context) ||
+	    binder.OptimizerDisabled(OptimizerType::UNNEST_REWRITER) ||
+	    binder.OptimizerDisabled(OptimizerType::FILTER_PUSHDOWN)) {
+		// the filter pushdown: a filter on the left columns above the join guards the list, the join does not unnest
+		// the rows that the filter removes. Above an UNNEST that takes the filter pushdown
 		return replacements;
 	}
 

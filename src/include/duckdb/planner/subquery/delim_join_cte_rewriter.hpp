@@ -29,10 +29,12 @@ private:
 	BindingReplacementGraph MaterializeDelimJoinAsCTE(unique_ptr<LogicalOperator> &plan, LogicalOperator &rewrite_root,
 	                                                  bool null_rejecting_filter_above, bool preserve_evidence_side,
 	                                                  bool preserve_nested_evidence_side);
+	//! Whether the generated domains are eliminated. Asked when there is one: asking makes the query depend on
+	//! the DELIMINATOR (Binder::OptimizerDisabled)
+	bool CTEDeliminatorEnabled();
 
 private:
 	Binder &binder;
-	bool cte_deliminator_enabled;
 	vector<TableIndex> generated_dedup_cte_indexes;
 	set<TableIndex> marker_indexes;
 	set<TableIndex> preserve_marker_indexes;

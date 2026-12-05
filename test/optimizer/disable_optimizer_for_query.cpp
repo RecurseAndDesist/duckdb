@@ -384,13 +384,15 @@ TEST_CASE("An optimizer that a query has used cannot be disabled for it anymore"
 	REQUIRE(RunDisabled(con, filter, DisableAt::PRE_OPTIMIZE, {OptimizerType::EXTENSION}).find(REFUSED) !=
 	        string::npos);
 
-	// every statement asks about the deliminator when its delim joins are rewritten to CTEs. Without that rewrite
-	// the Optimizer is the first to ask, after its hook
+	// a statement asks about the deliminator when one of its delim joins is rewritten to a CTE. Without that
+	// rewrite, and for a statement without a delim join, the Optimizer is the first to ask, after its hook
 	const string exists = "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a) ORDER BY ALL";
-	for (auto &query : {filter, exists}) {
-		REQUIRE(RunDisabled(con, query, DisableAt::PRE_OPTIMIZE, {OptimizerType::DELIMINATOR}).find(REFUSED) !=
-		        string::npos);
-	}
+	REQUIRE(RunDisabled(con, exists, DisableAt::PRE_OPTIMIZE, {OptimizerType::DELIMINATOR}).find(REFUSED) !=
+	        string::npos);
+	disabled_plans =
+	    RunDisabled(con, "EXPLAIN (FORMAT JSON) " + filter, DisableAt::PRE_OPTIMIZE, {OptimizerType::DELIMINATOR});
+	REQUIRE(disabled_plans.find("ERROR") == string::npos);
+	REQUIRE(disabled_plans == RunWithSetting(con, "EXPLAIN (FORMAT JSON) " + filter, {OptimizerType::DELIMINATOR}));
 	REQUIRE_NO_FAIL(con.Query("SET delim_join_as_cte = false"));
 	disabled_plans =
 	    RunDisabled(con, "EXPLAIN (FORMAT JSON) " + exists, DisableAt::PRE_OPTIMIZE, {OptimizerType::DELIMINATOR});
@@ -522,6 +524,71 @@ TEST_CASE("The statement of a PREPARE and an EXECUTE is planned with the optimiz
 		                       Refused());
 	}
 	con.Rollback();
+}
+
+TEST_CASE("A late call is refused only for the optimizers that the plan of the query depends on", "[optimizer]") {
+	DBConfig db_config;
+	RegisterDisablingExtensions(db_config);
+	DuckDB db(nullptr, &db_config);
+	Connection con(db);
+	CreateTables(con);
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE m AS SELECT * FROM (VALUES (1, 5, 1), (1, 5, 1), (1, 6, 0), (2, 7, 1), "
+	                          "(2, 8, 1), (2, 8, 0), (2, 8, 0), (NULL, NULL, 1)) v(g, x, w)"));
+
+	// the call is accepted, and the statement has the plans and the rows that it has under the setting
+	auto accepted = [&](const string &query, DisableAt at, OptimizerType type) {
+		INFO(EnumUtil::ToString(type) + ": " + query);
+		auto plans = RunDisabled(con, "EXPLAIN (FORMAT JSON) " + query, at, {type});
+		REQUIRE(plans.find("ERROR") == string::npos);
+		REQUIRE(plans == RunWithSetting(con, "EXPLAIN (FORMAT JSON) " + query, {type}));
+		auto rows = RunDisabled(con, query, at, {type});
+		REQUIRE(rows.find("ERROR") == string::npos);
+		REQUIRE(rows == RunWithSetting(con, query, {type}));
+	};
+	auto refused = [&](const string &query, DisableAt at, OptimizerType type) {
+		INFO(EnumUtil::ToString(type) + ": " + query);
+		REQUIRE(RunDisabled(con, query, at, {type}).find(REFUSED) != string::npos);
+	};
+	const auto late = DisableAt::PRE_OPTIMIZE;
+
+	// a statement without a delim join does not ask about the deliminator before the Optimizer
+	for (auto &query : {"SELECT 1", "SELECT a FROM t WHERE b = 3 ORDER BY ALL"}) {
+		accepted(query, late, OptimizerType::DELIMINATOR);
+	}
+	refused("SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a) ORDER BY ALL", late,
+	        OptimizerType::DELIMINATOR);
+
+	// an inner lateral join asks about the unnest rewriter and the filter pushdown if it is planned as an UNNEST over
+	// its left rows with them: not without an unnest, and not with a right side that the rewrite leaves alone
+	for (auto type : {OptimizerType::UNNEST_REWRITER, OptimizerType::FILTER_PUSHDOWN}) {
+		accepted("SELECT * FROM t, LATERAL (SELECT t.a + 1) s WHERE t.b = 3 ORDER BY ALL", late, type);
+		accepted("SELECT l.a, x FROM l, LATERAL (SELECT unnest(l.xs) AS x LIMIT 2) WHERE l.a > 5 ORDER BY ALL", late,
+		         type);
+		refused("SELECT l.a, x FROM l, LATERAL (SELECT unnest(l.xs) AS x) WHERE l.a > 5 ORDER BY ALL", late, type);
+	}
+
+	// the Optimizer lowers mode, entropy and histogram before it calls its extensions. The lowering moves a FILTER
+	// of an ungrouped aggregate into the input, which is a part of the filter pushdown and uses the expression
+	// rewriter. Without a FILTER and with groups it asks about neither
+	const vector<pair<string, string>> aggregates {
+	    {"mode(x)", "mode(x) FILTER (WHERE w = 1)"},
+	    {"round(entropy(x), 6)", "round(entropy(x) FILTER (WHERE w = 1), 6)"},
+	    {"histogram(x)", "histogram(x) FILTER (WHERE w = 1)"}};
+	for (auto &aggregate : aggregates) {
+		auto &plain = aggregate.first;
+		auto &filtered = aggregate.second;
+		for (auto type : {OptimizerType::FILTER_PUSHDOWN, OptimizerType::EXPRESSION_REWRITER}) {
+			refused("SELECT " + filtered + " FROM m", late, type);
+			accepted("SELECT " + filtered + " FROM m", DisableAt::PRE_BIND, type);
+			accepted("SELECT " + filtered + " FROM m", DisableAt::POST_BIND, type);
+		}
+		// the FILTER stays where it is without the pushdown
+		REQUIRE(RunWithSetting(con, "EXPLAIN (FORMAT JSON) SELECT " + filtered + " FROM m",
+		                       {OptimizerType::FILTER_PUSHDOWN}) != Plans(con, "SELECT " + filtered + " FROM m"));
+		accepted("SELECT " + plain + " FROM m", late, OptimizerType::FILTER_PUSHDOWN);
+		accepted("SELECT g, " + plain + " FROM m GROUP BY g ORDER BY g", late, OptimizerType::FILTER_PUSHDOWN);
+		accepted("SELECT g, " + filtered + " FROM m GROUP BY g ORDER BY g", late, OptimizerType::FILTER_PUSHDOWN);
+	}
 }
 
 TEST_CASE("A refused call leaves the transaction of the statement usable", "[optimizer]") {

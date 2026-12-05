@@ -208,6 +208,36 @@ TEST_CASE("A statement whose binder has the remote pushdown disabled is not push
 	REQUIRE(result->HasError());
 	REQUIRE(StringUtil::Contains(result->GetError(), "can no longer be disabled for this query"));
 	REQUIRE(pushed_nodes.size() == 1);
+	// the same for the statement of an EXPLAIN
+	pushed_nodes.clear();
+	REQUIRE_NO_FAIL(con.Query("EXPLAIN " + query));
+	REQUIRE(pushed_nodes.size() == 1);
+	pushed_nodes.clear();
+	disable_pushdown_before_bind = true;
+	result = con.Query("EXPLAIN " + query);
+	disable_pushdown_before_bind = false;
+	REQUIRE(result->HasError());
+	REQUIRE(StringUtil::Contains(result->GetError(), "can no longer be disabled for this query"));
+	REQUIRE(pushed_nodes.size() == 1);
+
+	// the pushdown is asked about for the statements that it looks at. The extension's call is accepted for every
+	// other statement, also while the remote catalog is attached, and the statement of a PREPARE or an EXECUTE is
+	// then planned without the pushdown
+	pushed_nodes.clear();
+	disable_pushdown_before_bind = true;
+	REQUIRE_NO_FAIL(con.Query("SET explain_output = 'all'"));
+	REQUIRE_NO_FAIL(con.Query("BEGIN"));
+	REQUIRE_NO_FAIL(con.Query("COMMIT"));
+	REQUIRE_NO_FAIL(con.Query("PREPARE not_pushed AS " + query));
+	result = con.Query("EXECUTE not_pushed");
+	REQUIRE(CHECK_COLUMN(result, 3, {5}));
+	REQUIRE(pushed_nodes.empty());
+	// a SELECT is looked at, whether or not it reads the remote catalog
+	result = con.Query("SELECT 42");
+	REQUIRE(result->HasError());
+	REQUIRE(StringUtil::Contains(result->GetError(), "can no longer be disabled for this query"));
+	disable_pushdown_before_bind = false;
+	REQUIRE_NO_FAIL(con.Query("DEALLOCATE not_pushed"));
 
 	// under the setting the statement is not pushed
 	pushed_nodes.clear();
@@ -217,9 +247,10 @@ TEST_CASE("A statement whose binder has the remote pushdown disabled is not push
 	REQUIRE_NO_FAIL(con.Query("SET disabled_optimizers = ''"));
 	REQUIRE(pushed_nodes.empty());
 
-	// without a remote catalog no statement is pushed, and the extension's call is accepted
-	REQUIRE_NO_FAIL(con.Query("DETACH s"));
+	// without a remote catalog no statement is pushed, and the extension's call is accepted. So is the call for the
+	// DETACH itself
 	disable_pushdown_before_bind = true;
+	REQUIRE_NO_FAIL(con.Query("DETACH s"));
 	result = con.Query("SELECT 1, 2, 3, (SELECT count(*) FROM range(5))");
 	disable_pushdown_before_bind = false;
 	REQUIRE(CHECK_COLUMN(result, 3, {5}));

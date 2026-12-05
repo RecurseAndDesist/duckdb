@@ -222,6 +222,24 @@ CatalogPushdownResult RemotePushdownOptimizer::Merge(CatalogPushdownResult a, Ca
 	return CatalogPushdownResult::Unknown();
 }
 
+bool RemotePushdownOptimizer::RewritesStatement(const SQLStatement &statement) {
+	switch (statement.type) {
+	case StatementType::SELECT_STATEMENT:
+	case StatementType::INSERT_STATEMENT:
+	case StatementType::DELETE_STATEMENT:
+	case StatementType::UPDATE_STATEMENT:
+	case StatementType::MERGE_INTO_STATEMENT:
+	case StatementType::CREATE_STATEMENT:
+	case StatementType::DROP_STATEMENT:
+	case StatementType::ALTER_STATEMENT:
+		return true;
+	case StatementType::EXPLAIN_STATEMENT:
+		return RewritesStatement(*statement.Cast<ExplainStatement>().stmt);
+	default:
+		return false;
+	}
+}
+
 void RemotePushdownOptimizer::Rewrite(unique_ptr<SQLStatement> &statement) {
 	CatalogPushdownResult result;
 	switch (statement->type) {
@@ -253,6 +271,7 @@ void RemotePushdownOptimizer::Rewrite(unique_ptr<SQLStatement> &statement) {
 		Rewrite(statement->Cast<ExplainStatement>().stmt);
 		return;
 	default:
+		D_ASSERT(!RewritesStatement(*statement));
 		return;
 	}
 	FinishPushdown(statement, result);
