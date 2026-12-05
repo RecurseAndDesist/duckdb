@@ -1,0 +1,60 @@
+# name: test/sql/aggregate/aggregates/quantile_order_by_another_column_exact_fraction.test
+# description: A quantile whose descending ORDER BY term is on another column keeps the type of its fraction
+# group: [aggregates]
+
+statement ok
+CREATE TABLE numbers AS SELECT i, i % 5 AS g FROM range(40) t(i);
+
+# 40 * 0.250000000000000001 is above 10, so the exact rank is the 11th value, and the 10th for the same fraction as a
+# DOUBLE. One aggregate per statement: quantiles whose fractions are equal as DOUBLE are merged.
+query I
+SELECT quantile_disc(i, 0.250000000000000001 ORDER BY g DESC) FROM numbers;
+----
+10
+
+query I
+SELECT quantile_disc(i, 0.250000000000000001) FROM numbers;
+----
+10
+
+query I
+SELECT quantile_disc(i, 0.250000000000000001 ORDER BY i DESC) FROM numbers;
+----
+29
+
+query T
+SELECT quantile_disc(i, [0.250000000000000001] ORDER BY g DESC) FROM numbers;
+----
+[10]
+
+query I
+SELECT quantile_disc(i, 0.250000000000000001::DOUBLE ORDER BY g DESC) FROM numbers;
+----
+9
+
+# a leading zero does not type the list: a descending term folds a zero into a DOUBLE negative zero
+query T
+SELECT quantile_disc(i, [0::DECIMAL(38, 20), 0.25000000000000000001::DECIMAL(38, 20)] ORDER BY g DESC) FROM numbers;
+----
+[0, 10]
+
+query T
+SELECT quantile_disc(i, [0::DECIMAL(38, 20), 0.25000000000000000001::DECIMAL(38, 20)] ORDER BY i DESC) FROM numbers;
+----
+[39, 30]
+
+# a zero whose exact rank overflows is refused, as without the ORDER BY
+statement error
+SELECT quantile_disc(i, 0::DECIMAL(38, 38) ORDER BY g DESC) FROM numbers;
+----
+Out of Range Error
+
+statement error
+SELECT quantile_disc(i, 0::DECIMAL(38, 38)) FROM numbers;
+----
+Out of Range Error
+
+query I
+SELECT quantile_disc(i, 0::DECIMAL(38, 38) ORDER BY i DESC) FROM numbers;
+----
+39

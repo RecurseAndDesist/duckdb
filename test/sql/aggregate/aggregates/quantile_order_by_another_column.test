@@ -51,7 +51,7 @@ SELECT g AS k, quantile_disc(i, 0.25 ORDER BY k DESC) FROM numbers GROUP BY ALL 
 3	8
 4	9
 
-# every kind of fraction keeps its sign
+# the fractions are the ones that were written
 query TIIII
 SELECT quantile_disc(i, [0.25, 0.75] ORDER BY g DESC), quantile_disc(i, 0 ORDER BY g DESC),
        quantile_disc(i, 1 ORDER BY g DESC), quantile_disc(i, 0.25::DECIMAL(38, 20) ORDER BY g DESC),
@@ -68,15 +68,54 @@ FROM numbers;
 ----
 [30, 10]	39	0	30	30
 
-# the fraction of a descending term is read as a number, as before
+# a zero, which a descending term folds into a DOUBLE negative zero, also as the first entry of a list
+query T
+SELECT quantile_disc(i, [0, 0.25] ORDER BY g DESC) FROM numbers;
+----
+[0, 9]
+
+query T
+SELECT quantile_disc(i, [0, 0.25] ORDER BY i DESC) FROM numbers;
+----
+[39, 30]
+
+# a negative zero is a descending fraction without the ORDER BY as well
+query II
+SELECT quantile_disc(i, '-0.0'::DOUBLE ORDER BY g DESC), quantile_disc(i, '-0.0'::DOUBLE) FROM numbers;
+----
+39	39
+
+# a fraction the function refuses is refused, as without the ORDER BY
+statement error
+SELECT quantile_disc(i, '0.25' ORDER BY g DESC) FROM numbers;
+----
+Could not choose a best candidate function
+
+statement error
+SELECT quantile_disc(i, '0.25') FROM numbers;
+----
+Could not choose a best candidate function
+
+statement error
+SELECT quantile_disc(i, ['0.25'] ORDER BY g DESC) FROM numbers;
+----
+No function matches the given name and argument types 'quantile_disc(BIGINT, VARCHAR[])'
+
+statement error
+SELECT quantile_disc(i, true ORDER BY g DESC) FROM numbers;
+----
+No function matches the given name and argument types 'quantile_disc(BIGINT, BOOLEAN)'
+
+# the fraction of a term on the value argument is read as a number, as before
 query ITI
-SELECT quantile_disc(i, '0.25' ORDER BY g DESC), quantile_disc(i, ['0.25'] ORDER BY g DESC),
-       quantile_disc(i, '0.25' ORDER BY i DESC)
+SELECT quantile_disc(i, '0.25' ORDER BY i DESC), quantile_disc(i, ['0.25'] ORDER BY i DESC),
+       quantile_disc(i, true ORDER BY i DESC)
 FROM numbers;
 ----
-9	[9]	30
+30	[30]	0
 
-# and checked as before
+# The fractions of a descending term are checked before the term is bound, as before. Such an error stays, also where
+# the call without the ORDER BY answers.
 statement error
 SELECT quantile_disc(i, 1.5 ORDER BY g DESC) FROM numbers;
 ----
@@ -93,6 +132,22 @@ SELECT quantile_disc(i, [] ORDER BY g DESC) FROM numbers;
 Empty list in percentile not allowed
 
 statement error
+SELECT quantile_disc(i, 'abc' ORDER BY g DESC) FROM numbers;
+----
+Could not convert string 'abc' to DOUBLE
+
+# and before a term that does not bind
+statement error
+SELECT quantile_disc(i, 1.5 ORDER BY nosuch DESC) FROM numbers;
+----
+PERCENTILEs can only take parameters in the range [0, 1]
+
+statement error
+SELECT quantile_disc(i, 0.25 ORDER BY nosuch DESC) FROM numbers;
+----
+Referenced column "nosuch" not found
+
+statement error
 SELECT quantile_disc(i, NULL ORDER BY g DESC) FROM numbers;
 ----
 must not be NULL
@@ -104,6 +159,11 @@ SELECT quantile_disc(i, [0.25, NULL] ORDER BY g DESC) FROM numbers;
 
 statement error
 SELECT quantile_disc(i, g / 10.0 ORDER BY g DESC) FROM numbers;
+----
+<REGEX>:.*constant.*
+
+statement error
+SELECT quantile_disc(i, (SELECT 0.25) ORDER BY g DESC) FROM numbers;
 ----
 <REGEX>:.*constant.*
 
@@ -132,6 +192,11 @@ EXPLAIN SELECT quantile_disc(i, 0.25 ORDER BY g DESC) FROM numbers;
 query II
 EXPLAIN SELECT quantile_disc(i, 0.25 ORDER BY g DESC), quantile_disc(i, 0.25) FROM numbers;
 ----
+physical_plan	<REGEX>:.*quantile_disc\(#0, #1\).*
+
+query II
+EXPLAIN SELECT quantile_disc(i, 0.25 ORDER BY g DESC), quantile_disc(i, 0.25) FROM numbers;
+----
 physical_plan	<!REGEX>:.*quantile_disc\(#0, #2\).*
 
 # an ascending term and several terms never made the quantile descending
@@ -151,6 +216,19 @@ SELECT quantile_disc(i, 0.25 ORDER BY g + 0 DESC), quantile_disc(i, 0.25 ORDER B
 FROM numbers;
 ----
 30	30	30	30	30	30
+
+# A cast to the type the column has is dropped when the term is bound, which leaves the plain column
+query III
+SELECT quantile_disc(i, 0.25 ORDER BY g::BIGINT DESC), quantile_disc(i, 0.25 ORDER BY CAST(g AS BIGINT) DESC),
+       quantile_disc(i::BIGINT, 0.25 ORDER BY g DESC)
+FROM numbers;
+----
+9	9	9
+
+query II
+SELECT quantile_disc(i, 0.25 ORDER BY i::BIGINT DESC), quantile_disc(i::BIGINT, 0.25 ORDER BY i DESC) FROM numbers;
+----
+30	30
 
 # a value argument that is not a plain column
 query IIII
@@ -199,10 +277,31 @@ EXECUTE fraction(0.25, 0.25);
 ----
 9	30
 
-query II
-EXECUTE fraction('0.25', '0.25');
+statement ok
+PREPARE fraction_of_another_column AS SELECT quantile_disc(i, ? ORDER BY g DESC) FROM numbers;
+
+statement ok
+PREPARE fraction_of_the_values AS SELECT quantile_disc(i, ? ORDER BY i DESC) FROM numbers;
+
+statement error
+EXECUTE fraction_of_another_column('0.25');
 ----
-9	30
+Could not choose a best candidate function
+
+query I
+EXECUTE fraction_of_the_values('0.25');
+----
+30
+
+query I
+EXECUTE fraction_of_another_column(0);
+----
+0
+
+query I
+EXECUTE fraction_of_the_values(0);
+----
+39
 
 # the same column of two tables is two columns
 query III
