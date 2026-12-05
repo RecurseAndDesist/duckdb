@@ -85,6 +85,9 @@ struct MultiFileBindData : public TableFunctionData {
 	MultiFileOptions file_options;
 	vector<LogicalType> types;
 	vector<Identifier> names;
+	//! What the "column_statistics" option gives for each of these columns (MultiFileOptions::BindColumnStatistics):
+	//! one per column, nullptr where the option says nothing about it. Empty when the option is not given
+	vector<unique_ptr<BaseStatistics>> bound_column_statistics;
 	virtual_column_map_t virtual_columns;
 	//! Table column names - set when using COPY tbl FROM file.parquet
 	vector<string> table_columns;

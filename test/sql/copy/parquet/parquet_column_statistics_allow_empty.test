@@ -1,0 +1,125 @@
+# name: test/sql/copy/parquet/parquet_column_statistics_allow_empty.test
+# description: The column_statistics option of a scan that finds no files (allow_empty)
+# group: [parquet]
+
+require parquet
+
+require json
+
+# Such a scan has one column, "empty", and none of the columns the option describes: their entries are not held
+# against it
+query I
+SELECT count(*)
+FROM read_parquet('{TEST_DIR}/column_stats_missing_*.parquet', allow_empty := true,
+    column_statistics := MAP {'c0': MAP {'min': '0', 'max': '9', 'count': 'not-a-count'}, '"s"."x"': MAP {'null_count': '0'}});
+----
+0
+
+query I
+SELECT count(*)
+FROM read_csv('{TEST_DIR}/column_stats_missing_*.csv', allow_empty := true,
+    column_statistics := MAP {'c0': MAP {'min': '0', 'max': '9', 'count': 'not-a-count'}, '"s"."x"': MAP {'null_count': '0'}});
+----
+0
+
+query I
+SELECT count(*)
+FROM read_json('{TEST_DIR}/column_stats_missing_*.json', allow_empty := true,
+    column_statistics := MAP {'c0': MAP {'min': '0', 'max': '9', 'count': 'not-a-count'}, '"s"."x"': MAP {'null_count': '0'}});
+----
+0
+
+# An entry that names its column applies to it
+query II
+EXPLAIN SELECT empty FROM read_parquet('{TEST_DIR}/column_stats_missing_*.parquet', allow_empty := true,
+    column_statistics := MAP {'c0': MAP {'null_count': '0'}, 'empty': MAP {'null_count': '0'}})
+WHERE empty IS NULL;
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+query II
+EXPLAIN SELECT empty FROM read_parquet('{TEST_DIR}/column_stats_missing_*.parquet', allow_empty := true,
+    column_statistics := MAP {'c0': MAP {'null_count': '0'}})
+WHERE empty IS NULL;
+----
+physical_plan	<!REGEX>:(?s).*Empty Result.*
+
+# ... and is checked like that of any other column
+statement error
+SELECT empty
+FROM read_parquet('{TEST_DIR}/column_stats_missing_*.parquet', allow_empty := true,
+    column_statistics := MAP {'empty': MAP {'count': 'not-a-count'}});
+----
+Invalid Input Error: column_statistics: 'count' of 'empty' must be a count, got 'not-a-count'
+
+statement error
+SELECT empty
+FROM read_parquet('{TEST_DIR}/column_stats_missing_*.parquet', allow_empty := true,
+    column_statistics := MAP {'"empty"."x"': MAP {'count': '1'}});
+----
+Invalid Input Error: column_statistics: '"empty"."x"' names no part of column "empty" of type BOOLEAN
+
+# A key that is not a column path is refused, whatever it was meant to name
+statement error
+SELECT empty
+FROM read_parquet('{TEST_DIR}/column_stats_missing_*.parquet', allow_empty := true,
+    column_statistics := MAP {'"missing".x': MAP {'count': '1'}});
+----
+Invalid Input Error: column_statistics: key '"missing".x' is not a quoted column path
+
+statement error
+SELECT count(*)
+FROM read_parquet('{TEST_DIR}/column_stats_missing_*.parquet', allow_empty := true,
+    column_statistics := MAP {'empty': MAP {'count': 'not-a-count'}});
+----
+Invalid Input Error: column_statistics: 'count' of 'empty' must be a count, got 'not-a-count'
+
+# The option is checked when the scan binds, as it is for a scan that finds files: also with the optimizer off, and by
+# the readers that keep no statistics
+statement ok
+PRAGMA disable_optimizer
+
+statement error
+SELECT empty
+FROM read_parquet('{TEST_DIR}/column_stats_missing_*.parquet', allow_empty := true,
+    column_statistics := MAP {'empty': MAP {'count': 'not-a-count'}});
+----
+Invalid Input Error: column_statistics: 'count' of 'empty' must be a count, got 'not-a-count'
+
+statement error
+SELECT empty
+FROM read_parquet('{TEST_DIR}/column_stats_missing_*.parquet', allow_empty := true,
+    column_statistics := MAP {'"missing".x': MAP {'count': '1'}});
+----
+Invalid Input Error: column_statistics: key '"missing".x' is not a quoted column path
+
+statement ok
+PRAGMA enable_optimizer
+
+statement error
+SELECT empty
+FROM read_csv('{TEST_DIR}/column_stats_missing_*.csv', allow_empty := true,
+    column_statistics := MAP {'empty': MAP {'count': 'not-a-count'}});
+----
+Invalid Input Error: column_statistics: 'count' of 'empty' must be a count, got 'not-a-count'
+
+statement error
+SELECT empty
+FROM read_csv('{TEST_DIR}/column_stats_missing_*.csv', allow_empty := true,
+    column_statistics := MAP {'"empty"."x"': MAP {'count': '1'}});
+----
+Invalid Input Error: column_statistics: '"empty"."x"' names no part of column "empty" of type BOOLEAN
+
+statement error
+SELECT empty
+FROM read_json('{TEST_DIR}/column_stats_missing_*.json', allow_empty := true,
+    column_statistics := MAP {'empty': MAP {'count': 'not-a-count'}});
+----
+Invalid Input Error: column_statistics: 'count' of 'empty' must be a count, got 'not-a-count'
+
+statement error
+SELECT empty
+FROM read_json('{TEST_DIR}/column_stats_missing_*.json', allow_empty := true,
+    column_statistics := MAP {'"missing".x': MAP {'count': '1'}});
+----
+Invalid Input Error: column_statistics: key '"missing".x' is not a quoted column path
