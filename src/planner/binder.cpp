@@ -461,7 +461,7 @@ bool Binder::OptimizerDisabled(OptimizerType type) {
 void Binder::DisableOptimizer(OptimizerType type) {
 	auto index = static_cast<idx_t>(type);
 	if (!OptimizerTypeIsValid(type)) {
-		throw InvalidInputException("Optimizer type %d cannot be disabled: it is not an optimizer", index);
+		throw BinderException("Optimizer type %d cannot be disabled: it is not an optimizer", index);
 	}
 	auto name = OptimizerTypeToString(type);
 	if (index >= QueryOptimizers::CAPACITY) {
@@ -470,7 +470,7 @@ void Binder::DisableOptimizer(OptimizerType type) {
 	auto &optimizers = GetQueryOptimizers();
 	if (optimizers.used[index]) {
 		// e.g. the lateral unnest that was planned over its left rows needs the filter pushdown that follows
-		throw InvalidInputException(
+		throw BinderException(
 		    "Optimizer \"%s\" can no longer be disabled for this query: a part of it was planned with the optimizer "
 		    "enabled",
 		    name);

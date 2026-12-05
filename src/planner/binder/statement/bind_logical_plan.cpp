@@ -34,7 +34,7 @@ BoundStatement Binder::Bind(LogicalPlanStatement &stmt) {
 	// the plan was planned by another binder, and this one does not know which optimizers that plan relies on
 	auto &optimizers = GetQueryOptimizers();
 	if (optimizers.disabled.any()) {
-		throw InvalidInputException(
+		throw BinderException(
 		    "Optimizers cannot be disabled for a LogicalPlanStatement: its plan was planned by another binder");
 	}
 	optimizers.used.set();

@@ -65,7 +65,7 @@ void DisablePreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperat
 const string REFUSED = "can no longer be disabled for this query";
 
 ExceptionMatcher<Catch::Matchers::StdString::ContainsMatcher> Refused() {
-	return ExceptionMatches(ExceptionType::INVALID_INPUT, Catch::Contains(REFUSED));
+	return ExceptionMatches(ExceptionType::BINDER, Catch::Contains(REFUSED));
 }
 
 void RegisterDisablingExtensions(DBConfig &config) {
@@ -254,9 +254,8 @@ TEST_CASE("An optimizer disabled on a binder is disabled for the query of that b
 		}
 		for (auto type :
 		     {OptimizerType::INVALID, static_cast<OptimizerType>(100), static_cast<OptimizerType>(100000)}) {
-			REQUIRE_THROWS_MATCHES(
-			    planner.binder->DisableOptimizer(type), std::exception,
-			    ExceptionMatches(ExceptionType::INVALID_INPUT, Catch::Contains("is not an optimizer")));
+			REQUIRE_THROWS_MATCHES(planner.binder->DisableOptimizer(type), std::exception,
+			                       ExceptionMatches(ExceptionType::BINDER, Catch::Contains("is not an optimizer")));
 			REQUIRE(!planner.binder->OptimizerDisabled(type));
 		}
 	}
@@ -567,7 +566,7 @@ TEST_CASE("Nothing is disabled for a plan that another binder planned", "[optimi
 		Planner planner(context);
 		planner.binder->DisableOptimizer(OptimizerType::FILTER_PUSHDOWN);
 		REQUIRE_THROWS_MATCHES(planner.CreatePlan(planned()), std::exception,
-		                       ExceptionMatches(ExceptionType::INVALID_INPUT, Catch::Contains(planned_elsewhere)));
+		                       ExceptionMatches(ExceptionType::BINDER, Catch::Contains(planned_elsewhere)));
 	}
 	{
 		Planner planner(context);
@@ -575,4 +574,31 @@ TEST_CASE("Nothing is disabled for a plan that another binder planned", "[optimi
 		REQUIRE_THROWS_MATCHES(planner.binder->DisableOptimizer(OptimizerType::JOIN_ORDER), std::exception, Refused());
 	}
 	con.Rollback();
+}
+
+TEST_CASE("A refused call leaves the transaction of the statement usable", "[optimizer]") {
+	DBConfig db_config;
+	RegisterDisablingExtensions(db_config);
+	DuckDB db(nullptr, &db_config);
+	Connection con(db);
+	CreateTables(con);
+
+	// the refusal is a BinderException: raised while the statement is planned, before anything of it has run. A
+	// transaction that survives the errors of the parser and the binder survives it
+	REQUIRE_NO_FAIL(con.Query("SET default_transaction_invalidation_policy = 'SYNTACTIC_ERRORS_DO_NOT_INVALIDATE'"));
+	REQUIRE_NO_FAIL(con.Query("BEGIN"));
+	REQUIRE_NO_FAIL(con.Query("INSERT INTO guarded VALUES (3, '[3]')"));
+	auto error = RunDisabled(con, GUARDED_UNNEST, DisableAt::PRE_OPTIMIZE, {OptimizerType::FILTER_PUSHDOWN});
+	REQUIRE(error.find("Binder Error") != string::npos);
+	REQUIRE(error.find(REFUSED) != string::npos);
+	error = RunDisabled(con, GUARDED_UNNEST, DisableAt::PRE_BIND, {static_cast<OptimizerType>(100)});
+	REQUIRE(error.find("Binder Error") != string::npos);
+	REQUIRE(error.find("is not an optimizer") != string::npos);
+	// the transaction goes on and commits
+	auto result = con.Query(GUARDED_UNNEST);
+	REQUIRE(CHECK_COLUMN(result, 0, {1, 1, 3}));
+	REQUIRE(CHECK_COLUMN(result, 1, {1, 2, 3}));
+	REQUIRE_NO_FAIL(con.Query("COMMIT"));
+	result = con.Query("SELECT count(*) FROM guarded");
+	REQUIRE(CHECK_COLUMN(result, 0, {3}));
 }

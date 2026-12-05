@@ -444,8 +444,8 @@ public:
 	DUCKDB_API bool OptimizerDisabled(OptimizerType type);
 	//! Disable an optimizer for the query of this binder only, in addition to the disabled_optimizers setting.
 	//! To be called before the statement is planned: by the owner of a Planner before CreatePlan, or by a planner
-	//! extension before the statement is bound (the remote pushdown has run by then). Throws if the query was
-	//! already told that the optimizer is enabled, because a part of its plan may rely on that
+	//! extension before the statement is bound (the remote pushdown has run by then). Throws a BinderException if
+	//! the query was already told that the optimizer is enabled, because a part of its plan may rely on that
 	DUCKDB_API void DisableOptimizer(OptimizerType type);
 	void AddTableName(string table_name);
 	void AddReplacementScan(const Identifier &table_name, unique_ptr<TableRef> replacement);
