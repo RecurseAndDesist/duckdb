@@ -128,6 +128,28 @@ bool FilenamePattern::HasUUID() const {
 	return false;
 }
 
+bool FilenamePattern::HasUUIDInFileName() const {
+	bool result = false;
+	for (auto &segment : segments) {
+		if (segment.type == FileNameSegmentType::UUID_V4 || segment.type == FileNameSegmentType::UUID_V7) {
+			result = true;
+			continue;
+		}
+		if (segment.type != FileNameSegmentType::LITERAL) {
+			continue;
+		}
+		if (segment.data.find('?') != string::npos) {
+			// starts the query of a remote URL, which is not part of the name of the file
+			return false;
+		}
+		if (segment.data.find_first_of("/\\") != string::npos) {
+			// a UUID in a directory of the pattern can be dropped again by a ".." that follows it
+			result = false;
+		}
+	}
+	return result;
+}
+
 struct LegacyFilenamePattern {
 	string base;
 	idx_t pos;

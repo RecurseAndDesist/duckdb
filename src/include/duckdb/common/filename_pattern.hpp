@@ -44,6 +44,9 @@ public:
 	static FilenamePattern Deserialize(Deserializer &deserializer);
 
 	bool HasUUID() const;
+	//! Whether the last component of every created path holds a UUID, so that no two created paths are the same
+	//! and none names a file that existed before
+	bool HasUUIDInFileName() const;
 
 	const vector<FileNameSegment> &Segments() const {
 		return segments;

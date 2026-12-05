@@ -114,6 +114,8 @@ public:
 //===--------------------------------------------------------------------===//
 struct PendingFileState {
 	string output_path;
+	//! Whether the filename pattern generated the path under a name that no other file has
+	bool unique_name = false;
 	optional_ptr<CopyToFileInfo> written_file_info;
 };
 
@@ -4589,10 +4591,13 @@ void CopyToFileGlobalState::EnsureDirectory(const string &dir_path) {
 PendingFileState CopyToFileGlobalState::PrepareFileStateLocked(string output_path,
                                                                optional_ptr<const vector<Value>> partition_values) {
 	auto &fs = FileSystem::GetFileSystem(context);
+	bool unique_name = false;
 	if (output_path.empty()) {
 		output_path = op.filename_pattern.CreateFilename(fs, op.file_path, op.file_extension, last_file_offset++);
+		unique_name = op.filename_pattern.HasUUIDInFileName();
 	}
 	auto result = output_files.ReserveFile(context.GetContext(), std::move(output_path), partition_values);
+	result.unique_name = unique_name;
 	output_files.PublishCreatedPath(result, result.output_path);
 	return result;
 }
@@ -4603,7 +4608,7 @@ void CopyToFileGlobalState::RegisterPendingFileStatePathLocked(PendingFileState 
 }
 
 unique_ptr<GlobalFileState> CopyToFileGlobalState::InitializeFileState(PendingFileState pending_file_state) {
-	output_lifecycle.RegisterFile(pending_file_state.output_path);
+	output_lifecycle.RegisterFile(pending_file_state.output_path, pending_file_state.unique_name);
 	auto data = op.function.copy_to_initialize_global(context, *op.bind_data, pending_file_state.output_path);
 	if (pending_file_state.written_file_info && pending_file_state.written_file_info->file_stats) {
 		op.function.copy_to_get_written_statistics(context, *op.bind_data, *data,
@@ -4644,6 +4649,8 @@ CopyToFileGlobalState::CreatePartitionFileStateOpenLocked(FileStateHandle &file_
 	PendingFileStateOpen result;
 	result.pending_file_state =
 	    output_files.ReserveFile(context.GetContext(), std::move(output_path), partition_values);
+	// the file of a partition is always named by the pattern
+	result.pending_file_state.unique_name = op.filename_pattern.HasUUIDInFileName();
 	result.open_job = make_shared_ptr<FileStateOpenJob>();
 	file_state.open_job = result.open_job;
 	return result;

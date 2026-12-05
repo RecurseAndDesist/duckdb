@@ -17,10 +17,14 @@ CopyOutputLifecycle::~CopyOutputLifecycle() {
 	}
 }
 
-CopyOutputOwnership CopyOutputLifecycle::GetOwnership(const string &path) const {
+CopyOutputOwnership CopyOutputLifecycle::GetOwnership(const string &path, bool unique_name) const {
 	auto &fs = FileSystem::GetFileSystem(context);
-	// checking a remote path costs a request for every output file, so a remote output is kept like an existing one
-	if (fs.IsRemoteFile(path) || fs.FileExists(path) || fs.DirectoryExists(path) || fs.IsPipe(path)) {
+	if (fs.IsRemoteFile(path)) {
+		// checking a remote path costs a request for every output file, so a remote output is only owned under a
+		// name that this query generated, and is kept like an existing one otherwise
+		return unique_name ? CopyOutputOwnership::REMOVE_ON_FAILURE : CopyOutputOwnership::PRESERVE;
+	}
+	if (fs.FileExists(path) || fs.DirectoryExists(path) || fs.IsPipe(path)) {
 		return CopyOutputOwnership::PRESERVE;
 	}
 	return CopyOutputOwnership::REMOVE_ON_FAILURE;
@@ -48,6 +52,10 @@ void CopyOutputLifecycle::Cleanup() {
 			fs.RemoveFiles(files_to_remove);
 		} catch (...) { // NOLINT
 			for (auto &file : files_to_remove) {
+				if (fs.IsRemoteFile(file)) {
+					// a request for every file, each with its retries, would hold up the error of the query
+					continue;
+				}
 				try {
 					fs.TryRemoveFile(file);
 				} catch (...) { // NOLINT
@@ -72,8 +80,8 @@ void CopyOutputLifecycle::Cleanup() {
 	}
 }
 
-void CopyOutputLifecycle::RegisterFile(string path) {
-	auto ownership = GetOwnership(path);
+void CopyOutputLifecycle::RegisterFile(string path, bool unique_name) {
+	auto ownership = GetOwnership(path, unique_name);
 	annotated_lock_guard<annotated_mutex> guard(lock);
 	files.push_back({std::move(path), ownership});
 }

@@ -127,15 +127,15 @@ public:
 		}
 		return make_uniq<Handle>(*this, path, flags);
 	}
-	void RemoveFile(Context &, const string &) override {
-		removed_files++;
+	void RemoveFile(Context &, const string &path) override {
+		Remove({path});
 	}
-	bool TryRemoveFile(Context &, const string &) override {
-		removed_files++;
+	bool TryRemoveFile(Context &, const string &path) override {
+		Remove({path});
 		return true;
 	}
 	void RemoveFiles(Context &, const vector<string> &paths) override {
-		removed_files += paths.size();
+		Remove(paths);
 	}
 	int64_t Write(FileHandle &handle, void *, int64_t nr_bytes) override {
 		handle.Cast<Handle>().size += NumericCast<idx_t>(nr_bytes);
@@ -163,10 +163,33 @@ public:
 		return true;
 	}
 
+	vector<string> RemovedPaths() {
+		lock_guard<mutex> guard(lock);
+		auto result = removed_paths;
+		std::sort(result.begin(), result.end());
+		return result;
+	}
+
 	atomic<idx_t> existence_checks {0};
 	atomic<idx_t> opened_files {0};
 	atomic<idx_t> exclusive_opens {0};
 	atomic<idx_t> removed_files {0};
+	atomic<idx_t> removal_requests {0};
+	atomic<bool> fail_removal {false};
+
+private:
+	void Remove(const vector<string> &paths) {
+		removal_requests++;
+		if (fail_removal) {
+			throw IOException("Injected removal failure");
+		}
+		removed_files += paths.size();
+		lock_guard<mutex> guard(lock);
+		removed_paths.insert(removed_paths.end(), paths.begin(), paths.end());
+	}
+
+	mutex lock;
+	vector<string> removed_paths;
 };
 
 struct LifecycleCopyGlobalData : GlobalFunctionData {
@@ -582,27 +605,141 @@ TEST_CASE("COPY to remote storage does not check whether each output file exists
 	REQUIRE(counting.opened_files == 4);
 	REQUIRE(counting.existence_checks == 0);
 	REQUIRE(counting.exclusive_opens == 0);
+
+	// outputs that the query owns by their names cost a successful COPY no request either
+	REQUIRE_NO_FAIL(connection.Query("COPY (SELECT i % 3 AS p, i FROM range(10) t(i)) TO "
+	                                 "'s3://existence-check-test/unique' (FORMAT " +
+	                                 format + ", PARTITION_BY (p), FILENAME_PATTERN 'data_{uuid}')"));
+	REQUIRE(counting.opened_files == 7);
+	REQUIRE(counting.existence_checks == 0);
+	REQUIRE(counting.exclusive_opens == 0);
+	REQUIRE(counting.removal_requests == 0);
 }
 
-TEST_CASE("A failed COPY to remote storage keeps its outputs", "[api][copy]") {
-	DuckDB db(nullptr);
-	Connection connection(db);
-	REQUIRE_NO_FAIL(connection.Query("SET threads=1"));
-	REQUIRE_NO_FAIL(connection.Query("SET async_threads=0"));
-	auto counting_fs = make_uniq<ExistenceCountingFileSystem>();
-	auto &counting = *counting_fs;
-	VirtualFileSystem::Get(*connection.context).RegisterSubSystem(std::move(counting_fs));
+namespace {
 
-	auto info = make_shared_ptr<LifecycleCopyInfo>();
-	info->fail_finalize_after = 1;
-	RegisterLifecycleCopyFunction(db, "copy_remote_failure", info);
-	auto result = connection.Query("COPY (SELECT i AS p, 42 AS v FROM range(4) t(i)) TO "
-	                               "'s3://existence-check-test/failed' (FORMAT copy_remote_failure, PARTITION_BY (p))");
+struct RemoteCopyFailure {
+	//! The options that make the COPY write a directory
+	string options;
+	string source;
+	//! The number of files that are finalized before the injected failure
+	idx_t finalized_files;
+};
+
+const vector<RemoteCopyFailure> &RemoteCopyFailures() {
+	static const vector<RemoteCopyFailure> FAILURES {
+	    {"PARTITION_BY (p)", "SELECT i AS p, 42 AS v FROM range(4) t(i)", 1},
+	    {"FILE_SIZE_BYTES '1B', BATCH_SIZE 2048, PRESERVE_ORDER false", "SELECT i FROM range(8192) t(i)", 1},
+	    {"PER_THREAD_OUTPUT", "SELECT i FROM range(4) t(i)", 0},
+	    {"PARTITION_BY (p), APPEND", "SELECT i AS p, 42 AS v FROM range(4) t(i)", 1},
+	    {"PARTITION_BY (p), OVERWRITE_OR_IGNORE", "SELECT i AS p, 42 AS v FROM range(4) t(i)", 1}};
+	return FAILURES;
+}
+
+// A COPY to a directory of the counting file system that fails when it finalizes a file
+struct FailedRemoteCopy {
+	explicit FailedRemoteCopy(const RemoteCopyFailure &failure_p) : failure(failure_p), connection(db) {
+		REQUIRE_NO_FAIL(connection.Query("SET threads=1"));
+		REQUIRE_NO_FAIL(connection.Query("SET async_threads=0"));
+		auto counting_fs = make_uniq<ExistenceCountingFileSystem>();
+		counting = counting_fs.get();
+		VirtualFileSystem::Get(*connection.context).RegisterSubSystem(std::move(counting_fs));
+		info = make_shared_ptr<LifecycleCopyInfo>();
+		info->fail_finalize_after = failure.finalized_files;
+		RegisterLifecycleCopyFunction(db, "copy_remote_failure", info);
+	}
+
+	//! Runs the COPY and returns its error
+	string Run(const string &filename_pattern) {
+		string pattern_option;
+		if (!filename_pattern.empty()) {
+			pattern_option = ", FILENAME_PATTERN '" + filename_pattern + "'";
+		}
+		auto result = connection.Query("COPY (" + failure.source +
+		                               ") TO 's3://existence-check-test/failed' (FORMAT copy_remote_failure, " +
+		                               failure.options + pattern_option + ")");
+		REQUIRE_FAIL(result);
+		auto error = result->GetError();
+		result.reset();
+		REQUIRE(info->finalized_paths.size() == failure.finalized_files);
+		REQUIRE(info->initialized_paths.size() > failure.finalized_files);
+		return error;
+	}
+
+	const RemoteCopyFailure &failure;
+	DuckDB db {nullptr};
+	Connection connection;
+	optional_ptr<ExistenceCountingFileSystem> counting;
+	shared_ptr<LifecycleCopyInfo> info;
+};
+
+} // namespace
+
+TEST_CASE("A failed COPY to remote storage removes the outputs that it named by a UUID", "[api][copy]") {
+	for (auto &failure : RemoteCopyFailures()) {
+		for (string filename_pattern : {"data_{uuid}", "data_{uuidv7}", "{uuid}_{i}", "nested/data_{uuid}"}) {
+			INFO(failure.options + ", FILENAME_PATTERN " + filename_pattern);
+			FailedRemoteCopy copy(failure);
+			auto error = copy.Run(filename_pattern);
+			REQUIRE(error.find("Injected COPY finalization failure") != string::npos);
+
+			// every output is removed, finalized or not, and no other path
+			auto expected = copy.info->initialized_paths;
+			std::sort(expected.begin(), expected.end());
+			REQUIRE(copy.counting->RemovedPaths() == expected);
+			REQUIRE(copy.counting->removal_requests == 1);
+			// no request is spent on whether an output existed before. APPEND looks for the file of a partition
+			// before it writes it.
+			auto append = StringUtil::Contains(failure.options, "APPEND");
+			REQUIRE(copy.counting->existence_checks == (append ? expected.size() : 0));
+		}
+	}
+}
+
+TEST_CASE("A failed COPY to remote storage keeps the outputs that it did not name by a UUID", "[api][copy]") {
+	for (auto &failure : RemoteCopyFailures()) {
+		// the last component of the path of a file has no UUID: the pattern has none, the UUID names a directory
+		// that ".." can leave again, or the UUID is part of the query of the URL
+		for (string filename_pattern : {"", "data_{i}", "{uuid}/../data_{i}", "{uuid}\\..\\data_{i}", "{uuid}/data_{i}",
+		                                "data_{i}?version={uuid}"}) {
+			if (StringUtil::Contains(failure.options, "APPEND") && !StringUtil::Contains(filename_pattern, "{uuid}")) {
+				// APPEND requires a UUID in the pattern
+				continue;
+			}
+			INFO(failure.options + ", FILENAME_PATTERN " + filename_pattern);
+			FailedRemoteCopy copy(failure);
+			copy.Run(filename_pattern);
+			// whether these outputs existed before is not checked, so none is removed
+			REQUIRE(copy.counting->removal_requests == 0);
+		}
+	}
+}
+
+TEST_CASE("A failed COPY to a single remote file keeps it", "[api][copy]") {
+	RemoteCopyFailure failure {"", "SELECT i FROM range(4) t(i)", 0};
+	FailedRemoteCopy copy(failure);
+	auto result = copy.connection.Query("COPY (" + failure.source +
+	                                    ") TO 's3://existence-check-test/single_{uuid}.test' "
+	                                    "(FORMAT copy_remote_failure, FILENAME_PATTERN 'data_{uuid}')");
 	REQUIRE_FAIL(result);
 	result.reset();
-	REQUIRE(!info->finalized_paths.empty());
-	// whether a remote output existed before is not checked, so none is removed
-	REQUIRE(counting.removed_files == 0);
+	REQUIRE(copy.info->initialized_paths.size() == 1);
+	// the target names the file, the pattern does not, and a UUID in the target is not generated
+	REQUIRE(copy.counting->removal_requests == 0);
+}
+
+TEST_CASE("A failed COPY to remote storage reports its own error when its outputs cannot be removed", "[api][copy]") {
+	for (auto &failure : RemoteCopyFailures()) {
+		INFO(failure.options);
+		FailedRemoteCopy copy(failure);
+		copy.counting->fail_removal = true;
+		auto error = copy.Run("data_{uuid}");
+		REQUIRE(error.find("Injected COPY finalization failure") != string::npos);
+		REQUIRE(error.find("Injected removal failure") == string::npos);
+		// the files are not removed one by one after that, which would cost a request for each of them
+		REQUIRE(copy.counting->removal_requests == 1);
+		REQUIRE(copy.counting->removed_files == 0);
+	}
 }
 
 TEST_CASE("COPY output lifecycle removes owned files after failure", "[api][copy]") {
@@ -639,6 +776,12 @@ TEST_CASE("COPY output lifecycle removes owned files after failure", "[api][copy
 	{
 		CopyOutputLifecycle lifecycle(*connection.context);
 		lifecycle.RegisterFile(existing_path);
+	}
+	REQUIRE(fs.FileExists(existing_path));
+	{
+		// a local file is checked whatever is stated about its name
+		CopyOutputLifecycle lifecycle(*connection.context);
+		lifecycle.RegisterFile(existing_path, true);
 	}
 	REQUIRE(fs.FileExists(existing_path));
 	fs.RemoveFile(existing_path);

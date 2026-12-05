@@ -29,7 +29,9 @@ public:
 	~CopyOutputLifecycle();
 
 public:
-	void RegisterFile(string path) DUCKDB_EXCLUDES(lock);
+	//! Registers an output file. "unique_name" states that this query generated the name of the file, so that the
+	//! file did not exist before the query.
+	void RegisterFile(string path, bool unique_name = false) DUCKDB_EXCLUDES(lock);
 	void RegisterCreatedDirectory(string path) DUCKDB_EXCLUDES(lock);
 	void MarkSuccessful() noexcept DUCKDB_EXCLUDES(lock);
 
@@ -40,7 +42,7 @@ private:
 	};
 
 private:
-	CopyOutputOwnership GetOwnership(const string &path) const DUCKDB_EXCLUDES(lock);
+	CopyOutputOwnership GetOwnership(const string &path, bool unique_name) const DUCKDB_EXCLUDES(lock);
 	void Cleanup() DUCKDB_EXCLUDES(lock);
 
 private:
