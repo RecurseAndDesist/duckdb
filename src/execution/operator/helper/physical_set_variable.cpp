@@ -11,8 +11,26 @@ PhysicalSetVariable::PhysicalSetVariable(PhysicalPlan &physical_plan, const Iden
       name(physical_plan.ArenaRef().MakeString(name_p.GetIdentifierName())) {
 }
 
+PhysicalSetVariable::PhysicalSetVariable(PhysicalPlan &physical_plan, const Identifier &name_p, Value constant_p,
+                                         idx_t estimated_cardinality)
+    : PhysicalOperator(physical_plan, PhysicalOperatorType::SET_VARIABLE, {LogicalType::BOOLEAN},
+                       estimated_cardinality),
+      name(physical_plan.ArenaRef().MakeString(name_p.GetIdentifierName())), constant(std::move(constant_p)) {
+}
+
+InsertionOrderPreservingMap<string> PhysicalSetVariable::ParamsToString() const {
+	InsertionOrderPreservingMap<string> result;
+	if (!IsSink()) {
+		result["Value"] = constant.ToSQLString();
+	}
+	return result;
+}
+
 SourceResultType PhysicalSetVariable::GetDataInternal(ExecutionContext &context, DataChunk &chunk,
                                                       OperatorSourceInput &input) const {
+	if (!IsSink()) {
+		ClientConfig::GetConfig(context.client).SetUserVariable(name, constant);
+	}
 	return SourceResultType::FINISHED;
 }
 
