@@ -1108,6 +1108,43 @@ TEST_CASE("Window SQL export decides on a RANGE frame without a client context",
 	auto refused = LogicalPlanSQLExporter::Export(*connection.context, *plan);
 	REQUIRE(refused.HasError());
 	REQUIRE(refused.GetIssues()[0].message.find("The RANGE frame has a computed ordering key") != string::npos);
+
+	// A boundary that holds its endpoint in place of the offset has no offset to ask, also next to a boundary that
+	// holds one. The binder lowers a frame as a whole, so this is a plan of another writer as well
+	plan =
+	    OptimizeLogicalPlanExportQuery(connection, "SELECT count(*) OVER (ORDER BY a + 1 RANGE BETWEEN NULL::INTEGER "
+	                                               "PRECEDING AND 2 FOLLOWING) FROM (VALUES (1, 0), (2, 1)) t(a, b)");
+	op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
+	REQUIRE(op);
+	auto &half_lowered = op->expressions[0]->Cast<BoundWindowExpression>();
+	REQUIRE(half_lowered.RangeStart());
+	REQUIRE(half_lowered.RangeEnd());
+	half_lowered.RangeStartMutable().reset();
+	REQUIRE(half_lowered.HasRangeOffsets());
+	REQUIRE_NOTHROW(LogicalPlanSQLExporter::Export(*connection.context, *plan));
+	REQUIRE(LogicalPlanSQLExporter::Export(*connection.context, *plan).IsSuccess());
+
+	// The offset under its cast is the second operand of the endpoint function, which is below the cast of the
+	// endpoint to the frame type. The binder puts no cast that can raise on such an offset, so this is a plan of
+	// another writer too
+	plan = OptimizeLogicalPlanExportQuery(connection, "SELECT count(*) OVER (ORDER BY a + 1 RANGE BETWEEN 1 PRECEDING "
+	                                                  "AND 2::BIGINT FOLLOWING) FROM (VALUES (1, 0), (2, 1)) t(a, b)");
+	op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
+	REQUIRE(op);
+	REQUIRE(LogicalPlanSQLExporter::Export(*connection.context, *plan).IsSuccess());
+	auto &cast_endpoint = op->expressions[0]->Cast<BoundWindowExpression>().RangeStartMutable();
+	REQUIRE(BoundCastExpression::IsCast(*cast_endpoint));
+	auto &endpoint_call = BoundCastExpression::ChildMutable(cast_endpoint->Cast<BoundFunctionExpression>());
+	auto &offset_operand = endpoint_call->Cast<BoundFunctionExpression>().GetChildrenMutable()[1];
+	REQUIRE(!offset_operand->CanThrow());
+	const auto offset_type = offset_operand->GetReturnType();
+	offset_operand =
+	    BoundCastExpression::AddCastToType(*connection.context, std::move(offset_operand), LogicalType::TINYINT);
+	offset_operand = BoundCastExpression::AddCastToType(*connection.context, std::move(offset_operand), offset_type);
+	REQUIRE(offset_operand->CanThrow());
+	refused = LogicalPlanSQLExporter::Export(*connection.context, *plan);
+	REQUIRE(refused.HasError());
+	REQUIRE(refused.GetIssues()[0].message.find("The RANGE frame has a computed ordering key") != string::npos);
 	connection.Rollback();
 }
 

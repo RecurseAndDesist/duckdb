@@ -87,9 +87,27 @@ static bool IsStableRangeKey(const Expression &key) {
 
 //! Whether it can be observed that the offset of a RANGE frame is evaluated: the offset has an effect or can raise an
 //! error (IsFoldable excludes a volatile function), or it reads a column or a subquery, whose producer the optimizer
-//! removes with its last reader
-static bool IsObservedRangeOffset(WindowBoundary boundary, const unique_ptr<Expression> &offset) {
-	return BoundWindowExpression::IsRangeOffset(boundary) && (!offset->IsFoldable() || offset->CanThrow());
+//! removes with its last reader. The frame evaluates the offset under the cast to the type its endpoint function
+//! takes it in. The endpoint holds that cast, as its second operand, and the cast can raise where the offset cannot
+static bool IsObservedRangeOffset(WindowBoundary boundary, const unique_ptr<Expression> &offset,
+                                  const unique_ptr<Expression> &endpoint) {
+	if (!BoundWindowExpression::IsRangeOffset(boundary) || !endpoint) {
+		// no offset, or a boundary that holds its endpoint in place of the offset
+		return false;
+	}
+	if (!offset->IsFoldable() || offset->CanThrow()) {
+		return true;
+	}
+	reference<const Expression> call(*endpoint);
+	if (BoundCastExpression::IsCast(call.get())) {
+		call = BoundCastExpression::Child(call.get().Cast<BoundFunctionExpression>());
+	}
+	if (call.get().GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		// a NULL offset has folded its endpoint
+		return false;
+	}
+	auto &operands = call.get().Cast<BoundFunctionExpression>().GetChildren();
+	return operands.size() == 2 && operands[1]->CanThrow();
 }
 
 BoundExpressionSQLExportResult BoundExpressionSQLExportState::ExportWindow(const BoundWindowExpression &expression,
@@ -154,12 +172,14 @@ BoundExpressionSQLExportState::ExportWindowFunction(const BoundWindowExpression 
 		// what it is is written with any offset, and the frame of another key only with offsets whose evaluation
 		// cannot be observed
 		auto &key = *expression.OrderBy()[0].expression;
-		if (!IsStableRangeKey(key) && (IsObservedRangeOffset(expression.WindowStart(), expression.StartExpr()) ||
-		                               IsObservedRangeOffset(expression.WindowEnd(), expression.EndExpr()))) {
+		if (!IsStableRangeKey(key) &&
+		    (IsObservedRangeOffset(expression.WindowStart(), expression.StartExpr(), expression.RangeStart()) ||
+		     IsObservedRangeOffset(expression.WindowEnd(), expression.EndExpr(), expression.RangeEnd()))) {
 			return BoundExpressionSQLExportResult::Failure({BoundExpressionSQLExportState::UnsupportedFeature(
 			    path, "window_range_offset",
-			    "The RANGE frame has a computed ordering key and an offset that is not a constant: the exported text "
-			    "can evaluate the offset for other rows")});
+			    "The RANGE frame has a computed ordering key and an offset whose evaluation can be observed: it is "
+			    "not a constant expression, or it can raise an error, by itself or in its cast to the frame. The "
+			    "exported text can evaluate the offset for other rows")});
 		}
 	}
 
