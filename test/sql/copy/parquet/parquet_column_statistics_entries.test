@@ -1,0 +1,170 @@
+# name: test/sql/copy/parquet/parquet_column_statistics_entries.test
+# description: Every column of a scan takes the column_statistics entries that name it and no others
+# group: [parquet]
+
+require parquet
+
+# The option is part of the scan's bind data: round-trip it through the serializer along with the rest
+statement ok
+SET debug_verify_serializer=true
+
+# 200 columns with disjoint ranges - column c<k> holds k * 1000 .. k * 1000 + 999 - beside a struct, in two files
+statement ok
+SET VARIABLE wide_columns = (
+    SELECT string_agg(format('(i + {0} * 1000)::BIGINT AS c{0}', c), ', ' ORDER BY c) || ', {''x'': i, ''y'': i % 10} AS s'
+    FROM range(200) t(c));
+
+statement ok
+COPY (FROM query('SELECT ' || getvariable('wide_columns') || ' FROM range(0, 500) r(i)'))
+TO '{TEST_DIR}/column_stats_entries_1.parquet' (FORMAT parquet);
+
+statement ok
+COPY (FROM query('SELECT ' || getvariable('wide_columns') || ' FROM range(500, 1000) r(i)'))
+TO '{TEST_DIR}/column_stats_entries_2.parquet' (FORMAT parquet);
+
+# One entry per column, each with the bounds of its own column
+statement ok
+SET VARIABLE wide_stats = (
+    SELECT map_from_entries(list({'key': format('"c{}"', c),
+                                  'value': MAP {'min': (c * 1000)::VARCHAR, 'max': (c * 1000 + 999)::VARCHAR,
+                                                'count': '1000', 'null_count': '0', 'distinct_count': '1000'}}
+                                 ORDER BY c))
+    FROM range(200) t(c));
+
+query I
+SELECT cardinality(getvariable('wide_stats'));
+----
+200
+
+# A filter inside a column's own bounds keeps its rows: the bounds of any other column would have pruned them
+query IIII
+SELECT count(*) FILTER (c0 >= 500), count(*) FILTER (c1 >= 1500), count(*) FILTER (c137 >= 137500),
+       count(*) FILTER (c199 >= 199500)
+FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
+    column_statistics := getvariable('wide_stats'));
+----
+500	500	500	500
+
+query I
+SELECT count(*)
+FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
+    column_statistics := getvariable('wide_stats'))
+WHERE c0 >= 500;
+----
+500
+
+query I
+SELECT count(*)
+FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
+    column_statistics := getvariable('wide_stats'))
+WHERE c137 >= 137500;
+----
+500
+
+query I
+SELECT count(*)
+FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
+    column_statistics := getvariable('wide_stats'))
+WHERE c199 > 199998;
+----
+1
+
+query I
+SELECT count(*)
+FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
+    column_statistics := getvariable('wide_stats'))
+WHERE c137 > 137999;
+----
+0
+
+# ... on both sides of a join, and in a scan that is referenced twice
+query II
+SELECT count(*), sum(b.c198)
+FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
+         column_statistics := getvariable('wide_stats')) a
+JOIN read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
+         column_statistics := getvariable('wide_stats')) b USING (c0)
+WHERE a.c7 >= 7990 AND b.c150 < 150995;
+----
+5	994960
+
+query I
+WITH scan AS (
+    SELECT * FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
+        column_statistics := getvariable('wide_stats')))
+SELECT count(*) FROM scan a JOIN scan b ON a.c3 = b.c3 WHERE a.c42 >= 42900 AND b.c99 < 99950;
+----
+50
+
+# Entries of several columns, of a struct and of its fields, in any order
+query III
+SELECT count(*) FILTER (s.x >= 900), count(*) FILTER (s.y >= 5), count(*) FILTER (c2 >= 2500)
+FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
+    column_statistics := MAP {'"s"."x"': MAP {'min': '0', 'max': '999'},
+                              'c1': MAP {'min': '1000', 'max': '1999'},
+                              's': MAP {'count': '1000', 'null_count': '0'},
+                              '"c2"': MAP {'min': '2000', 'max': '2999'},
+                              '"s"."y"': MAP {'min': '0', 'max': '9'}});
+----
+100	500	500
+
+query I
+SELECT count(*)
+FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
+    column_statistics := MAP {'"s"."x"': MAP {'min': '0', 'max': '999'},
+                              'c1': MAP {'min': '1000', 'max': '1999'},
+                              's': MAP {'count': '1000', 'null_count': '0'},
+                              '"c2"': MAP {'min': '2000', 'max': '2999'},
+                              '"s"."y"': MAP {'min': '0', 'max': '9'}})
+WHERE s.y >= 5 AND s.x >= 900 AND c2 >= 2950;
+----
+25
+
+# Several keys can name one column: an unquoted name, a quoted one, either in any case
+query I
+SELECT count(*)
+FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
+    column_statistics := MAP {'C5': MAP {'min': '5000'}, '"c5"': MAP {'max': '5999'}, '"C5"': MAP {'null_count': '0'}})
+WHERE c5 >= 5600;
+----
+400
+
+# A key that names no column is still found among many that do, and is the one reported
+statement error
+SELECT count(*)
+FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
+    column_statistics := map_concat(getvariable('wide_stats'), MAP {'"c200"': MAP {'min': '0', 'max': '1'}}));
+----
+column_statistics: '"c200"' names no column of the scan
+
+statement error
+SELECT count(*)
+FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
+    column_statistics := map_concat(getvariable('wide_stats'), MAP {'"s"."z"': MAP {'min': '0', 'max': '1'}}));
+----
+names no part of column "s"
+
+statement error
+SELECT count(*)
+FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
+    column_statistics := map_concat(getvariable('wide_stats'), MAP {'c17': MAP {'count': 'some'}}));
+----
+must be a count
+
+# A scan whose files are all pruned away keeps the option through the serializer
+query I
+SELECT count(*)
+FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
+    filename := true, column_statistics := getvariable('wide_stats'))
+WHERE filename = 'no such file' AND c137 >= 137500;
+----
+0
+
+# A column the option names is found whatever the scan projects, and the generated columns have no entry
+query II
+SELECT count(*), count(DISTINCT filename)
+FROM read_parquet(['{TEST_DIR}/column_stats_entries_1.parquet', '{TEST_DIR}/column_stats_entries_2.parquet'],
+    filename := true, column_statistics := getvariable('wide_stats'))
+WHERE c199 >= 199250 AND c0 < 750;
+----
+500	2

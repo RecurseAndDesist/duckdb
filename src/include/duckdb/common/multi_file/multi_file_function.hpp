@@ -160,6 +160,7 @@ public:
 			result->types = return_types;
 			result->names = names;
 			result->columns = MultiFileColumnDefinition::ColumnsFromNamesAndTypes(result->names, result->types);
+			result->file_options.VerifyColumnStatistics(context.GetContext(), result->names, result->types);
 			return std::move(result);
 		}
 

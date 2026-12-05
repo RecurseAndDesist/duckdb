@@ -1,0 +1,194 @@
+# name: test/sql/copy/parquet/parquet_column_statistics_entries_plan.test
+# description: The optimizer sees, for every column of a scan, the column_statistics entries that name it, in order
+# group: [parquet]
+
+require parquet
+
+# The option is part of the scan's bind data: round-trip it through the serializer along with the rest
+statement ok
+SET debug_verify_serializer=true
+
+# 200 columns with disjoint ranges - column c<k> holds k * 1000 .. k * 1000 + 999 - beside a struct, in two files
+statement ok
+SET VARIABLE wide_columns = (
+    SELECT string_agg(format('(i + {0} * 1000)::BIGINT AS c{0}', c), ', ' ORDER BY c) || ', {''x'': i, ''y'': i % 10} AS s'
+    FROM range(200) t(c));
+
+statement ok
+COPY (FROM query('SELECT ' || getvariable('wide_columns') || ' FROM range(0, 500) r(i)'))
+TO '{TEST_DIR}/column_stats_entries_plan_1.parquet' (FORMAT parquet);
+
+statement ok
+COPY (FROM query('SELECT ' || getvariable('wide_columns') || ' FROM range(500, 1000) r(i)'))
+TO '{TEST_DIR}/column_stats_entries_plan_2.parquet' (FORMAT parquet);
+
+# One entry per column, each with the bounds of its own column
+statement ok
+SET VARIABLE wide_stats = (
+    SELECT map_from_entries(list({'key': format('"c{}"', c),
+                                  'value': MAP {'min': (c * 1000)::VARCHAR, 'max': (c * 1000 + 999)::VARCHAR,
+                                                'count': '1000', 'null_count': '0', 'distinct_count': '1000'}}
+                                 ORDER BY c))
+    FROM range(200) t(c));
+
+# Without the option a scan of two files has no statistics: the filter stays
+query II
+EXPLAIN SELECT c0 FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'])
+WHERE c137 > 137999;
+----
+physical_plan	<!REGEX>:(?s).*Empty Result.*
+
+# With it, a filter outside a column's bounds is pruned: the first column, one in the middle and the last
+query II
+EXPLAIN SELECT c0 FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'],
+    column_statistics := getvariable('wide_stats'))
+WHERE c0 > 999;
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+query II
+EXPLAIN SELECT c0 FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'],
+    column_statistics := getvariable('wide_stats'))
+WHERE c137 > 137999;
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+query II
+EXPLAIN SELECT c0 FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'],
+    column_statistics := getvariable('wide_stats'))
+WHERE c199 < 199000;
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+# ... and a filter inside them is not: the bounds are those of the column itself, not of a neighbour
+query II
+EXPLAIN SELECT c0 FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'],
+    column_statistics := getvariable('wide_stats'))
+WHERE c137 >= 137500;
+----
+physical_plan	<!REGEX>:(?s).*Empty Result.*
+
+query II
+EXPLAIN SELECT c0 FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'],
+    column_statistics := getvariable('wide_stats'))
+WHERE c199 >= 199000;
+----
+physical_plan	<!REGEX>:(?s).*Empty Result.*
+
+# Both sides of a join have them
+query II
+EXPLAIN SELECT a.c0
+FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'],
+         column_statistics := getvariable('wide_stats')) a
+JOIN read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'],
+         column_statistics := getvariable('wide_stats')) b USING (c0)
+WHERE b.c150 > 150999;
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+# A scan that is referenced twice keeps them in each reference
+query II
+EXPLAIN WITH scan AS (
+    SELECT * FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'],
+        column_statistics := getvariable('wide_stats')))
+SELECT a.c0 FROM scan a JOIN scan b ON a.c3 = b.c3 WHERE b.c99 > 99999;
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+# Several keys can name one column - an unquoted name, a quoted one, either in any case. They apply in the option's
+# order: here the last one narrows the first
+query II
+EXPLAIN SELECT c0 FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'],
+    column_statistics := MAP {'c5': MAP {'min': '5000', 'max': '5999'}, 'c6': MAP {'min': '6000', 'max': '6999'},
+                              '"C5"': MAP {'min': '5000', 'max': '5099'}})
+WHERE c5 > 5500;
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+# ... and here the last one widens it again
+query II
+EXPLAIN SELECT c0 FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'],
+    column_statistics := MAP {'"C5"': MAP {'min': '5000', 'max': '5099'}, 'c6': MAP {'min': '6000', 'max': '6999'},
+                              'c5': MAP {'min': '5000', 'max': '5999'}})
+WHERE c5 > 5500;
+----
+physical_plan	<!REGEX>:(?s).*Empty Result.*
+
+query II
+EXPLAIN SELECT c0 FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'],
+    column_statistics := MAP {'"C5"': MAP {'min': '5000', 'max': '5099'}, 'c6': MAP {'min': '6000', 'max': '6999'},
+                              'c5': MAP {'min': '5000', 'max': '5999'}})
+WHERE c6 > 6999;
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+# Entries of a struct and of its fields, between those of other columns
+query II
+EXPLAIN SELECT c0 FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'],
+    column_statistics := MAP {'"s"."x"': MAP {'min': '0', 'max': '999'},
+                              'c1': MAP {'min': '1000', 'max': '1999'},
+                              's': MAP {'count': '1000', 'null_count': '0'},
+                              '"c2"': MAP {'min': '2000', 'max': '2999'},
+                              '"s"."y"': MAP {'min': '0', 'max': '9'}})
+WHERE s.y > 9;
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+query II
+EXPLAIN SELECT c0 FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'],
+    column_statistics := MAP {'"s"."x"': MAP {'min': '0', 'max': '999'},
+                              'c1': MAP {'min': '1000', 'max': '1999'},
+                              's': MAP {'count': '1000', 'null_count': '0'},
+                              '"c2"': MAP {'min': '2000', 'max': '2999'},
+                              '"s"."y"': MAP {'min': '0', 'max': '9'}})
+WHERE s.x > 999;
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+query II
+EXPLAIN SELECT c0 FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'],
+    column_statistics := MAP {'"s"."x"': MAP {'min': '0', 'max': '999'},
+                              'c1': MAP {'min': '1000', 'max': '1999'},
+                              's': MAP {'count': '1000', 'null_count': '0'},
+                              '"c2"': MAP {'min': '2000', 'max': '2999'},
+                              '"s"."y"': MAP {'min': '0', 'max': '9'}})
+WHERE c2 < 2000;
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+query II
+EXPLAIN SELECT c0 FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'],
+    column_statistics := MAP {'"s"."x"': MAP {'min': '0', 'max': '999'},
+                              'c1': MAP {'min': '1000', 'max': '1999'},
+                              's': MAP {'count': '1000', 'null_count': '0'},
+                              '"c2"': MAP {'min': '2000', 'max': '2999'},
+                              '"s"."y"': MAP {'min': '0', 'max': '9'}})
+WHERE s.y >= 5;
+----
+physical_plan	<!REGEX>:(?s).*Empty Result.*
+
+# A column the option does not name has no statistics, however many it does name
+statement ok
+SET VARIABLE wide_stats_but_one = (
+    SELECT map_from_entries(list(e ORDER BY e.key))
+    FROM (SELECT unnest(map_entries(getvariable('wide_stats'))) AS e)
+    WHERE e.key <> '"c50"');
+
+query I
+SELECT cardinality(getvariable('wide_stats_but_one'));
+----
+199
+
+query II
+EXPLAIN SELECT c0 FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'],
+    column_statistics := getvariable('wide_stats_but_one'))
+WHERE c50 > 50999;
+----
+physical_plan	<!REGEX>:(?s).*Empty Result.*
+
+query II
+EXPLAIN SELECT c0 FROM read_parquet(['{TEST_DIR}/column_stats_entries_plan_1.parquet', '{TEST_DIR}/column_stats_entries_plan_2.parquet'],
+    column_statistics := getvariable('wide_stats_but_one'))
+WHERE c51 > 51999;
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
