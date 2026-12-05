@@ -122,6 +122,7 @@
         "test/optimizer/group_by_top_key_throwing_histogram.test",
         "test/sql/catalog/function/default_table_macro_shadowing.test",
         "test/sql/aggregate/aggregates/mode_rewrite.test",
+        "test/sql/aggregate/aggregates/mode_rewrite_disabled_optimizers.test",
         "test/sql/aggregate/aggregates/mode_rewrite_memory.test",
         "test/sql/aggregate/aggregates/test_approx_quantile.test",
         "test/sql/aggregate/aggregates/test_binned_histogram.test",

@@ -222,7 +222,69 @@ CatalogPushdownResult RemotePushdownOptimizer::Merge(CatalogPushdownResult a, Ca
 	return CatalogPushdownResult::Unknown();
 }
 
+//! Whether an entry of this type can live in a remote catalog. Prepared statements, secrets, ... never do
+static bool IsRemoteEntryType(CatalogType type) {
+	switch (type) {
+	case CatalogType::TABLE_ENTRY:
+	case CatalogType::VIEW_ENTRY:
+	case CatalogType::SCHEMA_ENTRY:
+	case CatalogType::INDEX_ENTRY:
+	case CatalogType::SEQUENCE_ENTRY:
+	case CatalogType::TYPE_ENTRY:
+	case CatalogType::MACRO_ENTRY:
+	case CatalogType::TABLE_MACRO_ENTRY:
+		return true;
+	default:
+		return false;
+	}
+}
+
+//! Whether an ALTER of this type can change an entry of a remote catalog
+static bool IsRemoteAlterType(AlterType type) {
+	switch (type) {
+	case AlterType::ALTER_TABLE:
+	case AlterType::ALTER_VIEW:
+	case AlterType::ALTER_SEQUENCE:
+	case AlterType::CHANGE_OWNERSHIP:
+	case AlterType::SET_COMMENT:
+	case AlterType::SET_COLUMN_COMMENT:
+		return true;
+	case AlterType::ALTER_DATABASE:
+		// renaming a database renames the attachment, which only exists locally
+		return false;
+	default:
+		// ALTER_SCALAR_FUNCTION / ALTER_TABLE_FUNCTION are only built by CreateInfo::GetAlterInfo when a
+		// CREATE resolves an OnCreateConflict, so they never reach the optimizer as a parsed statement
+		return false;
+	}
+}
+
+bool RemotePushdownOptimizer::RewritesStatement(const SQLStatement &statement) {
+	switch (statement.type) {
+	case StatementType::SELECT_STATEMENT:
+	case StatementType::INSERT_STATEMENT:
+	case StatementType::DELETE_STATEMENT:
+	case StatementType::UPDATE_STATEMENT:
+	case StatementType::MERGE_INTO_STATEMENT:
+		return true;
+	case StatementType::CREATE_STATEMENT:
+		return IsRemoteEntryType(statement.Cast<CreateStatement>().info->type);
+	case StatementType::DROP_STATEMENT:
+		return IsRemoteEntryType(statement.Cast<DropStatement>().info->type);
+	case StatementType::ALTER_STATEMENT:
+		return IsRemoteAlterType(statement.Cast<AlterStatement>().info->type);
+	case StatementType::EXPLAIN_STATEMENT:
+		return RewritesStatement(*statement.Cast<ExplainStatement>().stmt);
+	default:
+		return false;
+	}
+}
+
 void RemotePushdownOptimizer::Rewrite(unique_ptr<SQLStatement> &statement) {
+	if (!RewritesStatement(*statement)) {
+		// the one place that says which statements the pushdown looks at
+		return;
+	}
 	CatalogPushdownResult result;
 	switch (statement->type) {
 	case StatementType::SELECT_STATEMENT:
@@ -253,7 +315,8 @@ void RemotePushdownOptimizer::Rewrite(unique_ptr<SQLStatement> &statement) {
 		Rewrite(statement->Cast<ExplainStatement>().stmt);
 		return;
 	default:
-		return;
+		throw InternalException("RemotePushdownOptimizer::Rewrite - no rewrite for a statement of type %s",
+		                        StatementTypeToString(statement->type));
 	}
 	FinishPushdown(statement, result);
 }
@@ -710,21 +773,8 @@ CatalogPushdownResult RemotePushdownOptimizer::RewriteCreateInfo(CreateInfo &inf
 
 CatalogPushdownResult RemotePushdownOptimizer::RewriteStatement(CreateStatement &statement) {
 	auto &info = *statement.info;
+	D_ASSERT(IsRemoteEntryType(info.type));
 	CatalogPushdownResult target;
-	switch (info.type) {
-	case CatalogType::TABLE_ENTRY:
-	case CatalogType::VIEW_ENTRY:
-	case CatalogType::SCHEMA_ENTRY:
-	case CatalogType::INDEX_ENTRY:
-	case CatalogType::SEQUENCE_ENTRY:
-	case CatalogType::TYPE_ENTRY:
-	case CatalogType::MACRO_ENTRY:
-	case CatalogType::TABLE_MACRO_ENTRY:
-		break;
-	default:
-		// an entry type that never lives in a remote catalog (secrets, ...)
-		return CatalogPushdownResult::Unknown();
-	}
 	if (info.temporary) {
 		// temporary entries always live in the local temp catalog
 		target = CatalogPushdownResult::Unknown();
@@ -747,42 +797,14 @@ CatalogPushdownResult RemotePushdownOptimizer::RewriteStatement(CreateStatement 
 
 CatalogPushdownResult RemotePushdownOptimizer::RewriteStatement(DropStatement &statement) {
 	auto &info = *statement.info;
-	switch (info.type) {
-	case CatalogType::TABLE_ENTRY:
-	case CatalogType::VIEW_ENTRY:
-	case CatalogType::SCHEMA_ENTRY:
-	case CatalogType::INDEX_ENTRY:
-	case CatalogType::SEQUENCE_ENTRY:
-	case CatalogType::TYPE_ENTRY:
-	case CatalogType::MACRO_ENTRY:
-	case CatalogType::TABLE_MACRO_ENTRY:
-		break;
-	default:
-		// prepared statements, secrets, ... never live in a remote catalog
-		return CatalogPushdownResult::Unknown();
-	}
+	D_ASSERT(IsRemoteEntryType(info.type));
 	auto target = ResolveDDLTarget(info.GetQualifiedName(), DDLTarget::EXISTING_ENTRY, info.type);
 	return VerifyStatementSupport(statement, std::move(target));
 }
 
 CatalogPushdownResult RemotePushdownOptimizer::RewriteStatement(AlterStatement &statement) {
 	auto &info = *statement.info;
-	switch (info.type) {
-	case AlterType::ALTER_TABLE:
-	case AlterType::ALTER_VIEW:
-	case AlterType::ALTER_SEQUENCE:
-	case AlterType::CHANGE_OWNERSHIP:
-	case AlterType::SET_COMMENT:
-	case AlterType::SET_COLUMN_COMMENT:
-		break;
-	case AlterType::ALTER_DATABASE:
-		// renaming a database renames the attachment, which only exists locally
-		return CatalogPushdownResult::Unknown();
-	default:
-		// ALTER_SCALAR_FUNCTION / ALTER_TABLE_FUNCTION are only built by CreateInfo::GetAlterInfo when a
-		// CREATE resolves an OnCreateConflict, so they never reach the optimizer as a parsed statement
-		return CatalogPushdownResult::Unknown();
-	}
+	D_ASSERT(IsRemoteAlterType(info.type));
 	// COMMENT ON COLUMN targets either a table or a view, the exact type is only resolved at bind time
 	auto entry_type = info.type == AlterType::SET_COLUMN_COMMENT ? CatalogType::TABLE_ENTRY : info.GetCatalogType();
 	auto target = ResolveDDLTarget(info.GetQualifiedName(), DDLTarget::EXISTING_ENTRY, entry_type);

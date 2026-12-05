@@ -164,7 +164,8 @@ void Optimizer::OptimizeStatement(unique_ptr<SQLStatement> &statement) {
 	if (!Settings::Get<EnableOptimizerSetting>(context)) {
 		return;
 	}
-	if (DatabaseManager::Get(context).GetRemoteCatalogCount() > 0) {
+	if (DatabaseManager::Get(context).GetRemoteCatalogCount() > 0 &&
+	    RemotePushdownOptimizer::RewritesStatement(*statement)) {
 		// if we have any remote catalogs attached then pushdown into remote
 		RunOptimizer(OptimizerType::REMOTE_PUSHDOWN, [&]() {
 			RemotePushdownOptimizer optimizer(binder);
