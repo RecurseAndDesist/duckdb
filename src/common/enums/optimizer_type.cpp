@@ -12,7 +12,7 @@ struct DefaultOptimizerType {
 	OptimizerType type;
 };
 
-static const DefaultOptimizerType internal_optimizer_types[] = {
+static constexpr DefaultOptimizerType internal_optimizer_types[] = {
     {"expression_rewriter", OptimizerType::EXPRESSION_REWRITER},
     {"filter_pullup", OptimizerType::FILTER_PULLUP},
     {"filter_pushdown", OptimizerType::FILTER_PUSHDOWN},
@@ -75,6 +75,21 @@ static const DefaultOptimizerType internal_optimizer_types[] = {
     {"constant_propagation", OptimizerType::CONSTANT_PROPAGATION},
     {nullptr, OptimizerType::INVALID}};
 
+//! The largest value of an optimizer in the list
+static constexpr idx_t MaxOptimizerTypeValue() {
+	idx_t result = 0;
+	for (idx_t i = 0; internal_optimizer_types[i].name; i++) {
+		auto value = static_cast<idx_t>(internal_optimizer_types[i].type);
+		result = value > result ? value : result;
+	}
+	return result;
+}
+
+// the list is what makes a value an optimizer (OptimizerTypeIsValid): an enumerator that is missing from it has no
+// name, cannot be disabled, and is not recorded beyond the capacity
+static_assert(MaxOptimizerTypeValue() < OPTIMIZER_TYPE_CAPACITY,
+              "OPTIMIZER_TYPE_CAPACITY has to cover every optimizer in internal_optimizer_types");
+
 string OptimizerTypeToString(OptimizerType type) {
 	for (idx_t i = 0; internal_optimizer_types[i].name; i++) {
 		if (internal_optimizer_types[i].type == type) {
@@ -82,6 +97,15 @@ string OptimizerTypeToString(OptimizerType type) {
 		}
 	}
 	throw InternalException("Invalid optimizer type");
+}
+
+bool OptimizerTypeIsValid(OptimizerType type) {
+	for (idx_t i = 0; internal_optimizer_types[i].name; i++) {
+		if (internal_optimizer_types[i].type == type) {
+			return true;
+		}
+	}
+	return false;
 }
 
 vector<string> ListAllOptimizers() {

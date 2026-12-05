@@ -115,6 +115,13 @@ static void HoistResultCasts(Binder &binder, unique_ptr<LogicalOperator> &root, 
 }
 
 BoundStatement Binder::Bind(LogicalPlanStatement &stmt) {
+	if (parent) {
+		throw InternalException("LogicalPlanStatement should be bound in root binder");
+	}
+	// nothing is known about the planner of the plan, which may depend on any optimizer. This refuses what was
+	// disabled on this binder, so it comes before the plan is taken out of the statement
+	UseEveryOptimizer();
+
 	BoundStatement result;
 	result.types = stmt.plan->types;
 	for (idx_t i = 0; i < result.types.size(); i++) {
@@ -125,9 +132,6 @@ BoundStatement Binder::Bind(LogicalPlanStatement &stmt) {
 	auto &properties = GetStatementProperties();
 	properties.return_type = StatementReturnType::QUERY_RESULT; // TODO could also be something else
 
-	if (parent) {
-		throw InternalException("LogicalPlanStatement should be bound in root binder");
-	}
 	VerifyPlan(context, *result.plan);
 	global_binder_state->bound_tables = GetMaxTableIndex(*result.plan).index + 1;
 	HoistResultCasts(*this, result.plan, result.plan);
