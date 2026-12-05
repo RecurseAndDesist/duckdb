@@ -20,6 +20,10 @@ namespace {
 vector<string> pushed_nodes;
 //! The local expressions the remote catalog was asked to accept
 vector<string> checked_expressions;
+//! Whether the remote catalog says that it executes whole statements
+bool executes_statements = false;
+//! The statements the remote catalog was then asked to execute as a whole. It declines every one of them
+vector<StatementType> checked_statements;
 
 //! A local catalog that accepts query node pushdown, rejects MAP values, and answers every pushed node with
 //! a single "pushed" row
@@ -33,6 +37,9 @@ public:
 	using DuckCatalog::SupportsPushdown;
 
 	bool Supports(RemoteCapability capability) const override {
+		if (capability == RemoteCapability::EXECUTE_STATEMENT) {
+			return executes_statements;
+		}
 		return capability == RemoteCapability::IS_REMOTE || capability == RemoteCapability::EXECUTE_QUERY_NODE;
 	}
 
@@ -40,6 +47,11 @@ public:
 		auto sql = expression.ToString();
 		checked_expressions.push_back(sql);
 		return !StringUtil::Contains(StringUtil::Lower(sql), "map");
+	}
+
+	bool SupportsPushdown(const SQLStatement &statement) override {
+		checked_statements.push_back(statement.type);
+		return false;
 	}
 
 	unique_ptr<TableRef> RemoteExecute(ClientContext &context, unique_ptr<QueryNode> node) override {
@@ -144,6 +156,75 @@ TEST_CASE("Every VALUES cell and select list entry is checked by the remote cata
 	result = con.Query("SELECT count(*) FROM (VALUES (1), (2)) t(x)");
 	REQUIRE(CHECK_COLUMN(result, 0, {2}));
 	REQUIRE(pushed_nodes.empty());
+}
+
+// C++ because the remote catalog is defined here
+TEST_CASE("The remote pushdown looks at every statement that it can rewrite", "[api]") {
+	DBConfig config;
+	StorageExtension::Register(config, "test_pushdown", make_shared_ptr<TestPushdownStorageExtension>());
+	DuckDB db(nullptr, &config);
+	Connection con(db);
+
+	REQUIRE_NO_FAIL(con.Query("ATTACH 'test' AS s (TYPE test_pushdown)"));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE s.tbl AS SELECT range AS i FROM range(5)"));
+	executes_statements = true;
+	auto run = [&](const string &statement) {
+		INFO(statement);
+		pushed_nodes.clear();
+		checked_statements.clear();
+		REQUIRE_NO_FAIL(con.Query(statement));
+	};
+
+	// a statement with a query node is pushed as that node, and so is the statement of an EXPLAIN
+	for (auto &statement :
+	     {"SELECT count(*) FROM s.tbl", "INSERT INTO s.tbl VALUES (7)", "DELETE FROM s.tbl WHERE i = 7",
+	      "UPDATE s.tbl SET i = 8 WHERE i = 7",
+	      "MERGE INTO s.tbl USING (SELECT 1 AS i) src ON tbl.i = src.i WHEN MATCHED THEN DELETE",
+	      "CREATE TABLE from_remote AS SELECT count(*) AS c FROM s.tbl", "EXPLAIN DELETE FROM s.tbl WHERE i = 7"}) {
+		run(statement);
+		REQUIRE(pushed_nodes.size() == 1);
+		REQUIRE(checked_statements.empty());
+	}
+	// a CREATE, DROP or ALTER of an entry in the remote catalog is offered to that catalog as a whole: for every
+	// type of entry that can live there
+	const vector<pair<string, StatementType>> offered {
+	    {"CREATE SCHEMA s.created_schema", StatementType::CREATE_STATEMENT},
+	    {"CREATE TABLE s.created(i INTEGER)", StatementType::CREATE_STATEMENT},
+	    {"CREATE VIEW s.created_view AS SELECT 1 AS one", StatementType::CREATE_STATEMENT},
+	    {"CREATE INDEX created_index ON s.created(i)", StatementType::CREATE_STATEMENT},
+	    {"CREATE SEQUENCE s.created_sequence", StatementType::CREATE_STATEMENT},
+	    {"CREATE TYPE s.created_type AS ENUM ('offered')", StatementType::CREATE_STATEMENT},
+	    {"CREATE MACRO s.created_macro(a) AS a + 1", StatementType::CREATE_STATEMENT},
+	    {"CREATE MACRO s.created_table_macro() AS TABLE SELECT 1 AS one", StatementType::CREATE_STATEMENT},
+	    {"ALTER TABLE s.created ADD COLUMN j INTEGER", StatementType::ALTER_STATEMENT},
+	    {"ALTER VIEW s.created_view RENAME TO renamed_view", StatementType::ALTER_STATEMENT},
+	    {"COMMENT ON TABLE s.created IS 'offered'", StatementType::ALTER_STATEMENT},
+	    {"COMMENT ON COLUMN s.created.i IS 'offered'", StatementType::ALTER_STATEMENT},
+	    {"EXPLAIN DROP VIEW s.renamed_view", StatementType::DROP_STATEMENT},
+	    {"DROP MACRO TABLE s.created_table_macro", StatementType::DROP_STATEMENT},
+	    {"DROP MACRO s.created_macro", StatementType::DROP_STATEMENT},
+	    {"DROP TYPE s.created_type", StatementType::DROP_STATEMENT},
+	    {"DROP INDEX s.created_index", StatementType::DROP_STATEMENT},
+	    {"DROP VIEW s.renamed_view", StatementType::DROP_STATEMENT},
+	    {"DROP TABLE s.created", StatementType::DROP_STATEMENT},
+	    {"DROP SEQUENCE s.created_sequence", StatementType::DROP_STATEMENT},
+	    {"DROP SCHEMA s.created_schema", StatementType::DROP_STATEMENT}};
+	for (auto &statement : offered) {
+		run(statement.first);
+		REQUIRE(pushed_nodes.empty());
+		REQUIRE(checked_statements == vector<StatementType> {statement.second});
+	}
+	// nothing of any other statement reaches the catalog: a prepared statement is not an entry of a catalog, and
+	// the name of a database is local
+	for (auto &statement :
+	     {"PREPARE prepared AS SELECT 1", "EXECUTE prepared", "EXPLAIN EXECUTE prepared", "DEALLOCATE prepared",
+	      "ATTACH ':memory:' AS other", "ALTER DATABASE other SET ALIAS TO renamed", "DETACH renamed",
+	      "SET explain_output = 'all'", "BEGIN", "COMMIT"}) {
+		run(statement);
+		REQUIRE(pushed_nodes.empty());
+		REQUIRE(checked_statements.empty());
+	}
+	executes_statements = false;
 }
 
 TEST_CASE("Planning a long VALUES list with a remote catalog attached is linear", "[api][.]") {
