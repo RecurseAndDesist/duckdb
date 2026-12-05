@@ -205,7 +205,11 @@ EXPLAIN (SQL) SELECT finalize(cast_to_type(samp::STRUCT(count UBIGINT, mean DOUB
 ----
 sql	<REGEX>:(?s).*finalize[(]"system"[.]main[.]to_aggregate_state[(]CAST[(]CAST[(]r0[.]column1 AS STRUCT.*
 
-# the statement fails through its text as it does natively, and passes where no state is converted
+# the statement fails through its text as it does natively, and passes where no state is converted. The mode the file
+# was started with is set again afterwards
+statement ok
+SET VARIABLE verification_mode = current_setting('debug_verify_statement');
+
 foreach mode explain_sql explain_sql_strict
 
 statement ok
@@ -234,7 +238,7 @@ SELECT finalize(cast_to_type(samp, pop)) FROM (VALUES (1)) v(o) LEFT JOIN deviat
 NULL
 
 statement ok
-RESET debug_verify_statement;
+SET debug_verify_statement = getvariable('verification_mode');
 
 endloop
 
