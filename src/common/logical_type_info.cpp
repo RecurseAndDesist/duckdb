@@ -16,6 +16,64 @@ namespace duckdb {
 // Extension Type Info
 //===--------------------------------------------------------------------===//
 
+//! Whether two values are the same value of the same type. A comparison of two values casts them to a common type,
+//! also inside a VARIANT, and equates the two zeros of a floating point type and two INTERVALs that normalize alike:
+//! a DECIMAL and a DOUBLE 0.5 compare equal, and so do 0.0 and -0.0. A function that is bound with such a value
+//! tells them apart.
+static bool ValuesAreIdentical(const Value &lhs, const Value &rhs);
+
+//! The bits of a floating point value: the sign of a zero, the payload of a NaN
+template <class T, class BITS>
+static bool BitsAreIdentical(const T lhs, const T rhs) {
+	return Load<BITS>(const_data_ptr_cast(&lhs)) == Load<BITS>(const_data_ptr_cast(&rhs));
+}
+
+static bool ChildrenAreIdentical(const vector<Value> &lhs, const vector<Value> &rhs) {
+	if (lhs.size() != rhs.size()) {
+		return false;
+	}
+	for (idx_t i = 0; i < lhs.size(); i++) {
+		if (!ValuesAreIdentical(lhs[i], rhs[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool ValuesAreIdentical(const Value &lhs, const Value &rhs) {
+	if (lhs.type() != rhs.type() || lhs.IsNull() != rhs.IsNull()) {
+		return false;
+	}
+	if (lhs.IsNull()) {
+		return true;
+	}
+	if (lhs.type().id() == LogicalTypeId::VARIANT) {
+		// the value a VARIANT holds, under the type it holds it: one value has more than one encoding
+		return ValuesAreIdentical(VariantValue::GetValue(lhs), VariantValue::GetValue(rhs));
+	}
+	if (lhs.type().id() == LogicalTypeId::TYPE) {
+		// the type a TYPE value holds. Two values that hold the same bytes hold the same type. Two that do not can
+		// still hold one type: an extension type inside it has properties of its own, which compare by identity too
+		return StringValue::Get(lhs) == StringValue::Get(rhs) || TypeValue::GetType(lhs) == TypeValue::GetType(rhs);
+	}
+	switch (lhs.type().InternalType()) {
+	case PhysicalType::STRUCT:
+		return ChildrenAreIdentical(StructValue::GetChildren(lhs), StructValue::GetChildren(rhs));
+	case PhysicalType::LIST:
+		return ChildrenAreIdentical(ListValue::GetChildren(lhs), ListValue::GetChildren(rhs));
+	case PhysicalType::ARRAY:
+		return ChildrenAreIdentical(ArrayValue::GetChildren(lhs), ArrayValue::GetChildren(rhs));
+	case PhysicalType::FLOAT:
+		return BitsAreIdentical<float, uint32_t>(lhs.GetValueUnsafe<float>(), rhs.GetValueUnsafe<float>());
+	case PhysicalType::DOUBLE:
+		return BitsAreIdentical<double, uint64_t>(lhs.GetValueUnsafe<double>(), rhs.GetValueUnsafe<double>());
+	case PhysicalType::INTERVAL:
+		return lhs.GetValueUnsafe<interval_t>().SameFields(rhs.GetValueUnsafe<interval_t>());
+	default:
+		return lhs == rhs;
+	}
+}
+
 bool ExtensionTypeInfo::Equals(optional_ptr<ExtensionTypeInfo> lhs, optional_ptr<ExtensionTypeInfo> rhs) {
 	// Either both are null, or both are the same, so they are equal
 	if (lhs.get() == rhs.get()) {
@@ -34,25 +92,7 @@ bool ExtensionTypeInfo::Equals(optional_ptr<ExtensionTypeInfo> lhs, optional_ptr
 	const auto &rhs_mods = rhs->modifiers;
 	const auto common_mods = MinValue(lhs_mods.size(), rhs_mods.size());
 	for (idx_t i = 0; i < common_mods; i++) {
-		// If the types are not strictly equal, they are not equal
-		auto &lhs_val = lhs_mods[i].value;
-		auto &rhs_val = rhs_mods[i].value;
-
-		if (lhs_val.type() != rhs_val.type()) {
-			return false;
-		}
-
-		// If both are null, its fine
-		if (lhs_val.IsNull() && rhs_val.IsNull()) {
-			continue;
-		}
-
-		// If one is null, the other must be null too
-		if (lhs_val.IsNull() != rhs_val.IsNull()) {
-			return false;
-		}
-
-		if (lhs_val != rhs_val) {
+		if (!ValuesAreIdentical(lhs_mods[i].value, rhs_mods[i].value)) {
 			return false;
 		}
 	}
@@ -67,7 +107,7 @@ bool ExtensionTypeInfo::Equals(optional_ptr<ExtensionTypeInfo> lhs, optional_ptr
 			// Continue
 			continue;
 		}
-		if (kv.second != it->second) {
+		if (!ValuesAreIdentical(kv.second, it->second)) {
 			// Mismatch!
 			return false;
 		}

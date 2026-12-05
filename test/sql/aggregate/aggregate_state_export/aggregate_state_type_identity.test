@@ -1,0 +1,288 @@
+# name: test/sql/aggregate/aggregate_state_export/aggregate_state_type_identity.test
+# description: Two aggregate state types are equal if their aggregates were bound with the same constants of the same types
+# group: [aggregate_state_export]
+
+statement ok
+CREATE TABLE numbers AS SELECT i, i % 5 AS g FROM range(40) t(i);
+
+# the states are kept in temporary tables: a storage version before v2.0.0 does not store a state column
+
+# the same fraction as a DECIMAL and as a DOUBLE: the two quantiles differ, and so do their states
+statement ok
+CREATE TEMP TABLE dec AS SELECT quantile_disc(i, 0.5000000000000001) EXPORT_STATE AS st FROM numbers WHERE g = 0;
+
+statement ok
+CREATE TEMP TABLE dbl AS SELECT quantile_disc(i, 0.5000000000000001::DOUBLE) EXPORT_STATE AS st FROM numbers WHERE g = 0;
+
+query II
+SELECT finalize(dec.st), finalize(dbl.st) FROM dec, dbl;
+----
+20	15
+
+statement error
+SELECT list(finalize(st) ORDER BY o) FROM (SELECT 1 AS o, st FROM dec UNION ALL SELECT 2, st FROM dbl);
+----
+Unimplemented type for cast (AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.5000000000000001::DOUBLE)> -> AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.5000000000000001::DECIMAL(17,16))>)
+
+statement error
+SELECT list(finalize(st) ORDER BY o) FROM (SELECT 1 AS o, st FROM dbl UNION ALL SELECT 2, st FROM dec);
+----
+Unimplemented type for cast (AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.5000000000000001::DECIMAL(17,16))> -> AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.5000000000000001::DOUBLE)>)
+
+statement error
+SELECT finalize(CASE WHEN o = 1 THEN dec.st ELSE dbl.st END) FROM dec, dbl, (VALUES (1), (2)) v(o);
+----
+Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in CASE expression
+
+statement error
+SELECT finalize(combine(dec.st, dbl.st)) FROM dec, dbl;
+----
+Cannot COMBINE aggregate states of "quantile_disc" that were created with different parameters: AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.5000000000000001::DECIMAL(17,16))> <> AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.5000000000000001::DOUBLE)>
+
+statement error
+SELECT finalize(combine(dbl.st, dec.st)) FROM dec, dbl;
+----
+Cannot COMBINE aggregate states of "quantile_disc" that were created with different parameters
+
+statement error
+SELECT finalize(combine_aggr(st)) FROM (SELECT st FROM dec UNION ALL SELECT st FROM dbl);
+----
+Unimplemented type for cast
+
+statement error
+SELECT finalize((list_resize([dec.st], 2, dbl.st))[2]) FROM dec, dbl;
+----
+Unimplemented type for cast
+
+statement error
+SELECT finalize(lag(dec.st, 1, dbl.st) OVER ()) FROM dec, dbl;
+----
+Unimplemented type for cast
+
+statement error
+INSERT INTO dec SELECT st FROM dbl;
+----
+Unimplemented type for cast
+
+statement error
+UPDATE dec SET st = (SELECT st FROM dbl);
+----
+Unimplemented type for cast
+
+query I
+SELECT finalize(st) FROM dec;
+----
+20
+
+query I
+SELECT can_cast_implicitly(dec.st, dbl.st) FROM dec, dbl;
+----
+false
+
+# the state type of an aggregate over a state records the type of the inner state: two inner types make two outer types
+statement error
+SELECT finalize(finalize(combine(x.f, y.f)))
+FROM (SELECT first(st) EXPORT_STATE AS f FROM dec) x, (SELECT first(st) EXPORT_STATE AS f FROM dbl) y;
+----
+Cannot COMBINE aggregate states of "first" that were created with different parameters
+
+statement error
+SELECT finalize(finalize(f))
+FROM (SELECT first(st) EXPORT_STATE AS f FROM dec UNION ALL SELECT first(st) EXPORT_STATE FROM dbl);
+----
+Unimplemented type for cast
+
+query I
+SELECT finalize(finalize(combine(x.f, y.f)))
+FROM (SELECT first(st) EXPORT_STATE AS f FROM dec) x, (SELECT first(st) EXPORT_STATE AS f FROM dec) y;
+----
+20
+
+# an ascending and a descending zero fraction: 0.0 and -0.0 are equal values of one type
+statement ok
+CREATE TEMP TABLE zero_asc AS SELECT quantile_disc(i, 0.0::DOUBLE) EXPORT_STATE AS st FROM numbers;
+
+statement ok
+CREATE TEMP TABLE zero_desc AS SELECT quantile_disc(i, 0.0::DOUBLE ORDER BY i DESC) EXPORT_STATE AS st FROM numbers;
+
+query II
+SELECT finalize(zero_asc.st), finalize(zero_desc.st) FROM zero_asc, zero_desc;
+----
+0	39
+
+statement error
+SELECT finalize(st) FROM (SELECT st FROM zero_asc UNION ALL SELECT st FROM zero_desc);
+----
+Unimplemented type for cast (AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := -0.0::DOUBLE)> -> AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.0::DOUBLE)>)
+
+statement error
+SELECT finalize(CASE WHEN o = 1 THEN zero_asc.st ELSE zero_desc.st END) FROM zero_asc, zero_desc, (VALUES (1), (2)) v(o);
+----
+Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in CASE expression
+
+statement error
+SELECT finalize(combine(zero_asc.st, zero_desc.st)) FROM zero_asc, zero_desc;
+----
+Cannot COMBINE aggregate states of "quantile_disc" that were created with different parameters
+
+statement error
+INSERT INTO zero_asc SELECT st FROM zero_desc;
+----
+Unimplemented type for cast
+
+# the same with a DECIMAL zero
+statement error
+SELECT finalize(st) FROM (SELECT quantile_disc(i, 0.0) EXPORT_STATE AS st FROM numbers
+                          UNION ALL SELECT quantile_disc(i, 0.0 ORDER BY i DESC) EXPORT_STATE FROM numbers);
+----
+Unimplemented type for cast
+
+# a constant is compared as it was bound: two DECIMAL types of one value are two bindings, and so are a DECIMAL
+# and a DOUBLE that finalize alike
+statement error
+SELECT finalize(st) FROM (SELECT quantile_disc(i, 0.5) EXPORT_STATE AS st FROM numbers
+                          UNION ALL SELECT quantile_disc(i, 0.50) EXPORT_STATE FROM numbers);
+----
+Unimplemented type for cast (AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.50::DECIMAL(3,2))> -> AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.5::DECIMAL(2,1))>)
+
+statement error
+SELECT finalize(st) FROM (SELECT quantile_disc(i, 0.5) EXPORT_STATE AS st FROM numbers
+                          UNION ALL SELECT quantile_disc(i, 1 / 2) EXPORT_STATE FROM numbers);
+----
+Unimplemented type for cast (AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.5::DOUBLE)> -> AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.5::DECIMAL(2,1))>)
+
+statement error
+SELECT finalize(combine(x.st, y.st))
+FROM (SELECT quantile_disc(i, 0.5) EXPORT_STATE AS st FROM numbers) x,
+     (SELECT quantile_disc(i, 0.50) EXPORT_STATE AS st FROM numbers) y;
+----
+Cannot COMBINE aggregate states of "quantile_disc" that were created with different parameters
+
+statement error
+SELECT finalize(st) FROM (SELECT quantile_disc(i, [0.5]) EXPORT_STATE AS st FROM numbers
+                          UNION ALL SELECT quantile_disc(i, [0.50]) EXPORT_STATE FROM numbers);
+----
+Unimplemented type for cast
+
+# states of one binding still unify, wherever they come from
+statement ok
+CREATE TEMP TABLE halves AS SELECT quantile_disc(i, 0.25) EXPORT_STATE AS st FROM numbers WHERE g < 2;
+
+statement ok
+INSERT INTO halves SELECT quantile_disc(i, 0.25) EXPORT_STATE FROM numbers WHERE g >= 2;
+
+query II
+SELECT finalize(combine_aggr(st)), count(*) FROM halves;
+----
+9	2
+
+query I
+SELECT finalize(st) FROM (SELECT quantile_disc(i, 0.25) EXPORT_STATE AS st FROM numbers WHERE g < 2
+                          UNION ALL SELECT quantile_disc(i, 0.25) EXPORT_STATE FROM numbers WHERE g >= 2) ORDER BY 1;
+----
+6
+9
+
+query I
+SELECT finalize(CASE WHEN o = 1 THEN x.st ELSE y.st END)
+FROM (SELECT quantile_disc(i, 0.25) EXPORT_STATE AS st FROM numbers WHERE g < 2) x,
+     (SELECT quantile_disc(i, 0.25) EXPORT_STATE AS st FROM numbers WHERE g >= 2) y, (VALUES (1), (2)) v(o) ORDER BY o;
+----
+6
+9
+
+query I
+SELECT finalize(combine(x.st, y.st))
+FROM (SELECT quantile_disc(i, 0.25) EXPORT_STATE AS st FROM numbers WHERE g < 2) x,
+     (SELECT quantile_disc(i, 0.25) EXPORT_STATE AS st FROM numbers WHERE g >= 2) y;
+----
+9
+
+statement ok
+PREPARE fraction AS SELECT finalize(st) FROM (SELECT st FROM halves UNION ALL SELECT quantile_disc(i, $1) EXPORT_STATE FROM numbers) ORDER BY 1;
+
+query I
+EXECUTE fraction(0.25);
+----
+6
+9
+9
+
+statement error
+EXECUTE fraction(0.250);
+----
+Unimplemented type for cast
+
+# a fraction that is no DECIMAL is bound as a DOUBLE, whatever its type was
+query I
+SELECT finalize(st) FROM (SELECT quantile_disc(i, 0.5::FLOAT) EXPORT_STATE AS st FROM numbers
+                          UNION ALL SELECT quantile_disc(i, 0.5::DOUBLE) EXPORT_STATE FROM numbers);
+----
+19
+19
+
+query I
+SELECT finalize(st) FROM (SELECT quantile_disc(i, 1) EXPORT_STATE AS st FROM numbers
+                          UNION ALL SELECT quantile_disc(i, 1.0::DOUBLE) EXPORT_STATE FROM numbers);
+----
+39
+39
+
+# the descending quantile, spelled both ways
+query I
+SELECT finalize(st) FROM (SELECT quantile_disc(i, -0.25) EXPORT_STATE AS st FROM numbers
+                          UNION ALL SELECT quantile_disc(i, 0.25 ORDER BY i DESC) EXPORT_STATE FROM numbers);
+----
+30
+30
+
+# the constants of other aggregates
+query I
+SELECT finalize(st) FROM (SELECT approx_quantile(i, 0.5) EXPORT_STATE AS st FROM numbers
+                          UNION ALL SELECT approx_quantile(i, 0.50) EXPORT_STATE FROM numbers);
+----
+20
+20
+
+query T
+SELECT finalize(st) FROM (SELECT string_agg(i::VARCHAR, ',') EXPORT_STATE AS st FROM numbers WHERE i < 3
+                          UNION ALL SELECT string_agg(i::VARCHAR, ','::VARCHAR) EXPORT_STATE FROM numbers WHERE i > 37);
+----
+0,1,2
+38,39
+
+# a state type that was stored is the type of the same aggregate bound again
+statement ok
+ATTACH '{TEST_DIR}/aggregate_state_type_identity.db' AS stored (STORAGE_VERSION 'v2.0.0');
+
+statement ok
+CREATE TABLE stored.states AS
+SELECT quantile_disc(i, 0.5000000000000001) EXPORT_STATE AS dec, quantile_disc(i, [0.25, 0.5]) EXPORT_STATE AS fractions,
+       string_agg(i::VARCHAR, ',' ORDER BY i DESC) EXPORT_STATE AS ordered
+FROM numbers WHERE g = 0;
+
+statement ok
+DETACH stored;
+
+statement ok
+ATTACH '{TEST_DIR}/aggregate_state_type_identity.db' AS stored;
+
+statement ok
+INSERT INTO stored.states
+SELECT quantile_disc(i, 0.5000000000000001) EXPORT_STATE, quantile_disc(i, [0.25, 0.5]) EXPORT_STATE,
+       string_agg(i::VARCHAR, ',' ORDER BY i DESC) EXPORT_STATE
+FROM numbers WHERE g = 1;
+
+query ITT
+SELECT finalize(dec), finalize(fractions), finalize(ordered) FROM stored.states ORDER BY 1;
+----
+20	[5, 15]	35,30,25,20,15,10,5,0
+21	[6, 16]	36,31,26,21,16,11,6,1
+
+statement error
+INSERT INTO stored.states(dec) SELECT quantile_disc(i, 0.5000000000000001::DOUBLE) EXPORT_STATE FROM numbers;
+----
+Unimplemented type for cast
+
+statement ok
+DETACH stored;
