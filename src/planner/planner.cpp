@@ -240,11 +240,16 @@ void Planner::CreatePlan(SQLStatement &statement) {
 
 	// first bind the tables and columns to the catalog
 	bool parameters_resolved = true;
+	binder->SetParameters(bound_parameters);
+	binder->SetStatementParameters(statement.named_param_map);
+	{
+		// not in the try below: an error of a planner extension is not a statement that the binder cannot bind,
+		// so the operator extensions are not offered the statement in its place
+		auto binding_timer = profiler.StartTimer<MetricPlannerBindingTime>();
+		RunPreBindExtensions(context, *binder, statement);
+	}
 	try {
 		auto binding_timer = profiler.StartTimer<MetricPlannerBindingTime>();
-		binder->SetParameters(bound_parameters);
-		binder->SetStatementParameters(statement.named_param_map);
-		RunPreBindExtensions(context, *binder, statement);
 		auto bound_statement = binder->Bind(statement);
 		binding_timer.EndTimer();
 

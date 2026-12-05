@@ -5,10 +5,14 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/parsed_data/attach_info.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/emptytableref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/planner.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/storage/storage_extension.hpp"
 #include "duckdb/transaction/duck_transaction_manager.hpp"
 
@@ -78,6 +82,15 @@ struct TestPushdownStorageExtension : StorageExtension {
 		};
 	}
 };
+
+//! Whether the pre-bind hook disables the remote pushdown for the statements it sees
+bool disable_pushdown_before_bind = false;
+
+void DisablePushdownPreBind(PlannerExtensionInput &input, SQLStatement &) {
+	if (disable_pushdown_before_bind) {
+		input.binder.DisableOptimizer(OptimizerType::REMOTE_PUSHDOWN);
+	}
+}
 
 string GenerateValuesQuery(idx_t rows) {
 	string sql = "SELECT count(*) FROM (VALUES ";
@@ -225,6 +238,126 @@ TEST_CASE("The remote pushdown looks at every statement that it can rewrite", "[
 		REQUIRE(checked_statements.empty());
 	}
 	executes_statements = false;
+}
+
+// C++ because Binder::DisableOptimizer has no SQL surface, and because the remote catalog is defined here
+TEST_CASE("A statement whose binder has the remote pushdown disabled is not pushed", "[api]") {
+	DBConfig config;
+	StorageExtension::Register(config, "test_pushdown", make_shared_ptr<TestPushdownStorageExtension>());
+	PlannerExtension extension;
+	extension.pre_bind_function = DisablePushdownPreBind;
+	PlannerExtension::Register(config, extension);
+	DuckDB db(nullptr, &config);
+	Connection con(db);
+
+	REQUIRE_NO_FAIL(con.Query("ATTACH 'test' AS s (TYPE test_pushdown)"));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE s.tbl AS SELECT range AS i FROM range(5)"));
+	const string query = "SELECT 1, 2, 3, (SELECT count(*) FROM s.tbl)";
+
+	// the pushdown rewrites the statement before it is bound, through an Optimizer that Planner::CreatePlan creates
+	// over the binder of the Planner. The statement of a PREPARE is pushed by the Planner nested in it
+	for (auto &statement : {query, "PREPARE prepared AS " + query}) {
+		auto plan_statement = [&](bool disable_pushdown) {
+			Parser parser(*con.context);
+			parser.ParseQuery(statement);
+			Planner planner(*con.context);
+			if (disable_pushdown) {
+				planner.binder->DisableOptimizer(OptimizerType::REMOTE_PUSHDOWN);
+			}
+			planner.CreatePlan(std::move(parser.statements[0]));
+		};
+		con.BeginTransaction();
+		pushed_nodes.clear();
+		plan_statement(false);
+		REQUIRE(pushed_nodes.size() == 1);
+		pushed_nodes.clear();
+		plan_statement(true);
+		REQUIRE(pushed_nodes.empty());
+
+		// the setting is untouched, and the next statement is pushed
+		REQUIRE(DBConfig::GetConfig(*con.context).GetDisabledOptimizers().empty());
+		plan_statement(false);
+		REQUIRE(pushed_nodes.size() == 1);
+		con.Rollback();
+	}
+
+	// a pre-bind planner extension is called after the pushdown. Its call is refused: the statement was pushed
+	pushed_nodes.clear();
+	disable_pushdown_before_bind = true;
+	auto result = con.Query(query);
+	disable_pushdown_before_bind = false;
+	REQUIRE(result->HasError());
+	REQUIRE(StringUtil::Contains(result->GetError(), "can no longer be disabled for this query"));
+	REQUIRE(pushed_nodes.size() == 1);
+	// the same for the statement of an EXPLAIN
+	pushed_nodes.clear();
+	REQUIRE_NO_FAIL(con.Query("EXPLAIN " + query));
+	REQUIRE(pushed_nodes.size() == 1);
+	pushed_nodes.clear();
+	disable_pushdown_before_bind = true;
+	result = con.Query("EXPLAIN " + query);
+	disable_pushdown_before_bind = false;
+	REQUIRE(result->HasError());
+	REQUIRE(StringUtil::Contains(result->GetError(), "can no longer be disabled for this query"));
+	REQUIRE(pushed_nodes.size() == 1);
+
+	// the pushdown is asked about for the statements that it looks at, whether or not they read the remote catalog
+	// and whether or not anything is pushed. The extension's call is refused for each of them
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE local_table(i BIGINT)"));
+	disable_pushdown_before_bind = true;
+	for (auto &statement :
+	     {"SELECT 42", "INSERT INTO local_table VALUES (7)", "DELETE FROM local_table WHERE i = 7",
+	      "UPDATE local_table SET i = 8 WHERE i = 7",
+	      "MERGE INTO local_table USING (SELECT 1 AS i) src ON local_table.i = src.i WHEN MATCHED THEN DELETE",
+	      "CREATE TABLE other_table(i BIGINT)", "CREATE VIEW local_view AS SELECT 42", "CREATE SCHEMA local_schema",
+	      "ALTER TABLE local_table ADD COLUMN j INTEGER", "COMMENT ON TABLE local_table IS 'local'",
+	      "ALTER SEQUENCE local_sequence OWNED BY local_table", "DROP TABLE local_table",
+	      "EXPLAIN DELETE FROM local_table WHERE i = 7"}) {
+		INFO(statement);
+		result = con.Query(statement);
+		REQUIRE(result->HasError());
+		REQUIRE(StringUtil::Contains(result->GetError(), "can no longer be disabled for this query"));
+	}
+	// the call is accepted for every other statement, also while the remote catalog is attached, and the statement
+	// of a PREPARE or an EXECUTE is then planned without the pushdown. A prepared statement and a secret are not
+	// entries of a catalog, and the name of a database is local
+	pushed_nodes.clear();
+	const vector<string> not_looked_at {"SET explain_output = 'all'",
+	                                    "BEGIN",
+	                                    "COMMIT",
+	                                    "CREATE SECRET local_secret (TYPE http, BEARER_TOKEN 'local')",
+	                                    "PREPARE not_pushed AS " + query,
+	                                    "EXPLAIN EXECUTE not_pushed",
+	                                    "EXPLAIN PREPARE explained AS " + query,
+	                                    "ATTACH ':memory:' AS other",
+	                                    "ALTER DATABASE other SET ALIAS TO renamed",
+	                                    "DETACH renamed"};
+	for (auto &statement : not_looked_at) {
+		INFO(statement);
+		REQUIRE_NO_FAIL(con.Query(statement));
+	}
+	result = con.Query("EXECUTE not_pushed");
+	REQUIRE(CHECK_COLUMN(result, 3, {5}));
+	REQUIRE_NO_FAIL(con.Query("DEALLOCATE not_pushed"));
+	REQUIRE(pushed_nodes.empty());
+	disable_pushdown_before_bind = false;
+
+	// under the setting the statement is not pushed
+	pushed_nodes.clear();
+	REQUIRE_NO_FAIL(con.Query("SET disabled_optimizers = 'remote_pushdown'"));
+	result = con.Query(query);
+	REQUIRE(CHECK_COLUMN(result, 3, {5}));
+	REQUIRE_NO_FAIL(con.Query("SET disabled_optimizers = ''"));
+	REQUIRE(pushed_nodes.empty());
+
+	// without a remote catalog no statement is pushed, and the extension's call is accepted. So is the call for the
+	// DETACH itself
+	disable_pushdown_before_bind = true;
+	REQUIRE_NO_FAIL(con.Query("DETACH s"));
+	result = con.Query("SELECT 1, 2, 3, (SELECT count(*) FROM range(5))");
+	disable_pushdown_before_bind = false;
+	REQUIRE(CHECK_COLUMN(result, 3, {5}));
+	REQUIRE(pushed_nodes.empty());
 }
 
 TEST_CASE("Planning a long VALUES list with a remote catalog attached is linear", "[api][.]") {

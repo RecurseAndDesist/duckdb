@@ -18,6 +18,10 @@ public:
 	static constexpr const StatementType TYPE = StatementType::LOGICAL_PLAN_STATEMENT;
 
 public:
+	//! A plan that was planned elsewhere. It is optimized under the settings. No optimizer can be disabled for the
+	//! query that binds it, because the plan may depend on any of them: Binder::DisableOptimizer refuses, before
+	//! and after the statement is bound. A planner extension that disables optimizers has to leave statements of
+	//! this type alone
 	explicit LogicalPlanStatement(unique_ptr<LogicalOperator> plan_p)
 	    : SQLStatement(StatementType::LOGICAL_PLAN_STATEMENT), plan(std::move(plan_p)) {};
 
