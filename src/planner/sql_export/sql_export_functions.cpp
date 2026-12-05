@@ -8,6 +8,7 @@
 #include "duckdb/parser/expression/lambda_expression.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_lambda_expression.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
@@ -243,6 +244,38 @@ BoundExpressionSQLExportState::ExportScalarFunction(const BoundFunctionExpressio
 	return BoundExpressionSQLExportResult::Success(std::move(result));
 }
 
+vector<unique_ptr<Expression>>
+BoundExpressionSQLExportState::AggregateBindConstants(const BoundAggregateFunction &function,
+                                                      optional_ptr<const FunctionData> bind_info,
+                                                      const vector<unique_ptr<Expression>> &arguments) {
+	// A bind callback sees the arguments before they are cast to the argument types of the function. An aggregate
+	// that consumes a constant argument there is bound with the constant under the constant's own type, and the
+	// argument that stays in the expression is its cast: quantile_disc(x, 0.5) is bound with a DECIMAL fraction and
+	// keeps a DOUBLE argument. A call written from that argument binds another aggregate wherever the bind tells the
+	// two types apart. The constants an aggregate has to be bound with again are part of its state layout, so the
+	// call is written with those.
+	vector<unique_ptr<Expression>> result;
+	result.resize(arguments.size());
+	bool has_constant_argument = false;
+	for (auto &argument : arguments) {
+		has_constant_argument = has_constant_argument || argument->IsFoldable();
+	}
+	if (!has_constant_argument || !function.HasGetStateTypeCallback()) {
+		return result;
+	}
+	// EXPORT_STATE replaced the return type of the function, which its state layout can be derived from
+	auto aggregate = function;
+	if (function.ReturnsExportedState()) {
+		aggregate.SetReturnType(function.GetLogicalReturnType());
+	}
+	for (auto &constant : aggregate.GetStateType(bind_info).constant_parameters) {
+		if (constant.first < arguments.size()) {
+			result[constant.first] = make_uniq<BoundConstantExpression>(constant.second);
+		}
+	}
+	return result;
+}
+
 BoundAggregateSQLExportResult
 BoundExpressionSQLExportState::BuildAggregateCall(const BoundAggregateExpression &expression,
                                                   const LogicalPlanVerificationPath &path) {
@@ -274,9 +307,11 @@ BoundExpressionSQLExportState::BuildAggregateCall(const BoundAggregateExpression
 		return BoundAggregateSQLExportResult::Failure({BoundExpressionSQLExportState::UnsupportedFunction(
 		    path, std::move(identity), "The bound aggregate requires argument aliases that are not retained")});
 	}
+	auto bind_constants = AggregateBindConstants(function, expression.BindInfo().get(), expression.GetChildren());
 	vector<ChildExpression> source_children;
 	for (idx_t child_index = 0; child_index < expression.GetChildren().size(); child_index++) {
-		source_children.emplace_back(expression.GetChildren()[child_index].get());
+		auto &bind_constant = bind_constants[child_index];
+		source_children.emplace_back(bind_constant ? bind_constant.get() : expression.GetChildren()[child_index].get());
 	}
 	if (expression.GetFilter()) {
 		source_children.emplace_back(expression.GetFilter().get(), LogicalType::BOOLEAN);
