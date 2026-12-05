@@ -860,6 +860,20 @@ TEST_CASE("A failed COPY to remote storage removes the output that APPEND drew a
 	REQUIRE(copy.counting->removal_requests == 1);
 }
 
+TEST_CASE("APPEND to remote storage fails on a file whose name holds no drawn UUID", "[api][copy]") {
+	FailedRemoteCopy copy({"PARTITION_BY (p), APPEND", "SELECT i % 4 AS p, i FROM range(8192) t(i)", 1, false, 1});
+	// the file "fixed" is there in the first partition, and every draw creates its path
+	auto result = copy.connection.Query(
+	    "COPY (" + copy.failure.source + ") TO '" + copy.directory +
+	    "' (FORMAT copy_remote_failure, PARTITION_BY (p), APPEND, FILENAME_PATTERN 'data_{uuid}', "
+	    "FILE_EXTENSION 'x/../fixed')");
+	REQUIRE_FAIL(result);
+	REQUIRE(result->GetError().find("the file exists and its name holds no UUID") != string::npos);
+	result.reset();
+	REQUIRE(copy.counting->removal_requests == 0);
+	REQUIRE(copy.counting->Files() == copy.existing_files);
+}
+
 TEST_CASE("A failed COPY to remote storage keeps the outputs whose name holds no drawn UUID", "[api][copy]") {
 	// the pattern draws no UUID, the UUID names a directory, a ".." in the pattern or in the extension drops it from
 	// the path, or it is part of the query or of the fragment of the URL

@@ -4698,8 +4698,11 @@ void PartitionFileOpenRequest::Run(CopyToFileGlobalState &copy_gstate) {
 	auto output_path = std::move(pending_file_state.output_path);
 	if (copy_gstate.op.overwrite_mode == CopyOverwriteMode::COPY_APPEND) {
 		while (fs.FileExists(output_path)) {
-			if (!copy_gstate.op.filename_pattern.HasUUID()) {
-				throw InternalException("CopyOverwriteMode::COPY_APPEND without {uuid} - and file exists");
+			if (pending_file_state.origin != FileNameOrigin::DRAWN) {
+				// another draw creates the same path again
+				throw IOException("Cannot APPEND to \"%s\": the file exists and its name holds no UUID that "
+				                  "FILENAME_PATTERN draws",
+				                  output_path);
 			}
 			auto filename = copy_gstate.op.filename_pattern.CreateFilename(fs, directory.path,
 			                                                               copy_gstate.op.file_extension, offset);
