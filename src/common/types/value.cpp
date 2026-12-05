@@ -832,9 +832,11 @@ void MapKeyCheck(value_set_t &unique_keys, const Value &key) {
 }
 
 Value Value::MAP(const LogicalType &child_type, vector<Value> values) { // NOLINT
+	auto &key_type = StructType::GetChildType(child_type, 0);
+	auto &value_type = StructType::GetChildType(child_type, 1);
 	vector<Value> map_keys;
 	vector<Value> map_values;
-	value_set_t unique_keys;
+	bool keys_have_key_type = true;
 
 	for (auto &val : values) {
 		D_ASSERT(val.type().InternalType() == PhysicalType::STRUCT);
@@ -842,14 +844,20 @@ Value Value::MAP(const LogicalType &child_type, vector<Value> values) { // NOLIN
 		D_ASSERT(children.size() == 2);
 
 		auto &key = children[0];
-		MapKeyCheck(unique_keys, key);
+		keys_have_key_type = keys_have_key_type && key.type() == key_type;
 
 		map_keys.push_back(key);
 		map_values.push_back(children[1]);
 	}
 
-	auto &key_type = StructType::GetChildType(child_type, 0);
-	auto &value_type = StructType::GetChildType(child_type, 1);
+	if (!keys_have_key_type) {
+		// The overload below casts the keys to the key type and checks the cast keys.
+		// A NULL or duplicate key is reported before a key that fails to cast.
+		value_set_t unique_keys;
+		for (auto &key : map_keys) {
+			MapKeyCheck(unique_keys, key);
+		}
+	}
 	return Value::MAP(key_type, value_type, std::move(map_keys), std::move(map_values));
 }
 
