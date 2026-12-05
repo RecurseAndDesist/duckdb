@@ -49,7 +49,7 @@ LogicalType ExpressionBinder::ResolveCoalesceType(OperatorExpression &op, vector
 			if (!LogicalType::TryGetMaxLogicalType(context, max_type, child_return, max_type, decimal_width_limit)) {
 				throw BinderException(
 				    op, "Cannot mix values of type %s and %s in COALESCE operator - an explicit cast is required",
-				    max_type.ToString(), child_return.ToString());
+				    max_type.ToDetailedString(), child_return.ToDetailedString());
 			}
 		}
 	}

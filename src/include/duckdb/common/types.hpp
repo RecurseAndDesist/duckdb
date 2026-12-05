@@ -619,6 +619,10 @@ public:
 	DUCKDB_API static LogicalType JSON(); // NOLINT
 	DUCKDB_API bool IsJSONType() const;
 	DUCKDB_API bool IsAggregateState() const;
+	//! The name of the type for a message that has to tell two types apart. Every AGGREGATE_STATE type has the same
+	//! name: it is written with the aggregate, its argument types (the same way where an argument is a state), the
+	//! constants it was bound with under their types, and its ORDER BY. Any other type is written as ToString() does
+	DUCKDB_API string ToDetailedString() const;
 };
 
 struct DecimalType {

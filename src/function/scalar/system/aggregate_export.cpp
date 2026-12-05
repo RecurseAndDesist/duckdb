@@ -434,13 +434,11 @@ unique_ptr<FunctionData> BindAggregateState(BindScalarFunctionInput &input) {
 			    left_name->second == right_name->second) {
 				throw BinderException(
 				    "Cannot COMBINE aggregate states of \"%s\" that were created with different parameters: %s <> %s",
-				    StringValue::Get(left_name->second), ExportAggregateFunction::StateTypeToString(left_type),
-				    ExportAggregateFunction::StateTypeToString(right_type));
+				    StringValue::Get(left_name->second), left_type.ToDetailedString(), right_type.ToDetailedString());
 			}
 		}
 		throw BinderException("Cannot COMBINE aggregate states from different functions, %s <> %s",
-		                      ExportAggregateFunction::StateTypeToString(left_type),
-		                      ExportAggregateFunction::StateTypeToString(right_type));
+		                      left_type.ToDetailedString(), right_type.ToDetailedString());
 	}
 
 	if (bound_function.GetName() == "finalize") {
@@ -928,41 +926,6 @@ unique_ptr<ParsedExpression> ExportAggregateFunction::StateToSQL(const LogicalTy
 		arguments.push_back(ConstantExpression::FromValue(orders->second));
 	}
 	return make_uniq<FunctionExpression>(QualifiedName("system", "main", "to_aggregate_state"), std::move(arguments));
-}
-
-string ExportAggregateFunction::StateTypeToString(const LogicalType &type) {
-	auto info = type.GetExtensionInfo();
-	if (!type.IsAggregateState() || !info) {
-		return type.ToString();
-	}
-	auto name = info->properties.find("function_name");
-	auto parameters = info->properties.find("parameters");
-	if (name == info->properties.end() || parameters == info->properties.end() || parameters->second.IsNull() ||
-	    parameters->second.type().id() != LogicalTypeId::LIST) {
-		return type.ToString();
-	}
-	vector<LogicalType> types;
-	map<idx_t, Value> constants;
-	ParseStateParameters(parameters->second, types, constants);
-	vector<string> arguments;
-	for (idx_t i = 0; i < types.size(); i++) {
-		auto entry = constants.find(i);
-		if (entry == constants.end()) {
-			arguments.push_back(StateTypeToString(types[i]));
-			continue;
-		}
-		// two constants that print alike can differ in type, and the aggregate was bound with the typed constant
-		auto &constant = entry->second;
-		auto text = constant.type().id() == LogicalTypeId::VARCHAR ? constant.ToSQLString() : constant.ToString();
-		arguments.push_back(
-		    StringUtil::Format("%s := %s::%s", StateTypeToString(types[i]), text, constant.type().ToString()));
-	}
-	auto result = type.ToString() + "<" + name->second.ToString() + "(" + StringUtil::Join(arguments, ", ");
-	auto orders = info->properties.find("order_bys");
-	if (orders != info->properties.end()) {
-		result += " ORDER BY " + orders->second.ToString();
-	}
-	return result + ")>";
 }
 
 void ExportAggregateFunction::GetSortedStateOrders(const LogicalType &state_type,

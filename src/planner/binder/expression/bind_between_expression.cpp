@@ -31,13 +31,13 @@ BindResult ExpressionBinder::BindExpression(BetweenExpression &expr, idx_t depth
 	                                                  expr.GetExpressionType(), decimal_width_limit)) {
 		throw BinderException(expr,
 		                      "Cannot mix values of type %s and %s in BETWEEN clause - an explicit cast is required",
-		                      input_sql_type.ToString(), lower_sql_type.ToString());
+		                      input_sql_type.ToDetailedString(), lower_sql_type.ToDetailedString());
 	}
 	if (!BoundComparisonExpression::TryBindComparison(context, input_type, upper_sql_type, input_type,
 	                                                  expr.GetExpressionType(), decimal_width_limit)) {
 		throw BinderException(expr,
 		                      "Cannot mix values of type %s and %s in BETWEEN clause - an explicit cast is required",
-		                      input_type.ToString(), upper_sql_type.ToString());
+		                      input_type.ToDetailedString(), upper_sql_type.ToDetailedString());
 	}
 	// add casts (if necessary)
 	input = BoundCastExpression::AddCastToType(context, std::move(input), input_type);

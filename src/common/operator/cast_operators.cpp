@@ -31,7 +31,6 @@
 #include "duckdb/common/types/decimal_helper.hpp"
 #include "duckdb/common/operator/integer_cast_operator.hpp"
 #include "duckdb/common/operator/double_cast_operator.hpp"
-#include "duckdb/function/scalar/generic_common.hpp"
 #include "duckdb/planner/expression.hpp"
 #include "duckdb/common/serializer/binary_deserializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
@@ -62,10 +61,8 @@ ConversionException TryCast::UnimplementedErrorMessage(PhysicalType source, Phys
 }
 
 string TryCast::UnimplementedCastMessage(const LogicalType &source, const LogicalType &target) {
-	// two AGGREGATE_STATE types have one name: say which states they are
-	return StringUtil::Format("Unimplemented type for cast (%s -> %s)",
-	                          ExportAggregateFunction::StateTypeToString(source),
-	                          ExportAggregateFunction::StateTypeToString(target));
+	return StringUtil::Format("Unimplemented type for cast (%s -> %s)", source.ToDetailedString(),
+	                          target.ToDetailedString());
 }
 
 //===--------------------------------------------------------------------===//

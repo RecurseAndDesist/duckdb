@@ -2082,6 +2082,50 @@ bool LogicalType::IsJSONType() const {
 bool LogicalType::IsAggregateState() const {
 	return HasAlias() && GetAlias() == "AGGREGATE_STATE";
 }
+
+string LogicalType::ToDetailedString() const {
+	auto info = GetExtensionInfo();
+	if (!IsAggregateState() || !info) {
+		return ToString();
+	}
+	auto name = info->properties.find("function_name");
+	auto parameters = info->properties.find("parameters");
+	if (name == info->properties.end() || parameters == info->properties.end() || parameters->second.IsNull() ||
+	    parameters->second.type().id() != LogicalTypeId::LIST) {
+		return ToString();
+	}
+	vector<string> arguments;
+	for (auto &parameter : ListValue::GetChildren(parameters->second)) {
+		// a parameter is the type of an argument, or a (type, constant) pair of an aggregate that was bound with
+		// constants: the constant is a VARIANT, NULL for an argument without one
+		if (!parameter.IsNull() && parameter.type().id() == LogicalTypeId::TYPE) {
+			arguments.push_back(TypeValue::GetType(parameter).ToDetailedString());
+			continue;
+		}
+		if (parameter.IsNull() || parameter.type().id() != LogicalTypeId::STRUCT) {
+			return ToString();
+		}
+		auto &entry = StructValue::GetChildren(parameter);
+		if (entry.size() != 2 || entry[0].IsNull() || entry[0].type().id() != LogicalTypeId::TYPE ||
+		    entry[1].type().id() != LogicalTypeId::VARIANT) {
+			return ToString();
+		}
+		auto argument = TypeValue::GetType(entry[0]).ToDetailedString();
+		if (!entry[1].IsNull()) {
+			// two constants that print alike can differ in type, and the aggregate was bound with the typed constant
+			auto constant = VariantValue::GetValue(entry[1]);
+			auto text = constant.type().id() == LogicalTypeId::VARCHAR ? constant.ToSQLString() : constant.ToString();
+			argument += StringUtil::Format(" := %s::%s", text, constant.type().ToString());
+		}
+		arguments.push_back(std::move(argument));
+	}
+	auto result = ToString() + "<" + name->second.ToString() + "(" + StringUtil::Join(arguments, ", ");
+	auto orders = info->properties.find("order_bys");
+	if (orders != info->properties.end()) {
+		result += " ORDER BY " + orders->second.ToString();
+	}
+	return result + ")>";
+}
 //===--------------------------------------------------------------------===//
 // Array Type
 //===--------------------------------------------------------------------===//

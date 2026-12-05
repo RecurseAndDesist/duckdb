@@ -36,10 +36,6 @@ struct ExportAggregateFunction {
 	static unique_ptr<BoundAggregateExpression> Bind(unique_ptr<BoundAggregateExpression> child_aggregate);
 	static void SetStateExport(BoundAggregateExpression &aggregate, LogicalType state_layout);
 	static unique_ptr<ParsedExpression> StateToSQL(const LogicalType &type, unique_ptr<ParsedExpression> value);
-	//! The name of an AGGREGATE_STATE type together with what tells it apart from another one: the aggregate, its
-	//! argument types (written out the same way where an argument is a state), the constants it was bound with under
-	//! their types, and its ORDER BY
-	static string StateTypeToString(const LogicalType &type);
 	//! The per-key (column, modifiers) of the AGGREGATE_STATE type of an ordered aggregate
 	static void GetSortedStateOrders(const LogicalType &state_type, vector<SortedAggregateStateOrder> &orders);
 	//! The serializer of the aggregate whose states a bound combine_aggr accumulates. Returns nullptr for any other

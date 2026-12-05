@@ -32,7 +32,7 @@ Unimplemented type for cast (AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.5
 statement error
 SELECT finalize(CASE WHEN o = 1 THEN dec.st ELSE dbl.st END) FROM dec, dbl, (VALUES (1), (2)) v(o);
 ----
-Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in CASE expression
+Cannot mix values of type AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.5000000000000001::DOUBLE)> and AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.5000000000000001::DECIMAL(17,16))> in CASE expression
 
 statement error
 SELECT finalize(combine(dec.st, dbl.st)) FROM dec, dbl;
@@ -118,7 +118,7 @@ Unimplemented type for cast (AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := -0.
 statement error
 SELECT finalize(CASE WHEN o = 1 THEN zero_asc.st ELSE zero_desc.st END) FROM zero_asc, zero_desc, (VALUES (1), (2)) v(o);
 ----
-Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in CASE expression
+Cannot mix values of type AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := -0.0::DOUBLE)> and AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.0::DOUBLE)> in CASE expression
 
 statement error
 SELECT finalize(combine(zero_asc.st, zero_desc.st)) FROM zero_asc, zero_desc;
