@@ -51,6 +51,11 @@ TEST_CASE("Test the equality of extension type info", "[extension_type_info]") {
 		REQUIRE(PropertiesAreEqual(Value(LogicalType::INTEGER), Value(LogicalType::INTEGER)));
 		REQUIRE(!PropertiesAreEqual(Value(LogicalType::INTEGER), Value::INTEGER(1)));
 		REQUIRE(!PropertiesAreEqual(Value::INTEGER(1), Value(LogicalType::INTEGER)));
+		// a NULL has a type
+		REQUIRE(!PropertiesAreEqual(Value(LogicalType::INTEGER), Value(LogicalType::BIGINT)));
+		REQUIRE(!PropertiesAreEqual(Value(LogicalType::DOUBLE), Value(LogicalType::DECIMAL(2, 1))));
+		REQUIRE(!PropertiesAreEqual(Value(LogicalType::LIST(LogicalType::INTEGER)),
+		                            Value(LogicalType::LIST(LogicalType::BIGINT))));
 	}
 
 	SECTION("values that compare equal and are not the same") {
@@ -81,6 +86,12 @@ TEST_CASE("Test the equality of extension type info", "[extension_type_info]") {
 		                            Value::ARRAY(LogicalType::DOUBLE, {zero, negative_zero})));
 		REQUIRE(!PropertiesAreEqual(Value::STRUCT({{"a", zero}, {"b", zero}}),
 		                            Value::STRUCT({{"a", zero}, {"b", negative_zero}})));
+		// the names of the fields are compared as they are written: the two STRUCT types are equal
+		REQUIRE(Value::STRUCT({{"a", zero}}).type() == Value::STRUCT({{"A", zero}}).type());
+		REQUIRE(PropertiesAreEqual(Value::STRUCT({{"a", zero}}), Value::STRUCT({{"a", zero}})));
+		REQUIRE(!PropertiesAreEqual(Value::STRUCT({{"a", zero}}), Value::STRUCT({{"A", zero}})));
+		REQUIRE(!PropertiesAreEqual(Value::LIST({Value::STRUCT({{"a", zero}})}),
+		                            Value::LIST({Value::STRUCT({{"A", zero}})})));
 	}
 
 	SECTION("a VARIANT is the value it holds, under the type it holds it") {
@@ -99,26 +110,41 @@ TEST_CASE("Test the equality of extension type info", "[extension_type_info]") {
 		REQUIRE(key_count(encoded) == 0);
 		REQUIRE(PropertiesAreEqual(extracted.GetValue(0), encoded));
 		REQUIRE(!PropertiesAreEqual(extracted.GetValue(0), AsVariant(Value::INTEGER(7))));
+		// the keys of an object as they are written
+		REQUIRE(PropertiesAreEqual(AsVariant(Value::STRUCT({{"a", Value::INTEGER(1)}})),
+		                           AsVariant(Value::STRUCT({{"a", Value::INTEGER(1)}}))));
+		REQUIRE(!PropertiesAreEqual(AsVariant(Value::STRUCT({{"a", Value::INTEGER(1)}})),
+		                            AsVariant(Value::STRUCT({{"A", Value::INTEGER(1)}}))));
+	}
 
-		// a TYPE is the type it holds: an extension type whose own property holds 42 in the two encodings is written
-		// as other bytes and is one type
+	SECTION("a TYPE is the type it holds, as it is written") {
+		REQUIRE(PropertiesAreEqual(Value::TYPE(LogicalType::INTEGER), Value::TYPE(LogicalType::INTEGER)));
+		REQUIRE(!PropertiesAreEqual(Value::TYPE(LogicalType::INTEGER), Value::TYPE(LogicalType::BIGINT)));
+		REQUIRE(!PropertiesAreEqual(Value::TYPE(LogicalType::LIST(LogicalType::INTEGER)),
+		                            Value::TYPE(LogicalType::LIST(LogicalType::BIGINT))));
+		// two types that compare equal and that a function bound with one of them tells apart
+		auto nocase = LogicalType::VARCHAR_COLLATION("nocase");
+		auto noaccent = LogicalType::VARCHAR_COLLATION("noaccent");
+		REQUIRE(nocase == noaccent);
+		REQUIRE(PropertiesAreEqual(Value::TYPE(nocase), Value::TYPE(nocase)));
+		REQUIRE(!PropertiesAreEqual(Value::TYPE(nocase), Value::TYPE(noaccent)));
+		REQUIRE(!PropertiesAreEqual(Value::TYPE(nocase), Value::TYPE(LogicalType::VARCHAR)));
+		REQUIRE(!PropertiesAreEqual(Value::TYPE(LogicalType::LIST(nocase)), Value::TYPE(LogicalType::LIST(noaccent))));
+		auto lower = LogicalType::STRUCT({{"a", LogicalType::INTEGER}});
+		auto upper = LogicalType::STRUCT({{"A", LogicalType::INTEGER}});
+		REQUIRE(lower == upper);
+		REQUIRE(!PropertiesAreEqual(Value::TYPE(lower), Value::TYPE(upper)));
+		// an extension type inside it, by its own properties
 		auto holder = [](Value property) {
 			auto info = make_uniq<ExtensionTypeInfo>();
 			info->properties.emplace("property", std::move(property));
 			return Value::TYPE(
 			    LogicalType(LogicalType::INTEGER).WithAlias("HOLDER").WithExtensionInfo(std::move(info)));
 		};
-		REQUIRE(StringValue::Get(holder(extracted.GetValue(0))) != StringValue::Get(holder(encoded)));
-		REQUIRE(PropertiesAreEqual(holder(extracted.GetValue(0)), holder(encoded)));
-		REQUIRE(!PropertiesAreEqual(holder(extracted.GetValue(0)), holder(AsVariant(Value::INTEGER(7)))));
+		REQUIRE(PropertiesAreEqual(holder(Value::DOUBLE(0.5)), holder(Value::DOUBLE(0.5))));
+		REQUIRE(!PropertiesAreEqual(holder(Value::DOUBLE(0.5)), holder(Value::DECIMAL(int16_t(5), 2, 1))));
 		REQUIRE(!PropertiesAreEqual(holder(Value::DOUBLE(0.0)), holder(Value::DOUBLE(-0.0))));
-	}
-
-	SECTION("a TYPE") {
-		REQUIRE(PropertiesAreEqual(Value::TYPE(LogicalType::INTEGER), Value::TYPE(LogicalType::INTEGER)));
-		REQUIRE(!PropertiesAreEqual(Value::TYPE(LogicalType::INTEGER), Value::TYPE(LogicalType::BIGINT)));
-		REQUIRE(!PropertiesAreEqual(Value::TYPE(LogicalType::LIST(LogicalType::INTEGER)),
-		                            Value::TYPE(LogicalType::LIST(LogicalType::BIGINT))));
+		REQUIRE(!PropertiesAreEqual(holder(Value::TYPE(nocase)), holder(Value::TYPE(noaccent))));
 	}
 
 	SECTION("modifiers") {
@@ -128,5 +154,25 @@ TEST_CASE("Test the equality of extension type info", "[extension_type_info]") {
 		REQUIRE(ModifiersAreEqual(Value(LogicalType::INTEGER), Value(LogicalType::INTEGER)));
 		REQUIRE(!ModifiersAreEqual(Value(LogicalType::INTEGER), Value::INTEGER(1)));
 		REQUIRE(!ModifiersAreEqual(Value::DOUBLE(0.0), Value::DOUBLE(-0.0)));
+	}
+
+	SECTION("what is compared is unchanged: only what both sides have") {
+		ExtensionTypeInfo one;
+		one.properties.emplace("property", Value::INTEGER(1));
+		one.modifiers.emplace_back(Value::INTEGER(1));
+		// a property or a modifier that only one side has, and a side without extension info
+		ExtensionTypeInfo more;
+		more.properties.emplace("property", Value::INTEGER(1));
+		more.properties.emplace("other", Value::INTEGER(2));
+		more.modifiers.emplace_back(Value::INTEGER(1));
+		more.modifiers.emplace_back(Value::INTEGER(2));
+		REQUIRE(ExtensionTypeInfo::Equals(&one, &more));
+		REQUIRE(ExtensionTypeInfo::Equals(&more, &one));
+		REQUIRE(ExtensionTypeInfo::Equals(&one, nullptr));
+		REQUIRE(ExtensionTypeInfo::Equals(nullptr, &one));
+		ExtensionTypeInfo other;
+		other.properties.emplace("other", Value::INTEGER(3));
+		REQUIRE(ExtensionTypeInfo::Equals(&one, &other));
+		REQUIRE(!ExtensionTypeInfo::Equals(&more, &other));
 	}
 }

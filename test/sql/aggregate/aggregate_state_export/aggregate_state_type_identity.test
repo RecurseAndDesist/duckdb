@@ -164,6 +164,62 @@ SELECT finalize(st) FROM (SELECT quantile_disc(i, [0.5]) EXPORT_STATE AS st FROM
 ----
 Unimplemented type for cast
 
+# an argument type is compared as it was bound as well: the collation of a VARCHAR and the case of a field name are
+# part of the binding, and two types that differ in them compare equal
+statement ok
+CREATE TEMP TABLE collated AS
+SELECT max(s COLLATE nocase) EXPORT_STATE AS nocase, max(s COLLATE noaccent) EXPORT_STATE AS noaccent
+FROM (VALUES ('a'), ('B')) t(s);
+
+query TT
+SELECT finalize(nocase), finalize(noaccent) FROM collated;
+----
+B	a
+
+statement error
+SELECT finalize(combine(noaccent, nocase)) FROM collated;
+----
+Cannot COMBINE aggregate states of "arg_max" that were created with different parameters: AGGREGATE_STATE<arg_max(VARCHAR('noaccent'), VARCHAR('noaccent'))> <> AGGREGATE_STATE<arg_max(VARCHAR('nocase'), VARCHAR('nocase'))>
+
+statement error
+SELECT finalize(st) FROM (SELECT noaccent AS st FROM collated UNION ALL SELECT nocase FROM collated);
+----
+Unimplemented type for cast (AGGREGATE_STATE<arg_max(VARCHAR('nocase'), VARCHAR('nocase'))> -> AGGREGATE_STATE<arg_max(VARCHAR('noaccent'), VARCHAR('noaccent'))>)
+
+statement error
+SELECT finalize(CASE WHEN o = 1 THEN noaccent ELSE nocase END) FROM collated, (VALUES (1), (2)) v(o);
+----
+Cannot mix values of type
+
+query I
+SELECT can_cast_implicitly(noaccent, nocase) FROM collated;
+----
+false
+
+statement error
+SELECT finalize(finalize(combine(x.f, y.f)))
+FROM (SELECT first(nocase) EXPORT_STATE AS f FROM collated) x, (SELECT first(noaccent) EXPORT_STATE AS f FROM collated) y;
+----
+Cannot COMBINE aggregate states of "first" that were created with different parameters
+
+statement ok
+CREATE TEMP TABLE fields AS SELECT first({'a': i}) EXPORT_STATE AS lower, first({'A': i}) EXPORT_STATE AS upper FROM range(1) t(i);
+
+query TT
+SELECT finalize(lower), finalize(upper) FROM fields;
+----
+{'a': 0}	{'A': 0}
+
+statement error
+SELECT finalize(combine(lower, upper)) FROM fields;
+----
+Cannot COMBINE aggregate states of "first" that were created with different parameters: AGGREGATE_STATE<first(STRUCT(a BIGINT))> <> AGGREGATE_STATE<first(STRUCT(A BIGINT))>
+
+statement error
+SELECT finalize(st) FROM (SELECT lower AS st FROM fields UNION ALL SELECT upper FROM fields);
+----
+Unimplemented type for cast (AGGREGATE_STATE<first(STRUCT(A BIGINT))> -> AGGREGATE_STATE<first(STRUCT(a BIGINT))>)
+
 # states of one binding still unify, wherever they come from
 statement ok
 CREATE TEMP TABLE halves AS SELECT quantile_disc(i, 0.25) EXPORT_STATE AS st FROM numbers WHERE g < 2;

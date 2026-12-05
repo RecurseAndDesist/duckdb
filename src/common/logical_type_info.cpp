@@ -52,13 +52,22 @@ static bool ValuesAreIdentical(const Value &lhs, const Value &rhs) {
 		return ValuesAreIdentical(VariantValue::GetValue(lhs), VariantValue::GetValue(rhs));
 	}
 	if (lhs.type().id() == LogicalTypeId::TYPE) {
-		// the type a TYPE value holds. Two values that hold the same bytes hold the same type. Two that do not can
-		// still hold one type: an extension type inside it has properties of its own, which compare by identity too
-		return StringValue::Get(lhs) == StringValue::Get(rhs) || TypeValue::GetType(lhs) == TypeValue::GetType(rhs);
+		// the type a TYPE value holds, by the bytes it is written as. The comparison of two types leaves out what a
+		// function that is bound with one of them can tell apart: the collation of a VARCHAR, the case of a field name
+		return StringValue::Get(lhs) == StringValue::Get(rhs);
 	}
 	switch (lhs.type().InternalType()) {
-	case PhysicalType::STRUCT:
+	case PhysicalType::STRUCT: {
+		// the names of the fields as they are written: two STRUCT types whose names differ in case are equal
+		auto &lhs_fields = StructType::GetChildTypes(lhs.type());
+		auto &rhs_fields = StructType::GetChildTypes(rhs.type());
+		for (idx_t i = 0; i < lhs_fields.size(); i++) {
+			if (lhs_fields[i].first.GetIdentifierName() != rhs_fields[i].first.GetIdentifierName()) {
+				return false;
+			}
+		}
 		return ChildrenAreIdentical(StructValue::GetChildren(lhs), StructValue::GetChildren(rhs));
+	}
 	case PhysicalType::LIST:
 		return ChildrenAreIdentical(ListValue::GetChildren(lhs), ListValue::GetChildren(rhs));
 	case PhysicalType::ARRAY:
