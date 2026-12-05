@@ -86,16 +86,16 @@ struct MultiFileOptions {
 	DUCKDB_API void SetBoundSchema(const Value &value, ClientContext &context);
 	//! Validate owned declarations before binding or restoring even an empty file list.
 	DUCKDB_API void ValidateBoundSchema() const;
-	//! Set "column_statistics" from an option value - see column_statistics for its shape
+	//! Set "column_statistics" from an option value - see column_statistics for its shape. Every key must be a column
+	//! path. The scan reads the option when it binds (BindColumnStatistics): a value set afterwards does not reach a
+	//! scan that is already bound
 	DUCKDB_API void SetColumnStatistics(Context &context, const Identifier &key, const Value &val);
-	//! Check "column_statistics" against the scan's columns once they are bound: every key must name a column, or a
-	//! part of one, and every value must parse for it. Errors here, at bind, rather than when the optimizer asks.
-	DUCKDB_API void VerifyColumnStatistics(Context &context, const vector<Identifier> &names,
-	                                       const vector<LogicalType> &types) const;
-	//! The statistics the "column_statistics" option gives for a column of the given type, or nullptr when it says
-	//! nothing about it. The bounds are cast to the column's type; a value that does not cast is an error.
-	DUCKDB_API unique_ptr<BaseStatistics> GetColumnStatistics(Context &context, const Identifier &column_name,
-	                                                          const LogicalType &type) const;
+	//! Bind "column_statistics" to the columns of the scan: every key must name a column, or a part of one, and every
+	//! value must parse for it. Returns the statistics the option gives, one per column: the entries that name the
+	//! column or a part of it, applied in the option's order, with the bounds cast to the column's type. nullptr
+	//! where the option says nothing about a column, and no statistics at all when it is not given.
+	DUCKDB_API vector<unique_ptr<BaseStatistics>>
+	BindColumnStatistics(Context &context, const vector<Identifier> &names, const vector<LogicalType> &types) const;
 	//! Set "maximum_sample_files" from an option value - a positive count, or -1 for all files
 	DUCKDB_API void SetMaximumSampleFiles(Context &context, const Identifier &key, const Value &val);
 	//! Set "maximum_sample_files" from an option value, returning false if it is not a valid count
