@@ -18,6 +18,13 @@ TableIndex GetMaxTableIndex(LogicalOperator &op) {
 }
 
 BoundStatement Binder::Bind(LogicalPlanStatement &stmt) {
+	if (parent) {
+		throw InternalException("LogicalPlanStatement should be bound in root binder");
+	}
+	// the plan is optimized with the optimizers of the query that planned it. This can refuse what was disabled
+	// on this binder, so it comes before the plan is taken out of the statement
+	AdoptQueryOptimizers(stmt.optimizers);
+
 	BoundStatement result;
 	result.types = stmt.plan->types;
 	for (idx_t i = 0; i < result.types.size(); i++) {
@@ -28,16 +35,6 @@ BoundStatement Binder::Bind(LogicalPlanStatement &stmt) {
 	auto &properties = GetStatementProperties();
 	properties.return_type = StatementReturnType::QUERY_RESULT; // TODO could also be something else
 
-	if (parent) {
-		throw InternalException("LogicalPlanStatement should be bound in root binder");
-	}
-	// the plan was planned by another binder, and this one does not know which optimizers that plan relies on
-	auto &optimizers = GetQueryOptimizers();
-	if (optimizers.disabled.any()) {
-		throw BinderException(
-		    "Optimizers cannot be disabled for a LogicalPlanStatement: its plan was planned by another binder");
-	}
-	optimizers.used.set();
 	global_binder_state->bound_tables = GetMaxTableIndex(*result.plan).index + 1;
 	return result;
 }

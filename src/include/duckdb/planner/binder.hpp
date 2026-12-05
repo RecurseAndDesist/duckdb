@@ -9,11 +9,9 @@
 #pragma once
 
 #include "duckdb/common/identifier.hpp"
-#include "duckdb/common/bitset.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/enums/join_type.hpp"
 #include "duckdb/common/enums/merge_action_type.hpp"
-#include "duckdb/common/enums/optimizer_type.hpp"
 #include "duckdb/common/enums/statement_type.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/reference_map.hpp"
@@ -34,6 +32,7 @@
 #include "duckdb/planner/joinside.hpp"
 #include "duckdb/planner/bound_constraint.hpp"
 #include "duckdb/planner/logical_operator.hpp"
+#include "duckdb/planner/query_optimizers.hpp"
 #include "duckdb/catalog/catalog_entry/trigger_catalog_entry.hpp"
 #include "duckdb/common/enums/copy_option_mode.hpp"
 #include "duckdb/common/enums/trigger_type.hpp"
@@ -207,19 +206,6 @@ private:
 	idx_t delim_index;
 };
 
-//! The optimizers of one query: which ones are disabled for it, and which ones it was told are enabled.
-//! Used by the binders of the query and by the planners of the statements nested in it (PREPARE, EXECUTE)
-struct QueryOptimizers {
-	//! The sets are indexed by OptimizerType and held inline: every statement asks about every optimizer
-	static constexpr idx_t CAPACITY = 128;
-	using OptimizerSet = bitset<CAPACITY>;
-
-	//! Disabled for this query only (Binder::DisableOptimizer), in addition to the disabled_optimizers setting
-	OptimizerSet disabled;
-	//! The optimizers the query asked about and was told are enabled. The plan may depend on that answer
-	OptimizerSet used;
-};
-
 //! GlobalBinderState is state shared over the ENTIRE query, including subqueries, views, etc
 struct GlobalBinderState {
 	//! The count of bound_tables
@@ -228,11 +214,9 @@ struct GlobalBinderState {
 	StatementProperties prop;
 	//! Binding mode
 	BindingMode mode = BindingMode::STANDARD_BINDING;
-	//! The optimizers disabled for this query and the ones it has used
-	QueryOptimizers optimizers;
-	//! Set for the statement of a PREPARE or an EXECUTE: the state of the query the statement is nested in. The
-	//! statement is planned with the optimizers of that query instead of its own
-	shared_ptr<GlobalBinderState> outer_query;
+	//! The optimizers disabled for this query and the ones it has used. The statement of a PREPARE or an EXECUTE
+	//! is planned by a Planner of its own and shares them with the query it is nested in
+	shared_ptr<QueryOptimizers> optimizers = make_shared_ptr<QueryOptimizers>();
 	//! Table names extracted for BindingMode::EXTRACT_NAMES or BindingMode::EXTRACT_QUALIFIED_NAMES.
 	unordered_set<string> table_names;
 	//! Replacement Scans extracted for BindingMode::EXTRACT_REPLACEMENT_SCANS
@@ -439,14 +423,32 @@ public:
 	BindingMode GetBindingMode();
 	//! Whether the optimizer is disabled for the query of this binder: by DisableOptimizer or by the settings.
 	//! The rewrites that are applied while a statement is planned and the passes of the Optimizer that runs on
-	//! its plan both ask this. Asking records the answer, which is why this is not const: an optimizer that was
-	//! reported as enabled can no longer be disabled for the query
+	//! its plan both ask this. Not const: an answer of "enabled" is recorded, because the plan may then depend on
+	//! the optimizer, and DisableOptimizer refuses that optimizer from then on. Ask only to act on the answer
 	DUCKDB_API bool OptimizerDisabled(OptimizerType type);
 	//! Disable an optimizer for the query of this binder only, in addition to the disabled_optimizers setting.
 	//! To be called before the statement is planned: by the owner of a Planner before CreatePlan, or by a planner
-	//! extension before the statement is bound (the remote pushdown has run by then). Throws a BinderException if
-	//! the query was already told that the optimizer is enabled, because a part of its plan may rely on that
+	//! extension before the statement is bound. Later calls are accepted for the optimizers the query has not
+	//! asked about yet.
+	//! Throws a BinderException
+	//! - for a value that is not an optimizer,
+	//! - for an optimizer that the query was told is enabled, because a part of its plan may rely on that. That
+	//!   includes REMOTE_PUSHDOWN in a planner extension, which is called after the pushdown, while a remote catalog
+	//!   is attached. It includes the questions of a statement nested
+	//!   in this one (PREPARE, EXECUTE), which is planned before the post-bind planner extensions of the outer
+	//!   statement are called. And it includes every optimizer once this binder has bound a LogicalPlanStatement
+	//!   that does not carry the optimizers of its planner.
+	//! The set lives as long as the binders of the query. There is no call to enable an optimizer again
 	DUCKDB_API void DisableOptimizer(OptimizerType type);
+	//! The optimizers of the query of this binder. A plan that is handed to another planner takes them along:
+	//! as a LogicalPlanStatement, or through AdoptQueryOptimizers of the other binder
+	DUCKDB_API const QueryOptimizers &GetQueryOptimizers() const;
+	//! Continues a query that another binder planned: the optimizers disabled for that query are disabled for
+	//! this binder, and the optimizers that query has used count as used. An Optimizer that runs on a plan needs
+	//! a binder that planned the plan or that has adopted its optimizers: over any other binder the record of
+	//! what the plan relies on is missing, and DisableOptimizer accepts calls that it has to refuse.
+	//! Throws like DisableOptimizer if one side has disabled an optimizer that the other side has used
+	DUCKDB_API void AdoptQueryOptimizers(const QueryOptimizers &planned);
 	void AddTableName(string table_name);
 	void AddReplacementScan(const Identifier &table_name, unique_ptr<TableRef> replacement);
 	const unordered_set<string> &GetTableNames();
@@ -535,7 +537,7 @@ private:
 
 private:
 	//! The optimizers of the query of this binder
-	QueryOptimizers &GetQueryOptimizers();
+	QueryOptimizers &GetQueryOptimizersMutable();
 	//! Plans the statement of the nested binder (PREPARE, EXECUTE) with the optimizers of the query of this binder
 	void ShareQueryOptimizers(Binder &nested_binder);
 	//! Determine the depth of the binder
