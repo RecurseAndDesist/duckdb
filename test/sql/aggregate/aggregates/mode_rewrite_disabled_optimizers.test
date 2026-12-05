@@ -1,0 +1,71 @@
+# name: test/sql/aggregate/aggregates/mode_rewrite_disabled_optimizers.test
+# description: Aggregates that are always lowered follow the optimizers of the lowering and give the same rows without them
+# group: [aggregates]
+
+statement ok
+CREATE TABLE m AS SELECT * FROM (VALUES (1, 5, 1), (1, 5, 1), (1, 6, 0), (2, 7, 1), (2, 8, 1), (2, 8, 0), (2, 8, 0), (NULL, NULL, 1)) v(g, x, w);
+
+statement ok
+CREATE SEQUENCE seq;
+
+# the lowering moves the FILTER of an ungrouped aggregate into the input, as a part of the filter pushdown and with
+# the expression rewriter. The rows are the same without them
+foreach disabled none filter_pushdown expression_rewriter filter_pushdown,expression_rewriter
+
+statement ok
+SET disabled_optimizers = replace('{disabled}', 'none', '')
+
+query III
+SELECT mode(x), mode(x) FILTER (WHERE w = 1), histogram(x) FILTER (WHERE w = 1) FROM m
+----
+8	5	{5=2, 7=1, 8=1}
+
+query II
+SELECT round(entropy(x), 6), round(entropy(x) FILTER (WHERE w = 1), 6) FROM m
+----
+1.842371	1.5
+
+query III
+SELECT g, mode(x), histogram(x) FILTER (WHERE w = 1) FROM m GROUP BY g ORDER BY g
+----
+1	5	{5=2}
+2	8	{7=1, 8=1}
+NULL	NULL	NULL
+
+# an input with an effect is not filtered
+query I
+SELECT mode(x) FILTER (WHERE x % 2 = 0) IS NOT NULL FROM (SELECT nextval('seq') AS x FROM range(4)) s
+----
+true
+
+endloop
+
+# the plan follows the setting: with the filter pushdown the filter is on the scan, without it the FILTER stays on
+# the aggregate that the mode is lowered to
+statement ok
+SET explain_output = 'optimized_only'
+
+statement ok
+SET disabled_optimizers = ''
+
+query II
+EXPLAIN (FORMAT JSON) SELECT mode(x) FILTER (WHERE w = 1) FROM m
+----
+logical_opt	<!REGEX>:.*arg_max\(#[0-9]+, #[0-9]+\) FILTER \(WHERE.*
+
+statement ok
+SET disabled_optimizers = 'filter_pushdown'
+
+query II
+EXPLAIN (FORMAT JSON) SELECT mode(x) FILTER (WHERE w = 1) FROM m
+----
+logical_opt	<REGEX>:.*arg_max\(#[0-9]+, #[0-9]+\) FILTER \(WHERE.*
+
+# the filter of an input with an effect stays on the aggregate either way
+statement ok
+SET disabled_optimizers = ''
+
+query II
+EXPLAIN (FORMAT JSON) SELECT mode(x) FILTER (WHERE x % 2 = 0) FROM (SELECT nextval('seq') AS x FROM range(4)) s
+----
+logical_opt	<REGEX>:.*arg_max\(#[0-9]+, #[0-9]+\) FILTER \(WHERE.*
