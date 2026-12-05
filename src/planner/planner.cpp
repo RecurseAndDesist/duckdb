@@ -261,8 +261,9 @@ void Planner::CreatePlan(SQLStatement &statement) {
 			this->names = {"unknown"};
 			this->types = {LogicalTypeId::UNKNOWN};
 			parameters_resolved = false;
-		} else if (error.Type() != ExceptionType::INVALID) {
-			// different exception type - try operator_extensions
+		} else if (error.Type() != ExceptionType::INVALID && !DisableOptimizerException::IsRefusal(error)) {
+			// different exception type - try operator_extensions. Not for an optimizer that the query refuses to
+			// disable: the statement can be bound, it must not be planned without what was asked for
 			for (auto &extension_op : OperatorExtension::Iterate(context)) {
 				auto bound_statement =
 				    extension_op->Bind(context, *this->binder, extension_op->operator_info.get(), statement);

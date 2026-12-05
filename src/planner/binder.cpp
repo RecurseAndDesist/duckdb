@@ -434,8 +434,79 @@ BindingMode Binder::GetBindingMode() {
 	return global_binder_state->mode;
 }
 
-bool Binder::OptimizerDisabled(OptimizerType type) const {
-	return Optimizer::OptimizerDisabled(context, type);
+QueryOptimizers &Binder::GetQueryOptimizersMutable() {
+	return *global_binder_state->optimizers;
+}
+
+void Binder::ShareQueryOptimizers(Binder &nested_binder) {
+	nested_binder.global_binder_state->optimizers = global_binder_state->optimizers;
+}
+
+bool Binder::OptimizerDisabled(OptimizerType type) {
+	return AnyOptimizerDisabled({type});
+}
+
+bool Binder::AnyOptimizerDisabled(std::initializer_list<OptimizerType> types) {
+	auto &optimizers = GetQueryOptimizersMutable();
+	for (auto type : types) {
+		auto index = static_cast<idx_t>(type);
+		if (index < QueryOptimizers::CAPACITY && optimizers.disabled.test(index)) {
+			return true;
+		}
+		if (Optimizer::OptimizerDisabled(context, type)) {
+			return true;
+		}
+	}
+	for (auto type : types) {
+		auto index = static_cast<idx_t>(type);
+		// a value beyond the capacity is not an optimizer: DisableOptimizer refuses it, so there is nothing to record
+		if (index < QueryOptimizers::CAPACITY) {
+			optimizers.used.set(index);
+		}
+	}
+	return false;
+}
+
+//! The refusal to disable an optimizer for a query that binds a plan from elsewhere
+static DisableOptimizerException PlanStatementException(idx_t index) {
+	return DisableOptimizerException(
+	    "Optimizer \"%s\" cannot be disabled for this query: it binds a LogicalPlanStatement, "
+	    "whose plan may depend on any optimizer",
+	    OptimizerTypeToString(static_cast<OptimizerType>(index)));
+}
+
+//! The refusal to disable an optimizer that the plan of the query may depend on
+static DisableOptimizerException OptimizerUsedException(const QueryOptimizers &optimizers, idx_t index) {
+	if (optimizers.used.all()) {
+		// only the plan of a LogicalPlanStatement has used every optimizer
+		return PlanStatementException(index);
+	}
+	// e.g. the lateral unnest that was planned over its left rows needs the filter pushdown that follows
+	return DisableOptimizerException("Optimizer \"%s\" can no longer be disabled for this query: a part of it was "
+	                                 "planned with the optimizer enabled",
+	                                 OptimizerTypeToString(static_cast<OptimizerType>(index)));
+}
+
+void Binder::DisableOptimizer(OptimizerType type) {
+	auto index = static_cast<idx_t>(type);
+	if (!OptimizerTypeIsValid(type)) {
+		throw DisableOptimizerException("Optimizer type %d cannot be disabled: it is not an optimizer", index);
+	}
+	auto &optimizers = GetQueryOptimizersMutable();
+	if (optimizers.used.test(index)) {
+		throw OptimizerUsedException(optimizers, index);
+	}
+	optimizers.disabled.set(index);
+}
+
+void Binder::UseEveryOptimizer() {
+	auto &optimizers = GetQueryOptimizersMutable();
+	for (idx_t index = 0; index < QueryOptimizers::CAPACITY; index++) {
+		if (optimizers.disabled[index]) {
+			throw PlanStatementException(index);
+		}
+	}
+	optimizers.used.set();
 }
 
 void Binder::SetCanContainNulls(bool can_contain_nulls_p) {

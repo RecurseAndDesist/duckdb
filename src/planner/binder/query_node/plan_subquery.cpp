@@ -928,10 +928,10 @@ static BindingReplacementGraph PlanLateralUnnest(Binder &binder, unique_ptr<Logi
 		// rows it is evaluated can move there
 		return replacements;
 	}
-	// the optimizers are asked about last, for a join that is rewritten if both are enabled
+	// the optimizers are asked about last and together, for a join that is rewritten if both are enabled: the query
+	// depends on both then, and on neither otherwise (Binder::AnyOptimizerDisabled)
 	if (Settings::Get<DebugDisableOptimizerSetting>(binder.context) ||
-	    binder.OptimizerDisabled(OptimizerType::UNNEST_REWRITER) ||
-	    binder.OptimizerDisabled(OptimizerType::FILTER_PUSHDOWN)) {
+	    binder.AnyOptimizerDisabled({OptimizerType::UNNEST_REWRITER, OptimizerType::FILTER_PUSHDOWN})) {
 		// the filter pushdown: a filter on the left columns above the join guards the list, the join does not unnest
 		// the rows that the filter removes. Above an UNNEST that takes the filter pushdown
 		return replacements;

@@ -12,7 +12,6 @@
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/enums/join_type.hpp"
 #include "duckdb/common/enums/merge_action_type.hpp"
-#include "duckdb/common/enums/optimizer_type.hpp"
 #include "duckdb/common/enums/statement_type.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/reference_map.hpp"
@@ -33,6 +32,7 @@
 #include "duckdb/planner/joinside.hpp"
 #include "duckdb/planner/bound_constraint.hpp"
 #include "duckdb/planner/logical_operator.hpp"
+#include "duckdb/planner/query_optimizers.hpp"
 #include "duckdb/catalog/catalog_entry/trigger_catalog_entry.hpp"
 #include "duckdb/common/enums/copy_option_mode.hpp"
 #include "duckdb/common/enums/trigger_type.hpp"
@@ -214,6 +214,9 @@ struct GlobalBinderState {
 	StatementProperties prop;
 	//! Binding mode
 	BindingMode mode = BindingMode::STANDARD_BINDING;
+	//! The optimizers disabled for this query and the ones it has used. The statement of a PREPARE or an EXECUTE
+	//! is planned by a Planner of its own and shares them with the query it is nested in
+	shared_ptr<QueryOptimizers> optimizers = make_shared_ptr<QueryOptimizers>();
 	//! Table names extracted for BindingMode::EXTRACT_NAMES or BindingMode::EXTRACT_QUALIFIED_NAMES.
 	unordered_set<string> table_names;
 	//! Replacement Scans extracted for BindingMode::EXTRACT_REPLACEMENT_SCANS
@@ -418,9 +421,39 @@ public:
 
 	void SetBindingMode(BindingMode mode);
 	BindingMode GetBindingMode();
-	//! Whether the optimizer is disabled for the query of this binder. The rewrites that are applied while a
-	//! statement is planned and the passes of the Optimizer that runs on its plan both ask this
-	DUCKDB_API bool OptimizerDisabled(OptimizerType type) const;
+	//! Whether the optimizer is disabled for the query of this binder: by DisableOptimizer or by the settings.
+	//! The rewrites that are applied while a statement is planned and the passes of the Optimizer that runs on
+	//! its plan both ask this. Not const: an answer of "enabled" is recorded, because the plan may then depend on
+	//! the optimizer, and DisableOptimizer refuses that optimizer from then on. Ask only to act on the answer.
+	//! The settings are read at every call and are not a part of the record: a setting that changes while the
+	//! query is planned changes the later answers
+	DUCKDB_API bool OptimizerDisabled(OptimizerType type);
+	//! Whether one of the optimizers is disabled, for a rewrite that is applied only if all of them are enabled.
+	//! The answers are recorded together: "enabled" for all of them, or nothing. With one of them disabled the
+	//! rewrite is not applied, so the plan does not depend on the others
+	DUCKDB_API bool AnyOptimizerDisabled(std::initializer_list<OptimizerType> types);
+	//! Disable an optimizer for the query of this binder only. The set of the query adds to the
+	//! disabled_optimizers setting: the query is planned as it is with the union of both disabled by the setting,
+	//! as long as the settings do not change while it is planned.
+	//! To be called before the statement is planned: by the owner of a Planner before CreatePlan, or by a planner
+	//! extension before the statement is bound. Later calls are accepted for the optimizers the query has not
+	//! asked about yet.
+	//! Throws a DisableOptimizerException, which is a BinderException that the Planner does not offer to the
+	//! operator extensions,
+	//! - for a value that is not an optimizer,
+	//! - for an optimizer that the query was told is enabled, because a part of its plan may rely on that. An
+	//!   answer is recorded when it is given, whether or not the rewrite that asked changes the plan afterwards.
+	//!   That includes REMOTE_PUSHDOWN in a planner extension, which is called after the pushdown, for a
+	//!   statement that the pushdown looks at (RemotePushdownOptimizer::RewritesStatement) while a remote catalog
+	//!   is attached. It includes the questions of a statement nested in this one (PREPARE, EXECUTE), which is
+	//!   planned before the post-bind planner extensions of the outer statement are called.
+	//! - for every optimizer once this binder has bound a LogicalPlanStatement: its plan was planned elsewhere
+	//!   and may depend on any of them. A call before that bind succeeds, and the bind then throws in its place.
+	//!   A planner extension that disables optimizers has to leave such statements alone
+	//!   (StatementType::LOGICAL_PLAN_STATEMENT).
+	//! The set lives as long as the binders of the query, and there is no call to enable an optimizer again. A
+	//! Planner plans one query: a second statement planned by the same Planner continues the record of the first
+	DUCKDB_API void DisableOptimizer(OptimizerType type);
 	void AddTableName(string table_name);
 	void AddReplacementScan(const Identifier &table_name, unique_ptr<TableRef> replacement);
 	const unordered_set<string> &GetTableNames();
@@ -508,6 +541,13 @@ private:
 	idx_t depth;
 
 private:
+	//! The optimizers of the query of this binder
+	QueryOptimizers &GetQueryOptimizersMutable();
+	//! Plans the statement of the nested binder (PREPARE, EXECUTE) with the optimizers of the query of this binder
+	void ShareQueryOptimizers(Binder &nested_binder);
+	//! Records every optimizer as used, for a plan that was planned elsewhere (LogicalPlanStatement). Throws like
+	//! DisableOptimizer if an optimizer is disabled for the query of this binder
+	void UseEveryOptimizer();
 	//! Determine the depth of the binder
 	idx_t GetBinderDepth() const;
 	//! Increase the depth of the binder
