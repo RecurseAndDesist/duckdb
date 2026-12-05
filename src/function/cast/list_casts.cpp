@@ -221,19 +221,21 @@ static bool ListToArrayCast(Vector &source, Vector &result, idx_t count, CastPar
 
 		CastParameters child_parameters(parameters, cast_data.child_cast_info.GetCastData(), parameters.local_state);
 
-		if (ldata.offset == 0) {
-			// Fast path: offset is zero, we can just cast `array_size` elements of the child vectors directly
-			// Since the list was constant, there can only be one sequence of data in the child vector
+		if (ldata.offset == 0 && source_cc.size() == array_size) {
+			// Fast path: the child vector holds the entries of this list and nothing else, we can cast it directly
 			return cast_data.child_cast_info.Cast(source_cc, result_cc, array_size, child_parameters);
 		}
 
-		// Else, we need to copy the range we want to cast to a new vector and cast that
+		// Else, we need to copy the range we want to cast to a new vector and cast that: the child vector also holds
+		// entries that the list does not reference (it can be a slice), and a child cast looks at the vector it is
+		// handed. The cast between two types that have none is a NULL for a vector of NULLs and an error otherwise.
 		// In theory we could slice the source child to create a dictionary, but we would then have to flatten the
 		// result child which is going to allocate a temp vector and perform a copy anyway. Since we just want to copy a
 		// single contiguous range with a single offset, this is simpler.
 
 		Vector payload_vector(source_cc.GetType(), array_size);
 		VectorOperations::Copy(source_cc, payload_vector, ldata.offset + array_size, ldata.offset, 0);
+		FlatVector::SetSize(payload_vector, array_size);
 		return cast_data.child_cast_info.Cast(payload_vector, result_cc, array_size, child_parameters);
 
 	} else {
