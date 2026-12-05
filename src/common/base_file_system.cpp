@@ -5,6 +5,7 @@
 #include "duckdb/common/checksum.hpp"
 #include "duckdb/common/time_point.hpp"
 #include "duckdb/common/compressed_file_system.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/context.hpp"
 #include "duckdb/common/helper.hpp"
@@ -680,8 +681,19 @@ bool BaseFileSystem::TryRemoveFile(Context &context, const string &filename) {
 }
 
 void BaseFileSystem::RemoveFiles(Context &context, const vector<string> &filenames) {
+	// a file that cannot be removed does not keep the files after it
+	ErrorData error;
 	for (const auto &filename : filenames) {
-		TryRemoveFile(context, filename);
+		try {
+			TryRemoveFile(context, filename);
+		} catch (std::exception &ex) {
+			if (!error.HasError()) {
+				error = ErrorData(ex);
+			}
+		}
+	}
+	if (error.HasError()) {
+		error.Throw();
 	}
 }
 
