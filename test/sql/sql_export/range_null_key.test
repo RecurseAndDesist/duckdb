@@ -122,7 +122,7 @@ sql	<REGEX>:.*ORDER BY CAST\(NULL AS DOUBLE\) DESC NULLS LAST RANGE BETWEEN CAST
 query TT
 EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::HUGEINT RANGE BETWEEN 1::DECIMAL(18,2) PRECEDING AND CURRENT ROW) FROM range_null
 ----
-sql	<REGEX>:.*ORDER BY CAST\(NULL AS DECIMAL\(41, 2\)\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS DECIMAL\(41, 2\)\) PRECEDING AND CURRENT ROW.*
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS DECIMAL\(41, 2\)\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS DOUBLE\) PRECEDING AND CURRENT ROW.*
 
 query TT
 EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::DATE RANGE BETWEEN x PRECEDING AND CURRENT ROW) FROM range_null
@@ -236,91 +236,47 @@ EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY 7 RANGE BETWEEN NULL::UHUGEINT PREC
 ----
 The RANGE endpoint does not retain its SQL offset and ordering operand
 
-# The offset of a DECIMAL key is a DECIMAL, and their difference has one digit more than the frame type. A frame of
-# the widest DECIMAL of the session has no offset that binds over its ordering key, and is not exported. The
-# statement returns its rows
-statement ok
-SET max_decimal_width=39;
-
-query I
-SELECT count(*) OVER (ORDER BY NULL::DECIMAL(38,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
-----
-3
-3
-3
-
-statement error
-EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::DECIMAL(38,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
-----
-The RANGE endpoint does not retain its SQL offset and ordering operand
-
-statement error
-EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY CASE WHEN FALSE THEN i::DECIMAL(38,0) END RANGE BETWEEN i PRECEDING AND CURRENT ROW) FROM range(3) r(i)
-----
-The RANGE endpoint does not retain its SQL offset and ordering operand
-
-statement ok
-SET debug_verify_statement='explain_sql_strict';
-
-statement error
-SELECT count(*) OVER (ORDER BY NULL::DECIMAL(38,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
-----
-The RANGE endpoint does not retain its SQL offset and ordering operand
-
-# one digit below, the text binds
-query I
-SELECT count(*) OVER (ORDER BY NULL::DECIMAL(37,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
-----
-3
-3
-3
-
-statement ok
-SET debug_verify_statement='none';
-
-query TT
-EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::DECIMAL(37,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
-----
-sql	<REGEX>:.*ORDER BY CAST\(NULL AS DECIMAL\(38, 0\)\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS DECIMAL\(38, 0\)\) PRECEDING AND CURRENT ROW.*
-
-statement ok
-RESET max_decimal_width;
-
-# and so does the widest frame of the smaller session once the session allows a wider DECIMAL
-query TT
-EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::DECIMAL(38,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
-----
-sql	<REGEX>:.*ORDER BY CAST\(NULL AS DECIMAL\(39, 0\)\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS DECIMAL\(39, 0\)\) PRECEDING AND CURRENT ROW.*
-
-# Where the limit is the widest fixed-size DECIMAL, the difference of two decimals of that width keeps the width and
-# checks for overflow, so the offset binds and the frame is exported. A smaller setting is that limit as well
-foreach width 38 20
+# The NULL offset of a lowered DECIMAL frame is written as a DOUBLE. The difference of two DECIMALs has one digit more
+# than they have, and whether a session has that digit is its max_decimal_width: a DECIMAL offset over a key of the
+# frame type binds in one session and fails in another. A DOUBLE offset binds over a DECIMAL key of every width, so
+# the text does not depend on the limit of the session that exports it. 38 is the widest fixed-size DECIMAL, where
+# the frame keeps the width of the key, and a smaller setting is that limit as well
+foreach width 40 39 38 20
 
 statement ok
 SET max_decimal_width={width};
 
+query I
+SELECT count(*) OVER (ORDER BY NULL::DECIMAL(38,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
+----
+3
+3
+3
+
 query TT
 EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::DECIMAL(38,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
 ----
-sql	<REGEX>:.*ORDER BY CAST\(NULL AS DECIMAL\(38, 0\)\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS DECIMAL\(38, 0\)\) PRECEDING AND CURRENT ROW.*
-
-query TT
-EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::DECIMAL(37,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
-----
-sql	<REGEX>:.*ORDER BY CAST\(NULL AS DECIMAL\(38, 0\)\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS DECIMAL\(38, 0\)\) PRECEDING AND CURRENT ROW.*
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS DECIMAL\(3[89], 0\)\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS DOUBLE\) PRECEDING AND CURRENT ROW.*
 
 statement ok
 SET debug_verify_statement='explain_sql_strict';
 
 query I
-SELECT count(*) OVER (ORDER BY CASE WHEN FALSE THEN i::DECIMAL(38,0) END RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3) r(i)
+SELECT count(*) OVER (ORDER BY NULL::DECIMAL(38,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
 ----
 3
 3
 3
 
 query I
-SELECT count(*) OVER (ORDER BY NULL::DECIMAL(37,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
+SELECT count(*) OVER (ORDER BY CASE WHEN FALSE THEN i::DECIMAL(38,0) END RANGE BETWEEN i PRECEDING AND CURRENT ROW) FROM range(3) r(i)
+----
+3
+3
+3
+
+query I
+SELECT count(*) OVER (ORDER BY NULL::DECIMAL(37,0) RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING) FROM range(3)
 ----
 3
 3
@@ -331,14 +287,44 @@ SET debug_verify_statement='none';
 
 endloop
 
-# one digit above it the limit is a width of its own: the widest frame is refused, the one below it is exported
+# the frame of a DECIMAL(38,0) key is a DECIMAL(39,0) where the session has that digit, and a DECIMAL(38,0) where the
+# limit is the widest fixed-size DECIMAL
 statement ok
 SET max_decimal_width=39;
 
 query TT
-EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::DECIMAL(37,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::DECIMAL(38,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
 ----
-sql	<REGEX>:.*ORDER BY CAST\(NULL AS DECIMAL\(38, 0\)\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS DECIMAL\(38, 0\)\) PRECEDING AND CURRENT ROW.*
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS DECIMAL\(39, 0\)\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS DOUBLE\) PRECEDING AND CURRENT ROW.*
+
+# The text of that frame binds at the limit it was written under, which the DECIMAL offset main's rule would write
+# does not: DECIMAL(39,0) minus DECIMAL(39,0) needs a DECIMAL of 40 digits
+query I
+SELECT count(*) OVER (ORDER BY CAST(NULL AS DECIMAL(39, 0)) ASC NULLS LAST RANGE BETWEEN CAST(NULL AS DOUBLE) PRECEDING AND CURRENT ROW) FROM range(3)
+----
+3
+3
+3
+
+statement error
+SELECT count(*) OVER (ORDER BY CAST(NULL AS DECIMAL(39, 0)) ASC NULLS LAST RANGE BETWEEN CAST(NULL AS DECIMAL(39, 0)) PRECEDING AND CURRENT ROW) FROM range(3)
+----
+Addition needs a DECIMAL of 40 digits
+
+statement ok
+SET max_decimal_width=38;
+
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::DECIMAL(38,0) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(3)
+----
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS DECIMAL\(38, 0\)\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS DOUBLE\) PRECEDING AND CURRENT ROW.*
+
+# A session cannot name a type that is wider than its limit, in a frame or anywhere else: the text of a plan that
+# holds a DECIMAL(39,0) does not bind under a limit of 38
+statement error
+SELECT count(*) OVER (ORDER BY CAST(NULL AS DECIMAL(39, 0)) ASC NULLS LAST RANGE BETWEEN CAST(NULL AS DOUBLE) PRECEDING AND CURRENT ROW) FROM range(3)
+----
+DECIMAL type width 39 exceeds the maximum DECIMAL width of 38
 
 statement ok
 RESET max_decimal_width;

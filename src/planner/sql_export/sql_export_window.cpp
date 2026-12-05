@@ -4,7 +4,6 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/sql_export_helpers.hpp"
-#include "duckdb/common/types/decimal.hpp"
 #include "duckdb/function/window_function.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 
@@ -32,10 +31,10 @@ static bool IsLoweredRangeOffset(WindowBoundary boundary, const unique_ptr<Expre
 
 //! The offset a lowered RANGE boundary is written as, if there is one: a NULL endpoint is what a NULL offset binds
 //! to over any key, and the frame does not depend on the type of that offset. It is written in a type that the
-//! ordering key of a lowered frame, which has the type of the endpoint, takes an offset in. The frame types are
-//! those the binder gives a frame: a key of another TIMESTAMP unit is in a TIMESTAMP frame under an INTERVAL offset
-static unique_ptr<Expression> LoweredRangeOffset(optional_ptr<ClientContext> context,
-                                                 const unique_ptr<Expression> &boundary) {
+//! ordering key of a lowered frame, which has the type of the endpoint, takes an offset in under every setting. The
+//! frame types are those the binder gives a frame: a key of another TIMESTAMP unit is in a TIMESTAMP frame under an
+//! INTERVAL offset
+static unique_ptr<Expression> LoweredRangeOffset(const unique_ptr<Expression> &boundary) {
 	if (!boundary) {
 		return nullptr;
 	}
@@ -54,19 +53,14 @@ static unique_ptr<Expression> LoweredRangeOffset(optional_ptr<ClientContext> con
 	case LogicalTypeId::TIMESTAMP:
 	case LogicalTypeId::TIMESTAMP_NS:
 	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
 	case LogicalTypeId::INTERVAL:
 		return make_uniq<BoundConstantExpression>(Value(LogicalType::INTERVAL));
-	case LogicalTypeId::DECIMAL: {
-		// the offset of a DECIMAL key is a DECIMAL, and their difference is one digit wider than the frame type. At
-		// the widest DECIMAL of the session no offset binds over a key of the frame type, unless that limit is the
-		// widest fixed-size DECIMAL, where the difference keeps the width and checks for overflow
-		const auto width = DecimalType::GetWidth(frame_type);
-		const auto width_limit = DecimalWidthLimit::FromSetting(context).ResultWidth(width);
-		if (width >= width_limit && Decimal::IsWide(width_limit)) {
-			return nullptr;
-		}
-		return make_uniq<BoundConstantExpression>(Value(frame_type));
-	}
+	case LogicalTypeId::DECIMAL:
+		// the difference of two DECIMALs is one digit wider than they are, and whether a session has that digit is
+		// a setting (max_decimal_width) of the session that binds the text. A DOUBLE offset binds over a DECIMAL
+		// key of every width
+		return make_uniq<BoundConstantExpression>(Value(LogicalType::DOUBLE));
 	default:
 		if (!frame_type.IsNumeric()) {
 			return nullptr;
@@ -156,9 +150,8 @@ BoundExpressionSQLExportState::ExportWindowFunction(const BoundWindowExpression 
 	// a lowered frame is written if each of its endpoints stands for an offset
 	const bool start_is_lowered = IsLoweredRangeOffset(expression.WindowStart(), expression.RangeStart());
 	const bool end_is_lowered = IsLoweredRangeOffset(expression.WindowEnd(), expression.RangeEnd());
-	auto lowered_start =
-	    start_is_lowered ? LoweredRangeOffset(context.client_context, expression.StartExpr()) : nullptr;
-	auto lowered_end = end_is_lowered ? LoweredRangeOffset(context.client_context, expression.EndExpr()) : nullptr;
+	auto lowered_start = start_is_lowered ? LoweredRangeOffset(expression.StartExpr()) : nullptr;
+	auto lowered_end = end_is_lowered ? LoweredRangeOffset(expression.EndExpr()) : nullptr;
 	if ((start_is_lowered && !lowered_start) || (end_is_lowered && !lowered_end)) {
 		return BoundExpressionSQLExportResult::Failure({BoundExpressionSQLExportState::UnsupportedFeature(
 		    path, "window_range_offset", "The RANGE endpoint does not retain its SQL offset and ordering operand")});
