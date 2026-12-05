@@ -476,10 +476,6 @@ void Binder::DisableOptimizer(OptimizerType type) {
 	if (!OptimizerTypeIsValid(type)) {
 		throw BinderException("Optimizer type %d cannot be disabled: it is not an optimizer", index);
 	}
-	if (index >= QueryOptimizers::CAPACITY) {
-		throw InternalException("Optimizer \"%s\" does not fit into QueryOptimizers::CAPACITY",
-		                        OptimizerTypeToString(type));
-	}
 	auto &optimizers = GetQueryOptimizersMutable();
 	if (optimizers.used[index]) {
 		throw OptimizerUsedException(index);

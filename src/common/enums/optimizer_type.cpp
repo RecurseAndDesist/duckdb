@@ -4,6 +4,7 @@
 #include "duckdb/common/exception/parser_exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
+#include "duckdb/planner/query_optimizers.hpp"
 
 namespace duckdb {
 
@@ -12,7 +13,7 @@ struct DefaultOptimizerType {
 	OptimizerType type;
 };
 
-static const DefaultOptimizerType internal_optimizer_types[] = {
+static constexpr DefaultOptimizerType internal_optimizer_types[] = {
     {"expression_rewriter", OptimizerType::EXPRESSION_REWRITER},
     {"filter_pullup", OptimizerType::FILTER_PULLUP},
     {"filter_pushdown", OptimizerType::FILTER_PUSHDOWN},
@@ -74,6 +75,19 @@ static const DefaultOptimizerType internal_optimizer_types[] = {
     {"group_by_top_key", OptimizerType::GROUP_BY_TOP_KEY},
     {"constant_propagation", OptimizerType::CONSTANT_PROPAGATION},
     {nullptr, OptimizerType::INVALID}};
+
+//! The largest value of an optimizer in the list
+static constexpr idx_t MaxOptimizerTypeValue() {
+	idx_t result = 0;
+	for (idx_t i = 0; internal_optimizer_types[i].name; i++) {
+		auto value = static_cast<idx_t>(internal_optimizer_types[i].type);
+		result = value > result ? value : result;
+	}
+	return result;
+}
+
+static_assert(MaxOptimizerTypeValue() < QueryOptimizers::CAPACITY,
+              "QueryOptimizers::CAPACITY has to cover every OptimizerType");
 
 string OptimizerTypeToString(OptimizerType type) {
 	for (idx_t i = 0; internal_optimizer_types[i].name; i++) {

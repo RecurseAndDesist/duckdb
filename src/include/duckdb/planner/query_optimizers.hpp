@@ -17,7 +17,7 @@ namespace duckdb {
 //! Used by the binders of the query and by the planners of the statements nested in it (PREPARE, EXECUTE).
 //! A plan that leaves its planner takes a copy along (LogicalPlanStatement, Binder::AdoptQueryOptimizers)
 struct QueryOptimizers {
-	//! The sets are indexed by OptimizerType and held by value: every statement asks about every optimizer
+	//! The sets are indexed by OptimizerType. Every optimizer fits: see the assertion in optimizer_type.cpp
 	static constexpr idx_t CAPACITY = 128;
 	using OptimizerSet = bitset<CAPACITY>;
 

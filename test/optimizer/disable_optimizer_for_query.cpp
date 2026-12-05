@@ -252,12 +252,21 @@ TEST_CASE("An optimizer disabled on a binder is disabled for the query of that b
 			planner.binder->DisableOptimizer(type);
 			REQUIRE(planner.binder->OptimizerDisabled(type));
 		}
-		for (auto type :
-		     {OptimizerType::INVALID, static_cast<OptimizerType>(100), static_cast<OptimizerType>(100000)}) {
+		// QueryOptimizers::CAPACITY is the first value that the sets of the query do not hold. Asked after INVALID,
+		// whose answer is recorded in the first bit of the record: an ask that reached beyond the disabled set
+		// would read that bit
+		for (auto type : {OptimizerType::INVALID, static_cast<OptimizerType>(QueryOptimizers::CAPACITY),
+		                  static_cast<OptimizerType>(100), static_cast<OptimizerType>(100000)}) {
 			REQUIRE_THROWS_MATCHES(planner.binder->DisableOptimizer(type), std::exception,
 			                       ExceptionMatches(ExceptionType::BINDER, Catch::Contains("is not an optimizer")));
 			REQUIRE(!planner.binder->OptimizerDisabled(type));
 		}
+		// the largest optimizer fits
+		idx_t largest = 0;
+		for (auto &name : ListAllOptimizers()) {
+			largest = MaxValue<idx_t>(largest, static_cast<idx_t>(OptimizerTypeFromString(name)));
+		}
+		REQUIRE(largest < QueryOptimizers::CAPACITY);
 	}
 
 	// the owner of a Planner disables before the statement is planned. Planner::Optimize and an Optimizer of the
