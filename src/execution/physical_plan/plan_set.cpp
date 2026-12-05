@@ -2,6 +2,7 @@
 #include "duckdb/planner/operator/logical_set.hpp"
 #include "duckdb/execution/operator/helper/physical_set.hpp"
 #include "duckdb/execution/operator/helper/physical_set_variable.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 
 namespace duckdb {
 
@@ -9,6 +10,21 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalSet &op) {
 	// Set a config setting.
 	if (op.children.empty()) {
 		return Make<PhysicalSet>(op.name, op.value, op.scope, op.estimated_cardinality);
+	}
+
+	// Set a variable to a value the plan already holds as a constant: assign the constant itself, instead of
+	// projecting it into a chunk only to read it back out of the chunk.
+	auto &child = *op.children[0];
+	if (child.type == LogicalOperatorType::LOGICAL_PROJECTION && child.expressions.size() == 1 &&
+	    child.children[0]->type == LogicalOperatorType::LOGICAL_DUMMY_SCAN &&
+	    child.expressions[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		auto &constant = child.expressions[0]->Cast<BoundConstantExpression>();
+		auto &type = constant.GetReturnType();
+		// A VARCHAR that is read back out of a chunk has no collation. A constant that has one keeps going through
+		// the chunk, so that the variable holds the same value either way.
+		if (type.id() != LogicalTypeId::VARCHAR || StringType::GetCollation(type).empty()) {
+			return Make<PhysicalSet>(op.name, constant.GetValue(), op.scope, op.estimated_cardinality);
+		}
 	}
 
 	// Set a variable.
