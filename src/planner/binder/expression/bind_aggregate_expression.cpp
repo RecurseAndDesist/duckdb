@@ -47,26 +47,7 @@ bool BaseSelectBinder::IsFunctionallyDependent(const unique_ptr<Expression> &exp
 	return has_children && are_dependent;
 }
 
-static Value NegatePercentileValue(const Value &v, const bool desc) {
-	if (v.IsNull()) {
-		return v;
-	}
-
-	const auto frac = v.GetValue<double>();
-	if (frac < 0 || frac > 1) {
-		throw BinderException("PERCENTILEs can only take parameters in the range [0, 1]");
-	}
-
-	if (!desc) {
-		return v;
-	}
-
-	// A zero fraction has no sign to negate (-0 == 0), which would drop the descending order.
-	// Emit a negative zero so the sign survives to the aggregate bind data.
-	if (frac == 0) {
-		return Value::DOUBLE(-0.0);
-	}
-
+static Value NegatePercentileSign(const Value &v) {
 	const auto &type = v.type();
 	switch (type.id()) {
 	case LogicalTypeId::DECIMAL: {
@@ -97,6 +78,29 @@ static Value NegatePercentileValue(const Value &v, const bool desc) {
 	}
 }
 
+static Value NegatePercentileValue(const Value &v, const bool desc) {
+	if (v.IsNull()) {
+		return v;
+	}
+
+	const auto frac = v.GetValue<double>();
+	if (frac < 0 || frac > 1) {
+		throw BinderException("PERCENTILEs can only take parameters in the range [0, 1]");
+	}
+
+	if (!desc) {
+		return v;
+	}
+
+	// A zero fraction has no sign to negate (-0 == 0), which would drop the descending order.
+	// Emit a negative zero so the sign survives to the aggregate bind data.
+	if (frac == 0) {
+		return Value::DOUBLE(-0.0);
+	}
+
+	return NegatePercentileSign(v);
+}
+
 static void NegatePercentileFractions(ClientContext &context, unique_ptr<Expression> &bound, bool desc) {
 	if (!bound->IsFoldable()) {
 		return;
@@ -117,6 +121,37 @@ static void NegatePercentileFractions(ClientContext &context, unique_ptr<Express
 		bound = make_uniq<BoundConstantExpression>(NegatePercentileValue(value, desc), bound->GetAlias(),
 		                                           bound->GetQueryLocation());
 	}
+}
+
+//! Gives negated fractions their sign back. They keep the type the negation gave them.
+static void RestorePercentileFractions(unique_ptr<Expression> &bound) {
+	if (bound->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		// not foldable, so never negated
+		return;
+	}
+	auto &constant = bound->Cast<BoundConstantExpression>();
+	auto &value = constant.GetValue();
+	if (value.IsNull()) {
+		return;
+	}
+	if (value.type().id() == LogicalTypeId::LIST) {
+		vector<Value> values;
+		for (const auto &element_val : ListValue::GetChildren(value)) {
+			values.push_back(element_val.IsNull() ? element_val : NegatePercentileSign(element_val));
+		}
+		bound = constant.WithValue(Value::LIST(values));
+	} else {
+		bound = constant.WithValue(NegatePercentileSign(value));
+	}
+}
+
+//! Whether both expressions are plain column references and refer to different columns
+static bool AreDifferentColumns(const Expression &left, const Expression &right) {
+	if (left.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+	    right.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+		return false;
+	}
+	return left.Cast<BoundColumnRefExpression>().Binding() != right.Cast<BoundColumnRefExpression>().Binding();
 }
 
 BindResult BaseSelectBinder::BindAggregate(FunctionExpression &aggr, AggregateFunctionCatalogEntry &func, idx_t depth) {
@@ -231,6 +266,13 @@ BindResult BaseSelectBinder::BindAggregate(FunctionExpression &aggr, AggregateFu
 	if (error.HasError()) {
 		// the arguments decided that this level owns the aggregate, so a child that does not bind here is an error
 		return BindResult(std::move(error));
+	}
+
+	// A descending term on another column than the values does not sort the values, so it is not the order of the
+	// quantile. Whether any other term sorts the values is not decided here: it keeps negating the fractions.
+	if (negate_fractions && bound_arguments.size() == 2 &&
+	    AreDifferentColumns(*bound_arguments.front(), *bound_orders.front())) {
+		RestorePercentileFractions(bound_arguments.back());
 	}
 
 	if (aggr.Filter()) {
