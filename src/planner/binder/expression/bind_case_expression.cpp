@@ -89,7 +89,7 @@ BindResult ExpressionBinder::BindExpression(CaseExpression &expr, idx_t depth) {
 		if (!LogicalType::TryGetMaxLogicalType(context, return_type, then_type, return_type, decimal_width_limit)) {
 			throw BinderException(
 			    expr, "Cannot mix values of type %s and %s in CASE expression - an explicit cast is required",
-			    return_type.ToString(), then_type.ToString());
+			    return_type.ToDetailedString(), then_type.ToDetailedString());
 		}
 	}
 

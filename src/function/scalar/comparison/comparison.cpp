@@ -93,7 +93,7 @@ static unique_ptr<FunctionData> ComparisonBind(BindScalarFunctionInput &input) {
 	if (!BoundComparisonExpression::TryBindComparison(context, left_type, right_type, input_type, TYPE,
 	                                                  input.GetDecimalWidthLimit())) {
 		throw BinderException("Cannot compare values of type %s and type %s - an explicit cast is required",
-		                      left_type.ToString(), right_type.ToString());
+		                      left_type.ToDetailedString(), right_type.ToDetailedString());
 	}
 	for (auto &argument : arguments) {
 		argument = BoundCastExpression::AddCastToType(context, std::move(argument), input_type,

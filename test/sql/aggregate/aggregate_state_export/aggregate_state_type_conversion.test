@@ -49,22 +49,22 @@ Unimplemented type for cast
 statement error
 SELECT finalize(CASE WHEN o = 1 THEN pop ELSE samp END) FROM deviations, (VALUES (1), (2)) v(o);
 ----
-Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in CASE expression
+Cannot mix values of type AGGREGATE_STATE<stddev_samp(DOUBLE)> and AGGREGATE_STATE<stddev_pop(DOUBLE)> in CASE expression
 
 statement error
 SELECT finalize(CASE WHEN o = 1 THEN q1 ELSE q3 END) FROM deviations, (VALUES (1), (2)) v(o);
 ----
-Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in CASE expression
+Cannot mix values of type AGGREGATE_STATE<approx_quantile(BIGINT, FLOAT := 0.75::FLOAT)> and AGGREGATE_STATE<approx_quantile(BIGINT, FLOAT := 0.25::FLOAT)> in CASE expression
 
 statement error
 SELECT finalize(coalesce(pop, samp)) FROM deviations;
 ----
-Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in COALESCE operator
+Cannot mix values of type AGGREGATE_STATE<stddev_pop(DOUBLE)> and AGGREGATE_STATE<stddev_samp(DOUBLE)> in COALESCE operator
 
 statement error
 SELECT finalize(if(o = 1, pop, samp)) FROM deviations, (VALUES (1), (2)) v(o);
 ----
-Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in CASE expression
+Cannot mix values of type AGGREGATE_STATE<stddev_samp(DOUBLE)> and AGGREGATE_STATE<stddev_pop(DOUBLE)> in CASE expression
 
 statement error
 SELECT [finalize(x) FOR x IN [pop, samp]] FROM deviations;
@@ -80,6 +80,22 @@ statement error
 SELECT pop IN (samp) FROM deviations;
 ----
 Unimplemented type for cast (AGGREGATE_STATE<stddev_samp(DOUBLE)> -> AGGREGATE_STATE<stddev_pop(DOUBLE)>)
+
+# a comparison for order has no forced type: it does not bind
+statement error
+SELECT pop < samp FROM deviations;
+----
+Cannot compare values of type AGGREGATE_STATE<stddev_pop(DOUBLE)> and type AGGREGATE_STATE<stddev_samp(DOUBLE)>
+
+statement error
+SELECT pop BETWEEN samp AND samp FROM deviations;
+----
+Cannot mix values of type AGGREGATE_STATE<stddev_pop(DOUBLE)> and AGGREGATE_STATE<stddev_samp(DOUBLE)> in BETWEEN clause
+
+statement error
+SELECT pop BETWEEN pop AND samp FROM deviations;
+----
+Cannot mix values of type AGGREGATE_STATE<stddev_pop(DOUBLE)> and AGGREGATE_STATE<stddev_samp(DOUBLE)> in BETWEEN clause
 
 # nor inside a nested type
 statement error
@@ -168,6 +184,14 @@ FROM (SELECT first(q1) EXPORT_STATE AS f FROM deviations UNION ALL SELECT first(
 ----
 Unimplemented type for cast (AGGREGATE_STATE<first(AGGREGATE_STATE<approx_quantile(BIGINT, FLOAT := 0.75::FLOAT)>)> -> AGGREGATE_STATE<first(AGGREGATE_STATE<approx_quantile(BIGINT, FLOAT := 0.25::FLOAT)>)>)
 
+# and so does the state of an aggregate that was bound with a constant
+statement error
+SELECT finalize(combine(x.f, y.f))
+FROM (SELECT quantile_disc(pop, 0.5::DOUBLE) EXPORT_STATE AS f FROM deviations) x,
+     (SELECT quantile_disc(samp, 0.5::DOUBLE) EXPORT_STATE AS f FROM deviations) y;
+----
+Cannot COMBINE aggregate states of "quantile_disc" that were created with different parameters: AGGREGATE_STATE<quantile_disc(AGGREGATE_STATE<stddev_pop(DOUBLE)>, DOUBLE := 0.5::DOUBLE)> <> AGGREGATE_STATE<quantile_disc(AGGREGATE_STATE<stddev_samp(DOUBLE)>, DOUBLE := 0.5::DOUBLE)>
+
 # one aggregate over two argument types: the sum of a DECIMAL(10,2) holds the scaled integer
 statement ok
 CREATE TEMP TABLE sums AS SELECT sum(i) EXPORT_STATE AS whole, sum(i::DECIMAL(10,2)) EXPORT_STATE AS scaled FROM numbers;
@@ -185,7 +209,7 @@ Unimplemented type for cast (AGGREGATE_STATE<sum(DECIMAL(10,2))> -> AGGREGATE_ST
 statement error
 SELECT finalize(CASE WHEN o = 1 THEN whole ELSE scaled END) FROM sums, (VALUES (1), (2)) v(o);
 ----
-Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in CASE expression
+Cannot mix values of type AGGREGATE_STATE<sum(DECIMAL(10,2))> and AGGREGATE_STATE<sum(BIGINT)> in CASE expression
 
 # the SQL text of such a statement keeps the cast, to the type of a state of the other aggregate. It does not write
 # it as a reinterpretation of the layout value
@@ -432,7 +456,7 @@ Unimplemented type for cast
 statement error
 SELECT finalize(if(true, b, a)) FROM quartiles;
 ----
-Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in CASE expression
+Cannot mix values of type AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.25::DOUBLE)> and AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.75::DOUBLE)> in CASE expression
 
 statement error
 SELECT [finalize(x) FOR x IN [a, b]] FROM quartiles;
