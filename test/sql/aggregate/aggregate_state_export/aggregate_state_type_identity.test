@@ -138,31 +138,58 @@ SELECT finalize(st) FROM (SELECT quantile_disc(i, 0.0) EXPORT_STATE AS st FROM n
 Unimplemented type for cast
 
 # a constant is compared as it was bound: two DECIMAL types of one value are two bindings, and so are a DECIMAL
-# and a DOUBLE that finalize alike
-statement error
-SELECT finalize(st) FROM (SELECT quantile_disc(i, 0.5) EXPORT_STATE AS st FROM numbers
-                          UNION ALL SELECT quantile_disc(i, 0.50) EXPORT_STATE FROM numbers);
+# and a DOUBLE that finalize alike. The states are read from tables, so that the types compared are the stored ones
+# under every verification mode
+statement ok
+CREATE TEMP TABLE half AS SELECT quantile_disc(i, 0.5) EXPORT_STATE AS st FROM numbers;
+
+statement ok
+CREATE TEMP TABLE half_scale AS SELECT quantile_disc(i, 0.50) EXPORT_STATE AS st FROM numbers;
+
+statement ok
+CREATE TEMP TABLE half_double AS SELECT quantile_disc(i, 1 / 2) EXPORT_STATE AS st FROM numbers;
+
+query III
+SELECT finalize(half.st), finalize(half_scale.st), finalize(half_double.st) FROM half, half_scale, half_double;
 ----
-Unimplemented type for cast (AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.50::DECIMAL(3,2))> -> AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.5::DECIMAL(2,1))>)
+19	19	19
 
 statement error
-SELECT finalize(st) FROM (SELECT quantile_disc(i, 0.5) EXPORT_STATE AS st FROM numbers
-                          UNION ALL SELECT quantile_disc(i, 1 / 2) EXPORT_STATE FROM numbers);
+SELECT finalize(st) FROM (SELECT st FROM half UNION ALL SELECT st FROM half_scale);
+----
+Unimplemented type for cast (AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.50::DECIMAL(3,2))> -> AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.5::
+
+statement error
+SELECT finalize(st) FROM (SELECT st FROM half UNION ALL SELECT st FROM half_double);
 ----
 Unimplemented type for cast (AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.5::DOUBLE)> -> AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.5::DECIMAL(2,1))>)
 
 statement error
-SELECT finalize(combine(x.st, y.st))
-FROM (SELECT quantile_disc(i, 0.5) EXPORT_STATE AS st FROM numbers) x,
-     (SELECT quantile_disc(i, 0.50) EXPORT_STATE AS st FROM numbers) y;
+SELECT finalize(combine(half.st, half_scale.st)) FROM half, half_scale;
 ----
-Cannot COMBINE aggregate states of "quantile_disc" that were created with different parameters
+Cannot COMBINE aggregate states of "quantile_disc" that were created with different parameters: AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.5::DECIMAL(2,1))> <> AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.50::DECIMAL(3,2))>
 
 statement error
-SELECT finalize(st) FROM (SELECT quantile_disc(i, [0.5]) EXPORT_STATE AS st FROM numbers
-                          UNION ALL SELECT quantile_disc(i, [0.50]) EXPORT_STATE FROM numbers);
+SELECT finalize(CASE WHEN o = 1 THEN half.st ELSE half_scale.st END) FROM half, half_scale, (VALUES (1), (2)) v(o);
 ----
-Unimplemented type for cast
+Cannot mix values of type AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.50::DECIMAL(3,2))> and AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.5::DECIMAL(2,1))> in CASE expression
+
+statement ok
+CREATE TEMP TABLE half_list AS SELECT quantile_disc(i, [0.5]) EXPORT_STATE AS st FROM numbers;
+
+statement ok
+CREATE TEMP TABLE half_list_scale AS SELECT quantile_disc(i, [0.50]) EXPORT_STATE AS st FROM numbers;
+
+statement error
+SELECT finalize(st) FROM (SELECT st FROM half_list UNION ALL SELECT st FROM half_list_scale);
+----
+Unimplemented type for cast (AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE[] := [0.50]::DECIMAL(3,2)[])> -> AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE[] := [0.5]::
+
+query I
+SELECT finalize(st) FROM (SELECT st FROM half UNION ALL SELECT st FROM half);
+----
+19
+19
 
 # an argument type is compared as it was bound as well: the collation of a VARCHAR and the case of a field name are
 # part of the binding, and two types that differ in them compare equal
@@ -219,6 +246,36 @@ statement error
 SELECT finalize(st) FROM (SELECT lower AS st FROM fields UNION ALL SELECT upper FROM fields);
 ----
 Unimplemented type for cast (AGGREGATE_STATE<first(STRUCT(A BIGINT))> -> AGGREGATE_STATE<first(STRUCT(a BIGINT))>)
+
+# to_aggregate_state casts a constant of its fourth argument to the type of the signature: the state it returns is
+# bound with the DOUBLE fraction, and it is no state of the quantile that was bound with the DECIMAL
+statement ok
+CREATE TEMP TABLE layouts AS SELECT st::BIGINT[] AS l FROM dec;
+
+query I
+SELECT finalize(to_aggregate_state(l, 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, 0.5000000000000001])) FROM layouts;
+----
+15
+
+statement error
+INSERT INTO dec SELECT to_aggregate_state(l, 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, 0.5000000000000001]) FROM layouts;
+----
+Unimplemented type for cast (AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.5000000000000001::DOUBLE)> -> AGGREGATE_STATE<quantile_disc(BIGINT, DOUBLE := 0.5000000000000001::DECIMAL(17,16))>)
+
+statement ok
+INSERT INTO dbl SELECT to_aggregate_state(l, 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, 0.5000000000000001]) FROM layouts;
+
+# the layout itself is a plain value, which casts to the type it is assigned to
+statement ok
+INSERT INTO dec SELECT l FROM layouts;
+
+query II
+SELECT finalize(dec.st), finalize(dbl.st) FROM dec, dbl ORDER BY ALL;
+----
+20	15
+20	15
+20	15
+20	15
 
 # states of one binding still unify, wherever they come from
 statement ok
