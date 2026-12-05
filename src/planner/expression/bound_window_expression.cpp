@@ -4,9 +4,14 @@
 #include "duckdb/parser/expression_map.hpp"
 
 #include "duckdb/function/aggregate_function.hpp"
+#include "duckdb/function/function_binder.hpp"
 #include "duckdb/function/function_serialization.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 
 namespace duckdb {
 
@@ -20,14 +25,33 @@ BoundWindowExpression::BoundWindowExpression(LogicalType return_type, unique_ptr
       distinct(false) {
 }
 
+//! Whether one of the expressions the window holds apart from its children satisfies the predicate: the frame
+//! endpoints of a RANGE frame and the cast of its key to the frame type run with the window
+template <class PREDICATE>
+static bool AnyRangeExpression(const BoundWindowExpression &window, PREDICATE predicate) {
+	for (auto &expr : {&window.RangeStart(), &window.RangeEnd(), &window.RangeOrder()}) {
+		if (*expr && predicate(**expr)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 bool BoundWindowExpression::IsVolatile() const {
 	auto stability = aggregate ? aggregate->GetStability() : window->GetStability();
-	return stability == FunctionStability::VOLATILE || Expression::IsVolatile();
+	return stability == FunctionStability::VOLATILE || Expression::IsVolatile() ||
+	       AnyRangeExpression(*this, [](const Expression &expr) { return expr.IsVolatile(); });
+}
+
+bool BoundWindowExpression::IsConsistent() const {
+	return Expression::IsConsistent() &&
+	       !AnyRangeExpression(*this, [](const Expression &expr) { return !expr.IsConsistent(); });
 }
 
 bool BoundWindowExpression::CanThrow() const {
 	auto errors = aggregate ? aggregate->GetErrorMode() : window->GetErrorMode();
-	return errors == FunctionErrors::CAN_THROW_RUNTIME_ERROR || Expression::CanThrow();
+	return errors == FunctionErrors::CAN_THROW_RUNTIME_ERROR || Expression::CanThrow() ||
+	       AnyRangeExpression(*this, [](const Expression &expr) { return expr.CanThrow(); });
 }
 
 string BoundWindowExpression::ToString() const {
@@ -100,6 +124,11 @@ bool BoundWindowExpression::Equals(const BaseExpression &other_p) const {
 	if (!Expression::Equals(start_expr, other.start_expr) || !Expression::Equals(end_expr, other.end_expr)) {
 		return false;
 	}
+	// equal offsets can be bound to different endpoints: a constant offset is fitted to the ordering key
+	if (!Expression::Equals(range_start, other.range_start) || !Expression::Equals(range_end, other.range_end) ||
+	    !Expression::Equals(range_order, other.range_order)) {
+		return false;
+	}
 
 	return KeysAreCompatible(other);
 }
@@ -158,8 +187,334 @@ bool BoundWindowExpression::KeysAreCompatible(const BoundWindowExpression &other
 	return true;
 }
 
-void BoundWindowExpression::RetainSQLRange(const LogicalType &order_type) {
-	sql_range_order_type = order_type;
+bool BoundWindowExpression::IsRangeType(const LogicalType &type) {
+	switch (type.InternalType()) {
+	case PhysicalType::INT8:
+	case PhysicalType::INT16:
+	case PhysicalType::INT32:
+	case PhysicalType::INT64:
+	case PhysicalType::UINT8:
+	case PhysicalType::UINT16:
+	case PhysicalType::UINT32:
+	case PhysicalType::UINT64:
+	case PhysicalType::INT128:
+	case PhysicalType::UINT128:
+	case PhysicalType::FLOAT:
+	case PhysicalType::DOUBLE:
+	case PhysicalType::INTERVAL:
+		return true;
+	case PhysicalType::VARCHAR:
+		// wide decimals are BIGNUM blobs whose byte order is their numeric order
+		return type.id() == LogicalTypeId::DECIMAL;
+	default:
+		return false;
+	}
+}
+
+//! Replaces the references of a RANGE frame expression: the key (0) and the offset (1), which it holds once
+static void BindRangeOperands(unique_ptr<Expression> &expr, const Expression &key, unique_ptr<Expression> &offset) {
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+		const bool is_key = expr->Cast<BoundReferenceExpression>().Index() == 0;
+		auto &operand = is_key ? key : *offset;
+		if (operand.GetReturnType() != expr->GetReturnType()) {
+			throw InternalException("RANGE frame operand of type %s was bound as %s",
+			                        operand.GetReturnType().ToString(), expr->GetReturnType().ToString());
+		}
+		expr = is_key ? key.Copy() : std::move(offset);
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(
+	    *expr, [&](unique_ptr<Expression> &child) { BindRangeOperands(child, key, offset); });
+}
+
+unique_ptr<Expression> BoundWindowExpression::LoweredOrderKey() const {
+	D_ASSERT(orders.size() == 1);
+	// what LowerRangeFrame makes the ordering key: the readers of the ordering agree with the window operator
+	auto &key = *orders[0].expression;
+	if (!range_order) {
+		return key.Copy();
+	}
+	auto result = range_order->Copy();
+	unique_ptr<Expression> no_offset;
+	BindRangeOperands(result, key, no_offset);
+	return result;
+}
+
+void BoundWindowExpression::LowerRangeFrame() {
+	if (!HasRangeOffsets()) {
+		return;
+	}
+	D_ASSERT(orders.size() == 1);
+	auto &order = orders[0];
+	// the endpoints and the ordering key of the lowered frame are computed from the ordering key, which the window
+	// holds once
+	auto &key = *order.expression;
+	if (range_start) {
+		BindRangeOperands(range_start, key, start_expr);
+		start_expr = std::move(range_start);
+	}
+	if (range_end) {
+		BindRangeOperands(range_end, key, end_expr);
+		end_expr = std::move(range_end);
+	}
+	if (range_order) {
+		unique_ptr<Expression> no_offset;
+		BindRangeOperands(range_order, key, no_offset);
+		order.expression = std::move(range_order);
+		if (order.stats) {
+			// the statistics are those of the key before the cast, which keeps NULL and nothing else of them
+			auto stats = BaseStatistics::CreateUnknown(order.expression->GetReturnType());
+			stats.CopyValidity(*order.stats);
+			order.stats = stats.ToUnique();
+		}
+	}
+}
+
+//! Whether the expression holds a copy of the key
+static bool HoldsKey(const Expression &expr, const Expression &key) {
+	if (expr.Equals(key)) {
+		return true;
+	}
+	bool holds = false;
+	ExpressionIterator::EnumerateChildren(expr,
+	                                      [&](const Expression &child) { holds = holds || HoldsKey(child, key); });
+	return holds;
+}
+
+optional_idx BoundWindowExpression::LoweredRangeKeyCasts() const {
+	D_ASSERT(orders.size() == 1);
+	// an endpoint that is not volatile holds no call of a volatile key: it folded to a constant (a NULL offset)
+	const auto holds_key = [](WindowBoundary boundary, const unique_ptr<Expression> &endpoint, const Expression &key) {
+		return !IsRangeOffset(boundary) || !endpoint->IsVolatile() || HoldsKey(*endpoint, key);
+	};
+	reference<const Expression> key(*orders[0].expression);
+	idx_t casts = 0;
+	while (!holds_key(start, start_expr, key) || !holds_key(end, end_expr, key)) {
+		if (!BoundCastExpression::IsCast(key)) {
+			return optional_idx();
+		}
+		auto &cast = key.get().Cast<BoundFunctionExpression>();
+		if (cast.GetChildren().size() != 1) {
+			return optional_idx();
+		}
+		key = BoundCastExpression::Child(cast);
+		casts++;
+	}
+	return casts;
+}
+
+//! Whether the expression is a reference or holds one. The key and the offsets of a window read the columns of its
+//! input. A reference is an operand of a RANGE frame expression: the key (0) or the offset (1)
+static bool HoldsReference(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+		return true;
+	}
+	bool holds = false;
+	ExpressionIterator::EnumerateChildren(expr,
+	                                      [&](const Expression &child) { holds = holds || HoldsReference(child); });
+	return holds;
+}
+
+//! Whether a frame with a RANGE offset can have these boundaries: those of the RANGE unit, in an order that the
+//! parser accepts. A boundary of another unit next to the offset would give the frame that unit, and the window
+//! operator would read the offset as a count
+static bool IsRangeFrame(WindowBoundary start, WindowBoundary end) {
+	switch (start) {
+	case WindowBoundary::UNBOUNDED_PRECEDING:
+	case WindowBoundary::EXPR_PRECEDING_RANGE:
+		break;
+	case WindowBoundary::CURRENT_ROW_RANGE:
+		// a frame that starts at the current row does not end before it
+		if (end == WindowBoundary::EXPR_PRECEDING_RANGE) {
+			return false;
+		}
+		break;
+	case WindowBoundary::EXPR_FOLLOWING_RANGE:
+		// a frame that starts after the current row does not end at or before it
+		if (end == WindowBoundary::EXPR_PRECEDING_RANGE || end == WindowBoundary::CURRENT_ROW_RANGE) {
+			return false;
+		}
+		break;
+	default:
+		return false;
+	}
+	switch (end) {
+	case WindowBoundary::UNBOUNDED_FOLLOWING:
+	case WindowBoundary::CURRENT_ROW_RANGE:
+	case WindowBoundary::EXPR_PRECEDING_RANGE:
+	case WindowBoundary::EXPR_FOLLOWING_RANGE:
+		return true;
+	default:
+		return false;
+	}
+}
+
+//! Whether the endpoint a window holds for a RANGE offset is a constant, as it is or under its cast to the frame type:
+//! a NULL offset folded it
+static bool IsFoldedRangeEndpoint(const Expression &endpoint) {
+	if (endpoint.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return true;
+	}
+	if (!BoundCastExpression::IsCast(endpoint)) {
+		return false;
+	}
+	auto &operands = endpoint.Cast<BoundFunctionExpression>().GetChildren();
+	return operands.size() == 1 && operands[0] && operands[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT;
+}
+
+//! Binds the frame endpoint of a RANGE offset over references to the ordering key (0) and to the offset (1), as the
+//! window holds it next to the offset. A NULL offset folds its endpoint, and such an endpoint is bound over the NULL
+//! constant that the window holds for the offset. Returns nullptr if the binder holds no such endpoint
+static unique_ptr<Expression> BindRangeEndpoint(ClientContext &context, WindowBoundary boundary,
+                                                const BoundOrderByNode &order, const Expression &offset, bool folded) {
+	// PRECEDING and FOLLOWING count along the sense of the key: the endpoint before a row is the key minus the offset
+	// if the key ascends, and the key plus the offset if it descends
+	const bool preceding = boundary == WindowBoundary::EXPR_PRECEDING_RANGE;
+	const auto name = (order.type == OrderType::ASCENDING) == preceding ? "-" : "+";
+	vector<unique_ptr<Expression>> operands;
+	operands.push_back(make_uniq<BoundReferenceExpression>(order.expression->GetReturnType(), idx_t(0)));
+	if (folded) {
+		if (offset.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+		    !offset.Cast<BoundConstantExpression>().GetValue().IsNull()) {
+			return nullptr;
+		}
+		operands.push_back(offset.Copy());
+	} else {
+		operands.push_back(make_uniq<BoundReferenceExpression>(offset.GetReturnType(), idx_t(1)));
+	}
+	FunctionBinder function_binder(context);
+	ErrorData error;
+	auto endpoint = function_binder.BindScalarFunction(Identifier::DefaultSchema(), Identifier(name),
+	                                                   std::move(operands), error, true);
+	if (!endpoint || !BoundWindowExpression::IsRangeType(endpoint->GetReturnType())) {
+		return nullptr;
+	}
+	if (folded) {
+		return endpoint->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT ? std::move(endpoint) : nullptr;
+	}
+	// the function takes the key first and the offset second, each under the cast to the type it takes it in
+	if (endpoint->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+	    endpoint->Cast<BoundFunctionExpression>().GetChildren().size() != 2) {
+		return nullptr;
+	}
+	return endpoint;
+}
+
+//! Whether a held RANGE frame expression is the one that was bound: the same calls for the same types and with the
+//! same bind data, over the same references and constants. A bound function also carries what its bind callback
+//! derived from a constant operand for the optimizer (monotonicity, statistics), which the frame does not depend on
+//! and which a function that was read does not have
+static bool RangeExpressionEquals(const unique_ptr<Expression> &held, const unique_ptr<Expression> &bound) {
+	if (!held || !bound) {
+		return !held && !bound;
+	}
+	if (held->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+	    bound->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return held->Equals(*bound);
+	}
+	auto &held_call = held->Cast<BoundFunctionExpression>();
+	auto &bound_call = bound->Cast<BoundFunctionExpression>();
+	auto &held_function = held_call.Function();
+	auto &bound_function = bound_call.Function();
+	if (held_call.GetReturnType() != bound_call.GetReturnType() ||
+	    held_function.GetName() != bound_function.GetName() ||
+	    held_function.GetArguments() != bound_function.GetArguments() ||
+	    !FunctionData::Equals(held_call.BindInfo().get(), bound_call.BindInfo().get())) {
+		return false;
+	}
+	auto &held_operands = held_call.GetChildren();
+	auto &bound_operands = bound_call.GetChildren();
+	if (held_operands.size() != bound_operands.size()) {
+		return false;
+	}
+	for (idx_t i = 0; i < held_operands.size(); i++) {
+		if (!RangeExpressionEquals(held_operands[i], bound_operands[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool BoundWindowExpression::RangeFrameIsValid(ClientContext &context) const {
+	const bool start_offset = IsRangeOffset(start);
+	const bool end_offset = IsRangeOffset(end);
+	if (!start_offset && !end_offset) {
+		return !range_start && !range_end && !range_order;
+	}
+	// a RANGE offset is measured from one ordering key, and the boundary holds the offset or the endpoint
+	if (orders.size() != 1 || !orders[0].expression || (start_offset && !start_expr) || (end_offset && !end_expr)) {
+		return false;
+	}
+	// a frame has one unit and runs forward
+	if (!IsRangeFrame(start, end)) {
+		return false;
+	}
+	// the window operator looks the endpoints up along the sense of that key
+	auto &order = orders[0];
+	if (order.type != OrderType::ASCENDING && order.type != OrderType::DESCENDING) {
+		return false;
+	}
+	if (HoldsReference(*order.expression) || (start_offset && HoldsReference(*start_expr)) ||
+	    (end_offset && HoldsReference(*end_expr))) {
+		return false;
+	}
+	auto &key_type = order.expression->GetReturnType();
+	if (!HasRangeOffsets()) {
+		// a lowered frame: the window operator looks the endpoints up among the ordering keys, in one type. Physical
+		// planning evaluates a volatile ordering key once and replaces its copy in the endpoints
+		return !range_order && IsRangeType(key_type) && (!start_offset || start_expr->GetReturnType() == key_type) &&
+		       (!end_offset || end_expr->GetReturnType() == key_type) &&
+		       (!order.expression->IsVolatile() || LoweredRangeKeyCasts().IsValid());
+	}
+	// every offset has its endpoint: a frame is lowered as a whole
+	if (start_offset != (range_start != nullptr) || end_offset != (range_end != nullptr)) {
+		return false;
+	}
+	// The window holds what the binder binds for the type of the key, the offsets and the boundaries, so lowering
+	// substitutes into expressions of a known shape, and text written from the key and the offsets binds the same
+	// frame. The expressions are bound again and compared: nothing else is read from the held ones
+	unique_ptr<Expression> bound_start;
+	unique_ptr<Expression> bound_end;
+	unique_ptr<Expression> bound_order;
+	try {
+		auto frame_type = key_type;
+		const auto bind_endpoint = [&](WindowBoundary boundary, const unique_ptr<Expression> &offset,
+		                               const unique_ptr<Expression> &held, unique_ptr<Expression> &endpoint) {
+			if (!held) {
+				return true;
+			}
+			endpoint = BindRangeEndpoint(context, boundary, order, *offset, IsFoldedRangeEndpoint(*held));
+			if (!endpoint) {
+				return false;
+			}
+			frame_type = LogicalType::MaxLogicalType(context, frame_type, endpoint->GetReturnType());
+			return true;
+		};
+		if (!bind_endpoint(start, start_expr, range_start, bound_start) ||
+		    !bind_endpoint(end, end_expr, range_end, bound_end)) {
+			return false;
+		}
+		// the key and the endpoints are cast to one type, which the window is sorted by
+		if (bound_start) {
+			bound_start = BoundCastExpression::AddCastToType(context, std::move(bound_start), frame_type);
+		}
+		if (bound_end) {
+			bound_end = BoundCastExpression::AddCastToType(context, std::move(bound_end), frame_type);
+		}
+		if (key_type != frame_type) {
+			bound_order = BoundCastExpression::AddCastToType(
+			    context, make_uniq<BoundReferenceExpression>(key_type, idx_t(0)), frame_type);
+		}
+	} catch (std::exception &ex) {
+		ErrorData error(ex);
+		if (error.Type() == ExceptionType::INTERNAL || error.Type() == ExceptionType::FATAL) {
+			throw;
+		}
+		// the operands bind no frame in this session
+		return false;
+	}
+	return RangeExpressionEquals(range_start, bound_start) && RangeExpressionEquals(range_end, bound_end) &&
+	       RangeExpressionEquals(range_order, bound_order);
 }
 
 unique_ptr<Expression> BoundWindowExpression::Copy() const {
@@ -206,12 +561,9 @@ unique_ptr<Expression> BoundWindowExpression::Copy() const {
 	new_window->exclude_clause = exclude_clause;
 	new_window->start_expr = start_expr ? start_expr->Copy() : nullptr;
 	new_window->end_expr = end_expr ? end_expr->Copy() : nullptr;
-	new_window->sql_range_order_type = sql_range_order_type;
-	new_window->sql_range_start_boundary =
-	    sql_range_start_boundary ? make_uniq<WindowRangeBoundary>(*sql_range_start_boundary) : nullptr;
-	new_window->sql_range_end_boundary =
-	    sql_range_end_boundary ? make_uniq<WindowRangeBoundary>(*sql_range_end_boundary) : nullptr;
-	new_window->sql_range_order_casts = sql_range_order_casts;
+	new_window->range_start = range_start ? range_start->Copy() : nullptr;
+	new_window->range_end = range_end ? range_end->Copy() : nullptr;
+	new_window->range_order = range_order ? range_order->Copy() : nullptr;
 	new_window->ignore_nulls = ignore_nulls;
 	new_window->distinct = distinct;
 
@@ -265,6 +617,13 @@ unique_ptr<Expression> BoundWindowExpression::SerializedDefault(Serializer &seri
 }
 
 void BoundWindowExpression::Serialize(Serializer &serializer) const {
+	if (HasRangeOffsets() && !serializer.ShouldSerialize(StorageVersion::V2_1_0)) {
+		// readers before v2.1.0 expect the frame endpoints in place of the offsets
+		auto lowered = Copy();
+		lowered->Cast<BoundWindowExpression>().LowerRangeFrame();
+		lowered->Serialize(serializer);
+		return;
+	}
 	Expression::Serialize(serializer);
 	serializer.WriteProperty(200, "return_type", return_type);
 	serializer.WriteProperty(201, "children", SerializedChildren(serializer));
@@ -290,14 +649,39 @@ void BoundWindowExpression::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(212, "exclude_clause", exclude_clause);
 	serializer.WriteProperty(213, "distinct", distinct);
 	serializer.WriteProperty(214, "arg_orders", arg_orders);
-	serializer.WritePropertyWithDefault<LogicalType>(217, "sql_range_order_type", sql_range_order_type,
-	                                                 LogicalType::INVALID);
-	serializer.WritePropertyWithDefault(218, "sql_range_start_boundary", sql_range_start_boundary,
-	                                    unique_ptr<WindowRangeBoundary>());
-	serializer.WritePropertyWithDefault(219, "sql_range_end_boundary", sql_range_end_boundary,
-	                                    unique_ptr<WindowRangeBoundary>());
-	serializer.WritePropertyWithDefault<vector<WindowRangeCast>>(220, "sql_range_order_casts", sql_range_order_casts);
+	if (serializer.ShouldSerialize(StorageVersion::V2_1_0)) {
+		// older readers do not know these fields, whether they hold a value or not
+		serializer.WritePropertyWithDefault(221, "range_start", range_start, unique_ptr<Expression>());
+		serializer.WritePropertyWithDefault(222, "range_end", range_end, unique_ptr<Expression>());
+		serializer.WritePropertyWithDefault(223, "range_order", range_order, unique_ptr<Expression>());
+	}
 }
+
+//! The RANGE frame records v2.0 wrote next to the lowered frame. They are read and dropped
+struct DeletedWindowRangeCast {
+	static DeletedWindowRangeCast Deserialize(Deserializer &deserializer) {
+		deserializer.ReadDeletedProperty<LogicalType>(100, "source_type");
+		deserializer.ReadDeletedProperty<LogicalType>(101, "target_type");
+		deserializer.ReadDeletedProperty<bool>(102, "try_cast");
+		deserializer.ReadDeletedProperty<bool>(103, "default_cast");
+		return DeletedWindowRangeCast();
+	}
+};
+
+struct DeletedWindowRangeBoundary {
+	static unique_ptr<DeletedWindowRangeBoundary> Deserialize(Deserializer &deserializer) {
+		deserializer.ReadDeletedProperty<QualifiedName>(100, "function_name");
+		deserializer.ReadDeletedProperty<vector<LogicalType>>(101, "arguments");
+		deserializer.ReadDeletedProperty<LogicalType>(102, "return_type");
+		deserializer.ReadDeletedProperty<LogicalType>(103, "order_type");
+		deserializer.ReadDeletedProperty<LogicalType>(104, "offset_type");
+		deserializer.ReadDeletedProperty<vector<DeletedWindowRangeCast>>(105, "order_casts");
+		deserializer.ReadDeletedProperty<vector<DeletedWindowRangeCast>>(106, "result_casts");
+		deserializer.ReadDeletedProperty<WindowBoundary>(107, "boundary");
+		deserializer.ReadDeletedProperty<OrderType>(108, "direction");
+		return make_uniq<DeletedWindowRangeBoundary>();
+	}
+};
 
 unique_ptr<Expression> BoundWindowExpression::Deserialize(Deserializer &deserializer) {
 	auto expression_type = deserializer.Get<ExpressionType>();
@@ -344,14 +728,16 @@ unique_ptr<Expression> BoundWindowExpression::Deserialize(Deserializer &deserial
 	deserializer.ReadPropertyWithExplicitDefault(214, "arg_orders", result->arg_orders, vector<BoundOrderByNode>());
 	deserializer.ReadDeletedProperty<unique_ptr<ParsedExpression>>(215, "sql_range_start");
 	deserializer.ReadDeletedProperty<unique_ptr<ParsedExpression>>(216, "sql_range_end");
-	deserializer.ReadPropertyWithExplicitDefault<LogicalType>(217, "sql_range_order_type", result->sql_range_order_type,
-	                                                          LogicalType::INVALID);
-	deserializer.ReadPropertyWithExplicitDefault(218, "sql_range_start_boundary", result->sql_range_start_boundary,
-	                                             unique_ptr<WindowRangeBoundary>());
-	deserializer.ReadPropertyWithExplicitDefault(219, "sql_range_end_boundary", result->sql_range_end_boundary,
-	                                             unique_ptr<WindowRangeBoundary>());
-	deserializer.ReadPropertyWithExplicitDefault<vector<WindowRangeCast>>(220, "sql_range_order_casts",
-	                                                                      result->sql_range_order_casts, {});
+	deserializer.ReadDeletedProperty<LogicalType>(217, "sql_range_order_type");
+	deserializer.ReadDeletedProperty<unique_ptr<DeletedWindowRangeBoundary>>(218, "sql_range_start_boundary");
+	deserializer.ReadDeletedProperty<unique_ptr<DeletedWindowRangeBoundary>>(219, "sql_range_end_boundary");
+	deserializer.ReadDeletedProperty<vector<DeletedWindowRangeCast>>(220, "sql_range_order_casts");
+	deserializer.ReadPropertyWithExplicitDefault(221, "range_start", result->range_start, unique_ptr<Expression>());
+	deserializer.ReadPropertyWithExplicitDefault(222, "range_end", result->range_end, unique_ptr<Expression>());
+	deserializer.ReadPropertyWithExplicitDefault(223, "range_order", result->range_order, unique_ptr<Expression>());
+	if (!result->RangeFrameIsValid(deserializer.Get<ClientContext &>())) {
+		throw SerializationException("Window RANGE frame endpoints do not match the frame boundaries");
+	}
 
 	//	Builtin window functions didn't used to be serialized, so we need to look them up in the system catalog
 	if (!result->aggregate && !result->window) {

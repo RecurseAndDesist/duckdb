@@ -107,3 +107,67 @@ SELECT id, count(*) OVER (ORDER BY tz DESC RANGE BETWEEN iv PRECEDING AND INTERV
 endloop
 
 endloop
+
+statement ok
+SET debug_verify_statement='none';
+
+statement ok
+SET debug_verify_serializer=false;
+
+# a NULL key: the frame holds NULL endpoints in place of its offsets. It returns its rows and is not exported
+foreach key NULL::TIMESTAMPTZ NULL::TIMESTAMPTZ_NS
+
+query II
+SELECT id, count(*) OVER (ORDER BY {key} RANGE BETWEEN iv PRECEDING AND INTERVAL 1 DAY FOLLOWING) FROM range_zoned ORDER BY id
+----
+1	6
+2	6
+3	6
+4	6
+5	6
+6	6
+
+statement error
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY {key} RANGE BETWEEN iv PRECEDING AND INTERVAL 1 DAY FOLLOWING) FROM range_zoned
+----
+The RANGE endpoint does not retain its SQL offset and ordering operand
+
+endloop
+
+# a serializer that targets a version before v2.1.0 writes the frame endpoints in place of the offsets
+
+statement ok
+SET storage_compatibility_version='v2.0.0';
+
+statement ok
+SET debug_verify_serializer=true;
+
+query II
+SELECT id, count(*) OVER (ORDER BY tz RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) FROM range_zoned ORDER BY id
+----
+1	1
+2	3
+3	3
+4	1
+5	2
+6	1
+
+query II
+SELECT id, count(*) OVER (ORDER BY tz DESC RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND INTERVAL 36 HOUR FOLLOWING) FROM range_zoned ORDER BY id
+----
+1	3
+2	3
+3	3
+4	4
+5	2
+6	1
+
+query II
+SELECT id, count(*) OVER (ORDER BY tz RANGE BETWEEN iv PRECEDING AND iv FOLLOWING) FROM range_zoned ORDER BY id
+----
+1	4
+2	3
+3	5
+4	2
+5	4
+6	1

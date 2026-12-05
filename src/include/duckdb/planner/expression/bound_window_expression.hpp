@@ -11,7 +11,6 @@
 #include "duckdb/parser/expression/window_expression.hpp"
 #include "duckdb/function/function.hpp"
 #include "duckdb/planner/expression.hpp"
-#include "duckdb/planner/expression/window_range_info.hpp"
 #include "duckdb/parser/parsed_expression.hpp"
 #include "duckdb/planner/bound_result_modifier.hpp"
 
@@ -19,6 +18,7 @@ namespace duckdb {
 
 class BoundAggregateFunction;
 class BoundWindowFunction;
+class ClientContext;
 
 class BoundWindowExpression : public Expression {
 public:
@@ -114,28 +114,50 @@ public:
 	unique_ptr<Expression> &EndExprMutable() {
 		return end_expr;
 	}
-	void RetainSQLRange(const LogicalType &order_type);
-	const LogicalType &SQLRangeOrderType() const {
-		return sql_range_order_type;
+	//! Whether the boundary is the offset of a RANGE frame (<offset> PRECEDING or FOLLOWING)
+	static bool IsRangeOffset(WindowBoundary boundary) {
+		return boundary == WindowBoundary::EXPR_PRECEDING_RANGE || boundary == WindowBoundary::EXPR_FOLLOWING_RANGE;
 	}
-	const unique_ptr<WindowRangeBoundary> &SQLRangeStartBoundary() const {
-		return sql_range_start_boundary;
+	//! Whether the window operator can look the endpoints of a RANGE frame up among ordering keys of this type
+	static bool IsRangeType(const LogicalType &type);
+	const unique_ptr<Expression> &RangeOrder() const {
+		return range_order;
 	}
-	unique_ptr<WindowRangeBoundary> &SQLRangeStartBoundaryMutable() {
-		return sql_range_start_boundary;
+	unique_ptr<Expression> &RangeOrderMutable() {
+		return range_order;
 	}
-	const unique_ptr<WindowRangeBoundary> &SQLRangeEndBoundary() const {
-		return sql_range_end_boundary;
+	const unique_ptr<Expression> &RangeStart() const {
+		return range_start;
 	}
-	unique_ptr<WindowRangeBoundary> &SQLRangeEndBoundaryMutable() {
-		return sql_range_end_boundary;
+	unique_ptr<Expression> &RangeStartMutable() {
+		return range_start;
 	}
-	const vector<WindowRangeCast> &SQLRangeOrderCasts() const {
-		return sql_range_order_casts;
+	const unique_ptr<Expression> &RangeEnd() const {
+		return range_end;
 	}
-	vector<WindowRangeCast> &SQLRangeOrderCastsMutable() {
-		return sql_range_order_casts;
+	unique_ptr<Expression> &RangeEndMutable() {
+		return range_end;
 	}
+	//! Whether the boundaries of a RANGE frame hold its offsets, and not yet the frame endpoints
+	bool HasRangeOffsets() const {
+		return range_start || range_end;
+	}
+	//! The ordering key of the lowered frame, which is what the window operator sorts by: the ordering key under its
+	//! cast to the frame type (range_order), and the ordering key itself where the frame has no such cast. That cast
+	//! can merge keys (BIGINT to DOUBLE) and can fail (DATE to TIMESTAMP), so a rule that reads the peers or the
+	//! uniqueness of the ordering, or that replaces the window, takes this key
+	unique_ptr<Expression> LoweredOrderKey() const;
+	//! Replaces the offsets of a RANGE frame by the frame endpoints, and casts the ordering key to their type
+	void LowerRangeFrame();
+	//! Whether the RANGE frame is one the binder builds. A frame that holds its offsets is checked against the
+	//! endpoints and the key cast that the type of its key, its offsets and its boundaries bind in this session: the
+	//! binder holds the offsets of no other frame, and a window that was read is refused unless it is such a frame
+	bool RangeFrameIsValid(ClientContext &context) const;
+	//! The number of casts of the ordering key of a lowered RANGE frame above the key its volatile endpoints are
+	//! offsets from. The endpoint functions take the key in a type of their own (DATE - INTERVAL) and the ordering
+	//! key is that key cast to the frame type (TIMESTAMP), so the key the endpoints share with it can lie below its
+	//! casts. Invalid if a volatile endpoint is an offset from none of them
+	optional_idx LoweredRangeKeyCasts() const;
 	const vector<BoundOrderByNode> &ArgOrders() const {
 		return arg_orders;
 	}
@@ -162,6 +184,7 @@ public:
 		return false;
 	}
 	bool IsVolatile() const override;
+	bool IsConsistent() const override;
 	bool CanThrow() const override;
 
 	string ToString() const override;
@@ -212,15 +235,18 @@ private:
 	//! The EXCLUDE clause
 	WindowExcludeMode exclude_clause = WindowExcludeMode::NO_OTHER;
 
+	//! The frame boundaries. The boundary of a RANGE offset is the offset until the frame is lowered
 	unique_ptr<Expression> start_expr;
 	unique_ptr<Expression> end_expr;
 
-	//! The type of the RANGE ordering operand before endpoint arithmetic
-	LogicalType sql_range_order_type = LogicalType::INVALID;
-
-	unique_ptr<WindowRangeBoundary> sql_range_start_boundary;
-	unique_ptr<WindowRangeBoundary> sql_range_end_boundary;
-	vector<WindowRangeCast> sql_range_order_casts;
+	//! The frame endpoints of the RANGE offsets, key -/+ offset, as the binder bound them. They are bound over
+	//! references to the ordering key (0) and to the offset (1), and are cast to one type: the frame type
+	unique_ptr<Expression> range_start;
+	unique_ptr<Expression> range_end;
+	//! The cast of the ordering key (0) to the frame type, if it has another type: the ordering key of the lowered
+	//! frame. The ordering key is the only copy of the key the window holds, so the optimizer rewrites one
+	//! expression and the frame is lowered from what it left
+	unique_ptr<Expression> range_order;
 
 	//! The set of argument ordering clauses
 	//! These are distinct from the frame ordering clauses e.g., the "x" in

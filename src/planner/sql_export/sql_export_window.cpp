@@ -1,94 +1,13 @@
 #include "duckdb/planner/sql_export/bound_expression_sql_exporter_internal.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
-#include "duckdb/planner/sql_export_helpers.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/sql_export_helpers.hpp"
 #include "duckdb/function/window_function.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 
 namespace duckdb {
-
-struct WindowSQLFrame {
-	optional_ptr<const Expression> order;
-	optional_ptr<const Expression> start;
-	optional_ptr<const Expression> end;
-	unique_ptr<Expression> start_constant;
-	unique_ptr<Expression> end_constant;
-};
-
-static bool IsRangeOffset(WindowBoundary boundary) {
-	return boundary == WindowBoundary::EXPR_PRECEDING_RANGE || boundary == WindowBoundary::EXPR_FOLLOWING_RANGE;
-}
-
-//! The SQL offset of a RANGE frame endpoint: the live input the binder's endpoint arithmetic was derived from, or a
-//! zero offset when the optimizer reduced that arithmetic to the ordering key
-static optional_ptr<const Expression> RangeOffset(const BoundWindowExpression &expression, const WindowSQLFrame &frame,
-                                                  const unique_ptr<Expression> &endpoint, WindowBoundary boundary,
-                                                  const unique_ptr<WindowRangeBoundary> &origin,
-                                                  unique_ptr<Expression> &constant) {
-	if (!IsRangeOffset(boundary)) {
-		return endpoint.get();
-	}
-	if (!origin || !endpoint || !frame.order) {
-		return nullptr;
-	}
-	auto &order = expression.OrderBy()[0];
-	const bool origin_matches_endpoint = origin->boundary == boundary && origin->direction == order.type;
-	if (!origin_matches_endpoint) {
-		return nullptr;
-	}
-	// the type the call was bound with for its offset. The function binder resolves the call from this type and the
-	// type of the key, so an offset exported in it binds the recorded call again. It is the type of the call's offset
-	// operand unless the call fitted the operand itself: decimal arithmetic casts it to its result type
-	auto &offset_type = origin->LogicalOffsetType();
-	if (offset_type.IsNumeric() && Expression::Equals(*endpoint, *order.expression)) {
-		// the endpoint is the ordering key: the optimizer removed the arithmetic of a zero offset, or folded it over a
-		// constant key. Zero binds the call again and yields the key
-		constant = make_uniq<BoundConstantExpression>(Value::Numeric(offset_type, 0));
-		return constant.get();
-	}
-	auto input = origin->Match(*endpoint, *frame.order);
-	if (!input) {
-		return nullptr;
-	}
-	auto &offset = *input;
-	const bool offset_is_constant = offset.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT;
-	if (offset_is_constant && offset.Cast<BoundConstantExpression>().GetValue().IsNull()) {
-		return nullptr;
-	}
-	if (offset_type == origin->offset_type) {
-		return &offset;
-	}
-	// an offset the call fitted: exported in the fitted type it is an operand of another call, which over a decimal
-	// key binds a result one digit wider than the plan's, or none at all once that passes max_decimal_width
-	if (!frame.order->GetReturnType().EqualsIncludingCollation(origin->arguments[0])) {
-		return nullptr;
-	}
-	if (!offset_is_constant) {
-		// the call wrapped the offset in a cast from the type it was bound with
-		if (!BoundCastExpression::IsCast(offset)) {
-			return nullptr;
-		}
-		auto &cast = offset.Cast<BoundFunctionExpression>();
-		const bool is_fit = BoundCastExpression::HasValidBindData(cast) && !BoundCastExpression::IsTryCast(cast) &&
-		                    BoundCastExpression::SourceType(cast).EqualsIncludingCollation(offset_type);
-		return is_fit ? &BoundCastExpression::Child(cast) : nullptr;
-	}
-	// the function binder folded the cast of a constant
-	auto &fitted = offset.Cast<BoundConstantExpression>().GetValue();
-	auto value = fitted.DefaultTryCastAs(offset_type);
-	if (!value) {
-		return nullptr;
-	}
-	auto refitted = value->DefaultTryCastAs(origin->offset_type);
-	if (!refitted || !Value::NotDistinctFrom(*refitted, fitted)) {
-		// the type the call was bound with does not hold the constant the call has now
-		return nullptr;
-	}
-	constant = make_uniq<BoundConstantExpression>(std::move(*value));
-	return constant.get();
-}
 
 static bool IsOrderDependentBoundary(WindowBoundary boundary) {
 	switch (boundary) {
@@ -103,20 +22,72 @@ static bool IsOrderDependentBoundary(WindowBoundary boundary) {
 	}
 }
 
-static WindowSQLFrame ReconstructWindowFrame(const BoundWindowExpression &expression) {
-	WindowSQLFrame frame;
-	if (expression.OrderBy().size() == 1) {
-		frame.order = WindowRangeCast::Match(*expression.OrderBy()[0].expression, expression.SQLRangeOrderCasts());
-		if (frame.order && expression.SQLRangeOrderType().IsComplete() &&
-		    !frame.order->GetReturnType().EqualsIncludingCollation(expression.SQLRangeOrderType())) {
-			frame.order = nullptr;
-		}
+//! Whether a boundary holds the frame endpoint of a RANGE offset in place of the offset: the frame was lowered for
+//! execution or for a reader before v2.1.0, or it was lowered over a literal or a NULL ordering key. The SQL offset
+//! cannot be read back from the endpoint
+static bool IsLoweredRangeOffset(WindowBoundary boundary, const unique_ptr<Expression> &endpoint) {
+	return BoundWindowExpression::IsRangeOffset(boundary) && !endpoint;
+}
+
+//! Whether the key of a RANGE frame is a column, as it is or under the function the binder puts on such a key: a TIME
+//! is added to the epoch, and an INTERVAL is normalized as any ordering key of that type is. Such a function is NULL
+//! for the rows whose column is NULL and for no other row, and it is a constant where the column is one, so the frame
+//! evaluates its offsets for the rows it evaluates them for over the column itself. The text holds the normalized
+//! INTERVAL, which is normalized once more when it is bound
+static bool IsRangeKeyColumn(const Expression &key) {
+	if (key.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		return true;
 	}
-	frame.start = RangeOffset(expression, frame, expression.StartExpr(), expression.WindowStart(),
-	                          expression.SQLRangeStartBoundary(), frame.start_constant);
-	frame.end = RangeOffset(expression, frame, expression.EndExpr(), expression.WindowEnd(),
-	                        expression.SQLRangeEndBoundary(), frame.end_constant);
-	return frame;
+	if (key.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &function = key.Cast<BoundFunctionExpression>();
+	auto &operands = function.GetChildren();
+	auto &name = function.Function().GetName();
+	if (name == "normalized_interval") {
+		return operands.size() == 1 && IsRangeKeyColumn(*operands[0]);
+	}
+	if (name != "+" || operands.size() != 2 || operands[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+	    operands[0]->Cast<BoundConstantExpression>().GetValue().IsNull()) {
+		return false;
+	}
+	const auto time_type = operands[1]->GetReturnType().id();
+	return operands[1]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+	       (time_type == LogicalTypeId::TIME || time_type == LogicalTypeId::TIME_TZ);
+}
+
+//! Whether the key of a RANGE frame is the same expression in the exported text as in the plan, whatever the text is
+//! bound and optimized to: a column, which the window operator reads in both, or a constant. The frame of a NULL
+//! constant is lowered when the text is bound
+static bool IsStableRangeKey(const Expression &key) {
+	if (key.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return !key.Cast<BoundConstantExpression>().GetValue().IsNull();
+	}
+	return IsRangeKeyColumn(key);
+}
+
+//! Whether it can be observed that the offset of a RANGE frame is evaluated: the offset has an effect or can raise an
+//! error (IsFoldable excludes a volatile function), or it reads a column or a subquery, whose producer the optimizer
+//! removes with its last reader. The frame evaluates the offset under the cast to the type its endpoint function
+//! takes it in. The endpoint holds that cast, as its second operand, and the cast can raise where the offset cannot
+static bool IsObservedRangeOffset(WindowBoundary boundary, const unique_ptr<Expression> &offset,
+                                  const unique_ptr<Expression> &endpoint) {
+	if (!BoundWindowExpression::IsRangeOffset(boundary)) {
+		return false;
+	}
+	if (!offset->IsFoldable() || offset->CanThrow()) {
+		return true;
+	}
+	reference<const Expression> call(*endpoint);
+	if (BoundCastExpression::IsCast(call.get())) {
+		call = BoundCastExpression::Child(call.get().Cast<BoundFunctionExpression>());
+	}
+	if (call.get().GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		// a NULL offset has folded its endpoint
+		return false;
+	}
+	auto &operands = call.get().Cast<BoundFunctionExpression>().GetChildren();
+	return operands.size() == 2 && operands[1]->CanThrow();
 }
 
 BoundExpressionSQLExportResult BoundExpressionSQLExportState::ExportWindow(const BoundWindowExpression &expression,
@@ -162,10 +133,29 @@ BoundExpressionSQLExportState::ExportWindowFunction(const BoundWindowExpression 
 		return BoundExpressionSQLExportResult::Failure({BoundExpressionSQLExportState::UnsupportedFunction(
 		    path, std::move(identity), "The window function no longer represents its logical SQL signature")});
 	}
-	auto frame = ReconstructWindowFrame(expression);
-	if ((expression.StartExpr() && !frame.start) || (expression.EndExpr() && !frame.end)) {
+	if (IsLoweredRangeOffset(expression.WindowStart(), expression.RangeStart()) ||
+	    IsLoweredRangeOffset(expression.WindowEnd(), expression.RangeEnd())) {
 		return BoundExpressionSQLExportResult::Failure({BoundExpressionSQLExportState::UnsupportedFeature(
 		    path, "window_range_offset", "The RANGE endpoint does not retain its SQL offset and ordering operand")});
+	}
+	if (expression.HasRangeOffsets()) {
+		// The frame evaluates an offset for the rows whose key is not a constant NULL: the endpoint is the key minus or
+		// plus the offset, and a NULL key that is a constant skips the offset. The text is bound and optimized again,
+		// where an expression of the plan can fold to such a constant (a condition that statistics propagation
+		// decided after the rules ran), or stop being one (a key that the text computes below the window). The rows
+		// of the frame are the same either way, the evaluation of the offsets is not. The frame of a key that stays
+		// what it is is written with any offset, and the frame of another key only with offsets whose evaluation
+		// cannot be observed
+		auto &key = *expression.OrderBy()[0].expression;
+		if (!IsStableRangeKey(key) &&
+		    (IsObservedRangeOffset(expression.WindowStart(), expression.StartExpr(), expression.RangeStart()) ||
+		     IsObservedRangeOffset(expression.WindowEnd(), expression.EndExpr(), expression.RangeEnd()))) {
+			return BoundExpressionSQLExportResult::Failure({BoundExpressionSQLExportState::UnsupportedFeature(
+			    path, "window_range_offset",
+			    "The RANGE frame has a computed ordering key and an offset whose evaluation can be observed: it is "
+			    "not a constant expression, or it can raise an error, by itself or in its cast to the frame. The "
+			    "exported text can evaluate the offset for other rows")});
+		}
 	}
 
 	vector<ChildExpression> source_children;
@@ -173,7 +163,7 @@ BoundExpressionSQLExportState::ExportWindowFunction(const BoundWindowExpression 
 		source_children.emplace_back(partition.get());
 	}
 	for (auto &order : expression.OrderBy()) {
-		source_children.emplace_back(frame.order ? frame.order : order.expression.get());
+		source_children.emplace_back(order.expression.get());
 	}
 	for (idx_t i = 0; i < expression.GetChildren().size(); i++) {
 		source_children.emplace_back(expression.GetChildren()[i].get());
@@ -182,10 +172,10 @@ BoundExpressionSQLExportState::ExportWindowFunction(const BoundWindowExpression 
 		source_children.emplace_back(expression.Filter().get(), LogicalType::BOOLEAN);
 	}
 	if (expression.StartExpr()) {
-		source_children.emplace_back(frame.start);
+		source_children.emplace_back(expression.StartExpr().get());
 	}
 	if (expression.EndExpr()) {
-		source_children.emplace_back(frame.end);
+		source_children.emplace_back(expression.EndExpr().get());
 	}
 	for (auto &order : expression.ArgOrders()) {
 		source_children.emplace_back(order.expression.get());
