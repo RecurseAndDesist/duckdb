@@ -1,0 +1,334 @@
+# name: test/sql/aggregate/aggregate_state_export/aggregate_state_type_conversion.test
+# description: There is no cast between the states of two aggregates, or of one aggregate bound with other arguments
+# group: [aggregate_state_export]
+
+statement ok
+CREATE TABLE numbers AS SELECT i, i % 5 AS g FROM range(40) t(i);
+
+# the states are kept in temporary tables: a storage version before v2.0.0 does not store a state column
+
+# two aggregates with one layout, and one aggregate with two constants
+statement ok
+CREATE TEMP TABLE deviations AS
+SELECT stddev_pop(i) EXPORT_STATE AS pop, stddev_samp(i) EXPORT_STATE AS samp, approx_quantile(i, 0.25) EXPORT_STATE AS q1,
+       approx_quantile(i, 0.75) EXPORT_STATE AS q3
+FROM numbers WHERE i BETWEEN 3 AND 9;
+
+query RRII
+SELECT finalize(pop), finalize(samp), finalize(q1), finalize(q3) FROM deviations;
+----
+2.0	2.160246899469287	4	8
+
+# a set operation forces one type: the other side has no cast to it
+statement error
+SELECT finalize(st) FROM (SELECT pop AS st FROM deviations UNION ALL SELECT samp FROM deviations);
+----
+Unimplemented type for cast (AGGREGATE_STATE<stddev_samp(DOUBLE)> -> AGGREGATE_STATE<stddev_pop(DOUBLE)>)
+
+statement error
+SELECT finalize(st) FROM (SELECT q1 AS st FROM deviations UNION ALL SELECT q3 FROM deviations);
+----
+Unimplemented type for cast (AGGREGATE_STATE<approx_quantile(BIGINT, FLOAT := 0.75::FLOAT)> -> AGGREGATE_STATE<approx_quantile(BIGINT, FLOAT := 0.25::FLOAT)>)
+
+statement error
+SELECT finalize(st) FROM (SELECT pop AS st FROM deviations INTERSECT SELECT samp FROM deviations);
+----
+Unimplemented type for cast
+
+statement error
+SELECT finalize(st) FROM (SELECT pop AS st FROM deviations UNION ALL BY NAME SELECT samp AS st FROM deviations);
+----
+Unimplemented type for cast
+
+statement error
+SELECT finalize(combine_aggr(st)) FROM (SELECT pop AS st FROM deviations UNION ALL SELECT samp FROM deviations);
+----
+Unimplemented type for cast
+
+# two states have no common type
+statement error
+SELECT finalize(CASE WHEN o = 1 THEN pop ELSE samp END) FROM deviations, (VALUES (1), (2)) v(o);
+----
+Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in CASE expression
+
+statement error
+SELECT finalize(CASE WHEN o = 1 THEN q1 ELSE q3 END) FROM deviations, (VALUES (1), (2)) v(o);
+----
+Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in CASE expression
+
+statement error
+SELECT finalize(coalesce(pop, samp)) FROM deviations;
+----
+Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in COALESCE operator
+
+statement error
+SELECT finalize(if(o = 1, pop, samp)) FROM deviations, (VALUES (1), (2)) v(o);
+----
+Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in CASE expression
+
+statement error
+SELECT [finalize(x) FOR x IN [pop, samp]] FROM deviations;
+----
+No function matches the given name and argument types 'list_value(AGGREGATE_STATE, AGGREGATE_STATE)'
+
+statement error
+SELECT pop = samp FROM deviations;
+----
+Unimplemented type for cast (AGGREGATE_STATE<stddev_samp(DOUBLE)> -> AGGREGATE_STATE<stddev_pop(DOUBLE)>)
+
+statement error
+SELECT pop IN (samp) FROM deviations;
+----
+Unimplemented type for cast (AGGREGATE_STATE<stddev_samp(DOUBLE)> -> AGGREGATE_STATE<stddev_pop(DOUBLE)>)
+
+# nor inside a nested type
+statement error
+SELECT finalize(x.v) FROM (SELECT unnest([{'v': pop}, {'v': samp}]) AS x FROM deviations);
+----
+No function matches the given name and argument types 'list_value(STRUCT(v AGGREGATE_STATE), STRUCT(v AGGREGATE_STATE))'
+
+statement error
+SELECT finalize(s.v) FROM (SELECT {'v': pop} AS s FROM deviations UNION ALL SELECT {'v': samp} FROM deviations);
+----
+Unimplemented type for cast (AGGREGATE_STATE<stddev_samp(DOUBLE)> -> AGGREGATE_STATE<stddev_pop(DOUBLE)>)
+
+statement error
+SELECT finalize(l[1]) FROM (SELECT [pop] AS l FROM deviations UNION ALL SELECT [samp] FROM deviations);
+----
+Unimplemented type for cast (AGGREGATE_STATE<stddev_samp(DOUBLE)> -> AGGREGATE_STATE<stddev_pop(DOUBLE)>)
+
+# assignments
+statement ok
+CREATE TEMP TABLE stored AS
+SELECT o, pop AS st, [pop] AS states, map([1], [pop]) AS by_key FROM deviations, (VALUES (1), (2)) v(o);
+
+statement error
+INSERT INTO stored SELECT 3, samp, [samp], map([1], [samp]) FROM deviations;
+----
+Unimplemented type for cast (AGGREGATE_STATE<stddev_samp(DOUBLE)> -> AGGREGATE_STATE<stddev_pop(DOUBLE)>)
+
+statement error
+UPDATE stored SET st = (SELECT samp FROM deviations) WHERE o = 2;
+----
+Unimplemented type for cast (AGGREGATE_STATE<stddev_samp(DOUBLE)> -> AGGREGATE_STATE<stddev_pop(DOUBLE)>)
+
+statement error
+UPDATE stored SET states = (SELECT [samp] FROM deviations) WHERE o = 2;
+----
+Unimplemented type for cast (AGGREGATE_STATE<stddev_samp(DOUBLE)> -> AGGREGATE_STATE<stddev_pop(DOUBLE)>)
+
+statement error
+UPDATE stored SET by_key = (SELECT map([1], [samp]) FROM deviations) WHERE o = 2;
+----
+Unimplemented type for cast (AGGREGATE_STATE<stddev_samp(DOUBLE)> -> AGGREGATE_STATE<stddev_pop(DOUBLE)>)
+
+query IRRR
+SELECT o, finalize(st), finalize(states[1]), finalize(by_key[1]) FROM stored ORDER BY o;
+----
+1	2.0	2.0	2.0
+2	2.0	2.0	2.0
+
+# an explicit cast, and a prepared parameter
+statement error
+SELECT finalize(cast_to_type(samp, pop)) FROM deviations;
+----
+Unimplemented type for cast (AGGREGATE_STATE<stddev_samp(DOUBLE)> -> AGGREGATE_STATE<stddev_pop(DOUBLE)>)
+
+statement ok
+SET VARIABLE samp_state = (SELECT samp FROM deviations);
+
+statement ok
+PREPARE unite AS SELECT finalize(st) FROM (SELECT pop AS st FROM deviations UNION ALL SELECT $1);
+
+statement error
+EXECUTE unite(getvariable('samp_state'));
+----
+Unimplemented type for cast (AGGREGATE_STATE<stddev_samp(DOUBLE)> -> AGGREGATE_STATE<stddev_pop(DOUBLE)>)
+
+statement error
+SELECT finalize(combine(pop, samp)) FROM deviations;
+----
+Cannot COMBINE aggregate states from different functions, AGGREGATE_STATE<stddev_pop(DOUBLE)> <> AGGREGATE_STATE<stddev_samp(DOUBLE)>
+
+statement error
+SELECT finalize(combine(q1, q3)) FROM deviations;
+----
+Cannot COMBINE aggregate states of "approx_quantile" that were created with different parameters: AGGREGATE_STATE<approx_quantile(BIGINT, FLOAT := 0.25::FLOAT)> <> AGGREGATE_STATE<approx_quantile(BIGINT, FLOAT := 0.75::FLOAT)>
+
+# the state of an aggregate over a state: the message names the inner state as well
+statement error
+SELECT finalize(finalize(combine(x.f, y.f)))
+FROM (SELECT first(q1) EXPORT_STATE AS f FROM deviations) x, (SELECT first(q3) EXPORT_STATE AS f FROM deviations) y;
+----
+Cannot COMBINE aggregate states of "first" that were created with different parameters: AGGREGATE_STATE<first(AGGREGATE_STATE<approx_quantile(BIGINT, FLOAT := 0.25::FLOAT)>)> <> AGGREGATE_STATE<first(AGGREGATE_STATE<approx_quantile(BIGINT, FLOAT := 0.75::FLOAT)>)>
+
+statement error
+SELECT finalize(finalize(f))
+FROM (SELECT first(q1) EXPORT_STATE AS f FROM deviations UNION ALL SELECT first(q3) EXPORT_STATE FROM deviations);
+----
+Unimplemented type for cast (AGGREGATE_STATE<first(AGGREGATE_STATE<approx_quantile(BIGINT, FLOAT := 0.75::FLOAT)>)> -> AGGREGATE_STATE<first(AGGREGATE_STATE<approx_quantile(BIGINT, FLOAT := 0.25::FLOAT)>)>)
+
+# one aggregate over two argument types: the sum of a DECIMAL(10,2) holds the scaled integer
+statement ok
+CREATE TEMP TABLE sums AS SELECT sum(i) EXPORT_STATE AS whole, sum(i::DECIMAL(10,2)) EXPORT_STATE AS scaled FROM numbers;
+
+query IR
+SELECT finalize(whole), finalize(scaled) FROM sums;
+----
+780	780.00
+
+statement error
+SELECT finalize(st) FROM (SELECT whole AS st FROM sums UNION ALL SELECT scaled FROM sums);
+----
+Unimplemented type for cast (AGGREGATE_STATE<sum(DECIMAL(10,2))> -> AGGREGATE_STATE<sum(BIGINT)>)
+
+statement error
+SELECT finalize(CASE WHEN o = 1 THEN whole ELSE scaled END) FROM sums, (VALUES (1), (2)) v(o);
+----
+Cannot mix values of type AGGREGATE_STATE and AGGREGATE_STATE in CASE expression
+
+# the SQL text of such a statement keeps the cast, to the type of a state of the other aggregate. It does not write
+# it as a reinterpretation of the layout value
+query TT
+EXPLAIN (SQL) SELECT finalize(st) FROM (SELECT pop AS st FROM deviations UNION ALL SELECT samp FROM deviations);
+----
+sql	<REGEX>:(?s).*cast_to_type[(]\s*r[0-9]+[.]column1,\s*"system"[.]main[.]to_aggregate_state[(]\s*CAST[(]NULL AS STRUCT[(]count UBIGINT, mean DOUBLE, dsquared DOUBLE[)][)],\s*'stddev_pop'.*
+
+query TT
+EXPLAIN (SQL) SELECT finalize(cast_to_type(samp, pop)) FROM deviations;
+----
+sql	<REGEX>:(?s).*finalize[(]"system"[.]main[.]cast_to_type[(]r0[.]column1, "system"[.]main[.]to_aggregate_state[(]CAST[(]NULL AS STRUCT.*
+
+# the cast of a layout value is that reinterpretation
+query TT
+EXPLAIN (SQL) SELECT finalize(cast_to_type(samp::STRUCT(count UBIGINT, mean DOUBLE, dsquared DOUBLE), pop)) FROM deviations;
+----
+sql	<REGEX>:(?s).*finalize[(]"system"[.]main[.]to_aggregate_state[(]CAST[(]CAST[(]r0[.]column1 AS STRUCT.*
+
+# the statement fails through its text as it does natively, and passes where no state is converted
+foreach mode explain_sql explain_sql_strict
+
+statement ok
+SET debug_verify_statement = '{mode}';
+
+statement error
+SELECT finalize(st) FROM (SELECT pop AS st FROM deviations UNION ALL SELECT samp FROM deviations);
+----
+Unimplemented type for cast (AGGREGATE_STATE<stddev_samp(DOUBLE)> -> AGGREGATE_STATE<stddev_pop(DOUBLE)>)
+
+statement error
+SELECT finalize(cast_to_type(samp, pop)) FROM deviations;
+----
+Unimplemented type for cast (AGGREGATE_STATE<stddev_samp(DOUBLE)> -> AGGREGATE_STATE<stddev_pop(DOUBLE)>)
+
+query R
+SELECT finalize(st)
+FROM (SELECT pop AS st FROM deviations UNION ALL SELECT samp FROM (VALUES (1)) v(o) LEFT JOIN deviations ON false) ORDER BY ALL;
+----
+2.0
+NULL
+
+query R
+SELECT finalize(cast_to_type(samp, pop)) FROM (VALUES (1)) v(o) LEFT JOIN deviations ON false;
+----
+NULL
+
+statement ok
+RESET debug_verify_statement;
+
+endloop
+
+# a cast that is only looked for is no error: there is none, as between any two types without a cast
+query IIII
+SELECT can_cast_implicitly(pop, samp), can_cast_implicitly(pop, pop), can_cast_implicitly([pop], [samp]),
+       can_cast_implicitly({'v': pop}, {'v': samp})
+FROM deviations;
+----
+false	true	false	false
+
+# the member of a UNION that has the type of the value is found behind one that has not
+query I
+SELECT union_tag(cast_to_type(samp, v))
+FROM deviations, (SELECT union_value(other := pop) AS v FROM deviations UNION ALL SELECT union_value(same := samp) FROM deviations);
+----
+same
+same
+
+# statistics propagation looks for the cast of a value. The round trip through the layout is an explicit choice
+statement ok
+CREATE TEMP TABLE smallest AS SELECT min(i) EXPORT_STATE AS st FROM numbers;
+
+statement ok
+CREATE TEMP TABLE largest AS SELECT max(i) EXPORT_STATE AS st FROM numbers;
+
+query I
+SELECT finalize(cast_to_type(largest.st::VARIANT, smallest.st)) FROM smallest, largest;
+----
+39
+
+query R
+SELECT finalize(cast_to_type(samp::STRUCT(count UBIGINT, mean DOUBLE, dsquared DOUBLE), pop)) FROM deviations;
+----
+2.0
+
+# no state is read where the other side is empty or NULL
+query R
+SELECT finalize(st) FROM (SELECT pop AS st FROM deviations UNION ALL SELECT samp FROM deviations WHERE false);
+----
+2.0
+
+query R
+SELECT finalize(st)
+FROM (SELECT pop AS st FROM deviations UNION ALL SELECT samp FROM (VALUES (1)) v(o) LEFT JOIN deviations ON false) ORDER BY ALL;
+----
+2.0
+NULL
+
+query I
+SELECT count(*) FROM stored;
+----
+2
+
+statement ok
+INSERT INTO stored SELECT 3, samp, [samp], map([1], [samp]) FROM (VALUES (1)) v(o) LEFT JOIN deviations ON false;
+
+query IR
+SELECT o, finalize(st) FROM stored ORDER BY o;
+----
+1	2.0
+2	2.0
+3	NULL
+
+# states of one binding still unify, wherever they come from
+statement ok
+CREATE TEMP TABLE halves AS SELECT approx_quantile(i, 0.25) EXPORT_STATE AS st FROM numbers WHERE g < 2;
+
+statement ok
+INSERT INTO halves SELECT approx_quantile(i, 0.25) EXPORT_STATE FROM numbers WHERE g >= 2;
+
+query II
+SELECT finalize(combine_aggr(st)), count(*) FROM halves;
+----
+10	2
+
+query R
+SELECT finalize(st) FROM (SELECT stddev_pop(i) EXPORT_STATE AS st FROM numbers WHERE g < 2
+                          UNION ALL SELECT stddev_pop(i) EXPORT_STATE FROM numbers WHERE g >= 2) ORDER BY 1;
+----
+11.467344941179714
+11.485498102680033
+
+query I
+SELECT finalize(CASE WHEN o = 1 THEN x.st ELSE y.st END)
+FROM (SELECT sum(i) EXPORT_STATE AS st FROM numbers WHERE g < 2) x,
+     (SELECT sum(i + 1) EXPORT_STATE AS st FROM numbers WHERE g >= 2) y, (VALUES (1), (2)) v(o) ORDER BY o;
+----
+288
+516
+
+query R
+SELECT finalize(combine(x.st, y.st))
+FROM (SELECT stddev_pop(i) EXPORT_STATE AS st FROM numbers WHERE g < 2) x,
+     (SELECT stddev_pop(i) EXPORT_STATE AS st FROM numbers WHERE g >= 2) y;
+----
+11.543396380615194

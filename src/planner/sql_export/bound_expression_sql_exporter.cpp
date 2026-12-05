@@ -374,6 +374,12 @@ BoundExpressionSQLExportResult BoundExpressionSQLExportState::ExportCast(const B
 	if (expression.GetReturnType().IsAggregateState()) {
 		auto storage_type = expression.GetReturnType().WithAlias("").WithExtensionInfo(nullptr);
 		auto &source_type = expression.GetChildren()[0]->GetReturnType();
+		// there is no cast between two different aggregate states: reinterpreting the storage value would read the
+		// state of one aggregate as the state of the other. The text keeps the cast as it is, to the type of a state
+		// of the target type: a NULL stays NULL and a state is the conversion error of the plan
+		if (source_type.IsAggregateState() && !BoundCastExpression::IsTryCast(expression)) {
+			return CastToConstructedType(expression.GetReturnType(), std::move(child.GetValue()), path);
+		}
 		// the export reinterprets the storage value, which bypasses a registered cast to the aggregate state
 		if (BoundCastExpression::IsTryCast(expression) || !context.client_context ||
 		    CastFunctionSet::Get(*context.client_context)
