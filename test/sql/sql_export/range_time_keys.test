@@ -190,8 +190,8 @@ EXPLAIN (SQL) SELECT id, count(*) OVER (ORDER BY dn + tm RANGE BETWEEN to_minute
 ----
 The RANGE frame has a computed ordering key
 
-# a NULL date makes the key NULL: the binder lowers the frame, which is not exported
-statement error
+# a NULL date makes the key NULL: the binder lowers the frame, which is exported with a NULL offset
+query TT
 EXPLAIN (SQL) SELECT id, count(*) OVER (ORDER BY CAST(NULL AS DATE) + tm RANGE BETWEEN to_minutes(x) PRECEDING AND CURRENT ROW) FROM range_time_keys
 ----
-The RANGE endpoint does not retain its SQL offset and ordering operand
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS TIMESTAMP_US\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS INTERVAL\) PRECEDING AND CURRENT ROW.*

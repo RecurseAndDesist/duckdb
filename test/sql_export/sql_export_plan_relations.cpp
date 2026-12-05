@@ -1255,6 +1255,92 @@ TEST_CASE("Window SQL export retains logical signatures and context boundaries",
 	connection.Rollback();
 }
 
+TEST_CASE("Window SQL export writes a lowered RANGE frame only over a NULL key",
+          "[sql_export][logical_plan_sql_export][window_sql_export][serialization]") {
+	// SQL cannot reach the export of a plan that was read: EXPLAIN (SQL) and the statement verifier export the plan
+	// the session holds, also under storage_compatibility_version='v2.0.0'. A plan read back from that target holds
+	// endpoints in place of offsets over a key that is not NULL
+	DuckDB db(nullptr);
+	Connection connection(db);
+	REQUIRE_NO_FAIL(connection.Query("SET threads=1"));
+	const auto read_v200 = [&](LogicalOperator &plan) {
+		Allocator allocator;
+		MemoryStream stream(allocator);
+		SerializationOptions options;
+		options.storage_compatibility = StorageCompatibility::FromString("v2.0.0");
+		BinarySerializer::Serialize(plan, stream, options);
+		stream.Rewind();
+		bound_parameter_map_t parameters;
+		return BinaryDeserializer::Deserialize<LogicalOperator>(stream, *connection.context, parameters);
+	};
+	// two DECIMAL keys that are one DOUBLE: a DOUBLE offset would make them peers, and each row would count two
+	const vector<string> keys {"(VALUES (9007199254740992::DECIMAL(18,0)), (9007199254740993::DECIMAL(18,0))) t(k)",
+	                           "(VALUES (9007199254740992::BIGINT), (9007199254740993::BIGINT)) t(k)"};
+	const vector<string> frames {"NULL::DECIMAL(18,0) PRECEDING AND CURRENT ROW",
+	                             "NULL::DECIMAL(18,0) PRECEDING AND NULL::DECIMAL(18,0) FOLLOWING",
+	                             "NULL::BIGINT PRECEDING AND CURRENT ROW"};
+	for (auto &key : keys) {
+		for (auto &frame : frames) {
+			const auto query =
+			    "SELECT k, count(*) OVER (ORDER BY k RANGE BETWEEN " + frame + ") FROM " + key + " ORDER BY k";
+			CAPTURE(query);
+			auto native = connection.Query(query);
+			REQUIRE_NO_FAIL(*native);
+			connection.BeginTransaction();
+			auto plan = OptimizeLogicalPlanExportQuery(connection, query);
+			// the plan the session holds has the offsets and is exported from them
+			auto held = LogicalPlanSQLExporter::Export(*connection.context, *plan);
+			REQUIRE(held.IsSuccess());
+			auto legacy = read_v200(*plan);
+			auto op = FindLogicalPlanExportOperator(*legacy, LogicalOperatorType::LOGICAL_WINDOW);
+			REQUIRE(op);
+			auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
+			REQUIRE(!window.HasRangeOffsets());
+			auto refused = LogicalPlanSQLExporter::Export(*connection.context, *legacy);
+			REQUIRE(refused.HasError());
+			REQUIRE(refused.GetIssues()[0].message.find("The RANGE endpoint does not retain its SQL offset") !=
+			        string::npos);
+			// the plan that was read returns the rows of the statement
+			auto direct = connection.Query(make_uniq<LogicalPlanStatement>(std::move(legacy)));
+			REQUIRE_NO_FAIL(*direct);
+			REQUIRE(SQLExportRows(*direct, true) == SQLExportRows(*native, true));
+			connection.Rollback();
+			auto text = connection.Query(held.GetValue().query->ToString());
+			REQUIRE_NO_FAIL(*text);
+			REQUIRE(SQLExportRows(*text, true) == SQLExportRows(*native, true));
+		}
+	}
+	// over a NULL key the lowered frame is written with NULL offsets, the DECIMAL one as a DOUBLE, from the plan the
+	// session holds and from the plan that was read
+	for (string key : {"NULL::DECIMAL(18,0)", "NULL::BIGINT", "NULL::DATE"}) {
+		const string offset = key == "NULL::DATE" ? "x" : "1";
+		const auto query = "SELECT x, count(*) OVER (ORDER BY " + key + " RANGE BETWEEN " + offset +
+		                   " PRECEDING AND CURRENT ROW) FROM (VALUES (1), (2), (3)) t(x) ORDER BY x";
+		CAPTURE(query);
+		auto native = connection.Query(query);
+		REQUIRE_NO_FAIL(*native);
+		for (auto read : {false, true}) {
+			CAPTURE(read);
+			connection.BeginTransaction();
+			auto plan = OptimizeLogicalPlanExportQuery(connection, query);
+			if (read) {
+				plan = read_v200(*plan);
+			}
+			auto op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
+			REQUIRE(op);
+			REQUIRE(!op->expressions[0]->Cast<BoundWindowExpression>().HasRangeOffsets());
+			auto exported = LogicalPlanSQLExporter::Export(*connection.context, *plan);
+			REQUIRE(exported.IsSuccess());
+			const auto text = exported.GetValue().query->ToString();
+			REQUIRE((text.find("CAST(NULL AS DOUBLE) PRECEDING") != string::npos) == (key == "NULL::DECIMAL(18,0)"));
+			connection.Rollback();
+			auto result = connection.Query(text);
+			REQUIRE_NO_FAIL(*result);
+			REQUIRE(SQLExportRows(*result, true) == SQLExportRows(*native, true));
+		}
+	}
+}
+
 TEST_CASE("Window SQL export decides on a RANGE frame without a client context",
           "[sql_export][logical_plan_sql_export][window_sql_export]") {
 	// SQL cannot reach an export without a client context: EXPLAIN (SQL) and the statement verifier have one. Whether

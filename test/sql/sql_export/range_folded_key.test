@@ -98,19 +98,34 @@ Could not convert string '1x' to INT32
 statement ok
 RESET disabled_optimizers;
 
-# such a frame holds endpoints in place of its offsets and is not exported, as the frame the binder lowers over a
-# NULL key is not
-statement error
+# such a frame is exported as the frame the binder lowers over a NULL key is: a NULL offset for each
+# endpoint that folded
+query TT
 EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY CASE WHEN TRUE THEN NULL::BIGINT ELSE y END RANGE BETWEEN x PRECEDING AND nextval('late_seq') FOLLOWING) FROM range_folded
 ----
-The RANGE endpoint does not retain its SQL offset and ordering operand
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS BIGINT\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS BIGINT\) PRECEDING AND CAST\(NULL AS BIGINT\) FOLLOWING.*
 
-statement error
-EXPLAIN (SQL) SELECT id FROM range_folded QUALIFY rank() OVER (ORDER BY CASE WHEN FALSE THEN y END DESC RANGE BETWEEN x PRECEDING AND 1.5::DOUBLE FOLLOWING) = 1
+statement ok
+SET debug_verify_statement='explain_sql_strict';
+
+query II
+SELECT id, count(*) OVER (ORDER BY CASE WHEN TRUE THEN NULL::BIGINT ELSE y END RANGE BETWEEN x PRECEDING AND nextval('late_seq') FOLLOWING) FROM range_folded ORDER BY id
 ----
-The RANGE endpoint does not retain its SQL offset and ordering operand
+1	3
+2	3
+3	3
 
-# nor where an endpoint stays that no rule folds
+query I
+SELECT id FROM range_folded QUALIFY rank() OVER (ORDER BY CASE WHEN FALSE THEN y END DESC RANGE BETWEEN x PRECEDING AND 1.5::DOUBLE FOLLOWING) = 1 ORDER BY id
+----
+1
+2
+3
+
+statement ok
+SET debug_verify_statement='none';
+
+# and not where an endpoint stays that no rule folds
 statement error
 EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY CASE WHEN TRUE THEN NULL::DATE ELSE DATE '2024-01-01' + id END RANGE BETWEEN to_days(x) PRECEDING AND CURRENT ROW) FROM range_folded
 ----
@@ -152,16 +167,16 @@ EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY CASE WHEN FALSE THEN d END RANGE BE
 ----
 The RANGE endpoint does not retain its SQL offset and ordering operand
 
-# nor where a constant offset folds with the key
-statement error
+# a constant offset folds with the key, and the frame is exported
+query TT
 EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY CASE WHEN FALSE THEN ts END RANGE BETWEEN CURRENT ROW AND INTERVAL 1 DAY FOLLOWING) FROM range_folded_times
 ----
-The RANGE endpoint does not retain its SQL offset and ordering operand
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS TIMESTAMP_US\) ASC NULLS LAST RANGE BETWEEN CURRENT ROW AND CAST\(NULL AS INTERVAL\) FOLLOWING.*
 
-statement error
+query TT
 EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY CASE WHEN FALSE THEN d END RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range_folded_times
 ----
-The RANGE endpoint does not retain its SQL offset and ordering operand
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS DATE\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS INTEGER\) PRECEDING AND CURRENT ROW.*
 
 # the verification that requires the export raises, and the one that falls back runs the statement
 statement ok

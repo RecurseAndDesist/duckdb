@@ -29,6 +29,50 @@ static bool IsLoweredRangeOffset(WindowBoundary boundary, const unique_ptr<Expre
 	return BoundWindowExpression::IsRangeOffset(boundary) && !endpoint;
 }
 
+//! Whether the expression is a NULL constant, as it is or under casts: the ordering key that the binder or the
+//! expression rewriter lowered a RANGE frame over, under its cast to the frame type, and the endpoint that a NULL
+//! operand folded
+static bool IsNullConstant(const Expression &expr) {
+	reference<const Expression> constant(expr);
+	while (BoundCastExpression::IsCast(constant.get())) {
+		constant = BoundCastExpression::Child(constant.get().Cast<BoundFunctionExpression>());
+	}
+	return constant.get().GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+	       constant.get().Cast<BoundConstantExpression>().GetValue().IsNull();
+}
+
+//! The offset that a boundary of a lowered RANGE frame over a NULL key is written as, if there is one: a NULL endpoint
+//! is what a NULL offset binds to. Every row is a peer of every other row over a NULL key, so the frame does not
+//! depend on the type the offset gives it. The offset is written in a type that the ordering key of the lowered
+//! frame, which has the type of the endpoint, takes an offset in under every setting. The frame types are those the
+//! binder gives a frame: a key of another TIMESTAMP unit is in a TIMESTAMP frame under an INTERVAL offset
+static unique_ptr<Expression> LoweredRangeOffset(const unique_ptr<Expression> &boundary) {
+	if (!boundary || !IsNullConstant(*boundary)) {
+		return nullptr;
+	}
+	auto &frame_type = boundary->GetReturnType();
+	switch (frame_type.id()) {
+	case LogicalTypeId::DATE:
+		return make_uniq<BoundConstantExpression>(Value(LogicalType::INTEGER));
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
+	case LogicalTypeId::INTERVAL:
+		return make_uniq<BoundConstantExpression>(Value(LogicalType::INTERVAL));
+	case LogicalTypeId::DECIMAL:
+		// the difference of two DECIMALs is one digit wider than they are, and whether a session has that digit is
+		// a setting (max_decimal_width) of the session that binds the text. A DOUBLE offset binds over a DECIMAL
+		// key of every width. Over a key that is not NULL it would merge keys that the DECIMAL frame tells apart
+		return make_uniq<BoundConstantExpression>(Value(LogicalType::DOUBLE));
+	default:
+		if (!frame_type.IsNumeric()) {
+			return nullptr;
+		}
+		return make_uniq<BoundConstantExpression>(Value(frame_type));
+	}
+}
+
 //! Whether the key of a RANGE frame is a column, as it is or under the function the binder puts on such a key: a TIME
 //! is added to the epoch, and an INTERVAL is normalized as any ordering key of that type is. Such a function is NULL
 //! for the rows whose column is NULL and for no other row, and it is a constant where the column is one, so the frame
@@ -133,10 +177,24 @@ BoundExpressionSQLExportState::ExportWindowFunction(const BoundWindowExpression 
 		return BoundExpressionSQLExportResult::Failure({BoundExpressionSQLExportState::UnsupportedFunction(
 		    path, std::move(identity), "The window function no longer represents its logical SQL signature")});
 	}
-	if (IsLoweredRangeOffset(expression.WindowStart(), expression.RangeStart()) ||
-	    IsLoweredRangeOffset(expression.WindowEnd(), expression.RangeEnd())) {
-		return BoundExpressionSQLExportResult::Failure({BoundExpressionSQLExportState::UnsupportedFeature(
-		    path, "window_range_offset", "The RANGE endpoint does not retain its SQL offset and ordering operand")});
+	// a lowered frame is written if its key is the NULL it was lowered over and each of its endpoints stands for an
+	// offset
+	const bool start_is_lowered = IsLoweredRangeOffset(expression.WindowStart(), expression.RangeStart());
+	const bool end_is_lowered = IsLoweredRangeOffset(expression.WindowEnd(), expression.RangeEnd());
+	unique_ptr<Expression> lowered_start;
+	unique_ptr<Expression> lowered_end;
+	if (start_is_lowered || end_is_lowered) {
+		// a lowered frame over another key is a plan that was written for a reader before v2.1.0, or the frame of a
+		// literal key
+		if (!expression.HasRangeOffsets() && IsNullConstant(*expression.OrderBy()[0].expression)) {
+			lowered_start = start_is_lowered ? LoweredRangeOffset(expression.StartExpr()) : nullptr;
+			lowered_end = end_is_lowered ? LoweredRangeOffset(expression.EndExpr()) : nullptr;
+		}
+		if ((start_is_lowered && !lowered_start) || (end_is_lowered && !lowered_end)) {
+			return BoundExpressionSQLExportResult::Failure({BoundExpressionSQLExportState::UnsupportedFeature(
+			    path, "window_range_offset",
+			    "The RANGE endpoint does not retain its SQL offset and ordering operand")});
+		}
 	}
 	if (expression.HasRangeOffsets()) {
 		// The frame evaluates an offset for the rows whose key is not a constant NULL: the endpoint is the key minus or
@@ -172,10 +230,10 @@ BoundExpressionSQLExportState::ExportWindowFunction(const BoundWindowExpression 
 		source_children.emplace_back(expression.Filter().get(), LogicalType::BOOLEAN);
 	}
 	if (expression.StartExpr()) {
-		source_children.emplace_back(expression.StartExpr().get());
+		source_children.emplace_back(lowered_start ? lowered_start.get() : expression.StartExpr().get());
 	}
 	if (expression.EndExpr()) {
-		source_children.emplace_back(expression.EndExpr().get());
+		source_children.emplace_back(lowered_end ? lowered_end.get() : expression.EndExpr().get());
 	}
 	for (auto &order : expression.ArgOrders()) {
 		source_children.emplace_back(order.expression.get());

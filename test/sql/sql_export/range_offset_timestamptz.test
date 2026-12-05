@@ -104,6 +104,28 @@ SELECT id, count(*) OVER (ORDER BY tz DESC RANGE BETWEEN iv PRECEDING AND INTERV
 5	2
 6	1
 
+# a NULL key: the frame holds NULL endpoints in place of its offsets and is exported with NULL offsets
+query II
+SELECT id, count(*) OVER (ORDER BY NULL::TIMESTAMPTZ RANGE BETWEEN iv PRECEDING AND INTERVAL 1 DAY FOLLOWING) FROM range_zoned ORDER BY id
+----
+1	6
+2	6
+3	6
+4	6
+5	6
+6	6
+
+# the same for a key in nanoseconds
+query II
+SELECT id, count(*) OVER (ORDER BY NULL::TIMESTAMPTZ_NS RANGE BETWEEN iv PRECEDING AND INTERVAL 1 DAY FOLLOWING) FROM range_zoned ORDER BY id
+----
+1	6
+2	6
+3	6
+4	6
+5	6
+6	6
+
 endloop
 
 endloop
@@ -114,25 +136,15 @@ SET debug_verify_statement='none';
 statement ok
 SET debug_verify_serializer=false;
 
-# a NULL key: the frame holds NULL endpoints in place of its offsets. It returns its rows and is not exported
-foreach key NULL::TIMESTAMPTZ NULL::TIMESTAMPTZ_NS
-
-query II
-SELECT id, count(*) OVER (ORDER BY {key} RANGE BETWEEN iv PRECEDING AND INTERVAL 1 DAY FOLLOWING) FROM range_zoned ORDER BY id
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::TIMESTAMPTZ RANGE BETWEEN iv PRECEDING AND INTERVAL 1 DAY FOLLOWING) FROM range_zoned
 ----
-1	6
-2	6
-3	6
-4	6
-5	6
-6	6
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS TIMESTAMPTZ\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS INTERVAL\) PRECEDING AND CAST\(NULL AS INTERVAL\) FOLLOWING.*
 
-statement error
-EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY {key} RANGE BETWEEN iv PRECEDING AND INTERVAL 1 DAY FOLLOWING) FROM range_zoned
+query TT
+EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY NULL::TIMESTAMPTZ_NS RANGE BETWEEN iv PRECEDING AND INTERVAL 1 DAY FOLLOWING) FROM range_zoned
 ----
-The RANGE endpoint does not retain its SQL offset and ordering operand
-
-endloop
+sql	<REGEX>:.*ORDER BY CAST\(NULL AS TIMESTAMPTZ_NS\) ASC NULLS LAST RANGE BETWEEN CAST\(NULL AS INTERVAL\) PRECEDING AND CAST\(NULL AS INTERVAL\) FOLLOWING.*
 
 # a serializer that targets a version before v2.1.0 writes the frame endpoints in place of the offsets
 
