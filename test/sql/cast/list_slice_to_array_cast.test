@@ -1,0 +1,122 @@
+# name: test/sql/cast/list_slice_to_array_cast.test
+# description: A constant LIST that is a slice of a longer one casts its own entries to an ARRAY, and no others
+# group: [cast]
+
+# the slice stays an expression, so that the cast sees a constant list whose child vector holds every entry
+statement ok
+SET disabled_optimizers = 'expression_rewriter';
+
+# no cast between the element types: a NULL stays NULL and a value is an error, wherever the slice starts
+query I
+SELECT cast_to_type(([NULL::DATE, DATE '2020-01-01'])[1:1], array_value(true));
+----
+[NULL]
+
+query I
+SELECT cast_to_type(([DATE '2020-01-01', NULL])[2:2], array_value(true));
+----
+[NULL]
+
+statement error
+SELECT cast_to_type(([NULL::DATE, DATE '2020-01-01'])[2:2], array_value(true));
+----
+Unimplemented type for cast (DATE -> BOOLEAN)
+
+statement error
+SELECT cast_to_type(([DATE '2020-01-01', NULL])[1:1], array_value(true));
+----
+Unimplemented type for cast (DATE -> BOOLEAN)
+
+query I
+SELECT cast_to_type(([NULL::DATE, NULL, DATE '2020-01-01'])[1:2], array_value(true, false));
+----
+[NULL, NULL]
+
+query I
+SELECT cast_to_type(([DATE '2020-01-01', NULL, NULL])[2:3], array_value(true, false));
+----
+[NULL, NULL]
+
+statement error
+SELECT cast_to_type(([NULL::DATE, DATE '2020-01-01', NULL])[2:3], array_value(true, false));
+----
+Unimplemented type for cast (DATE -> BOOLEAN)
+
+query I
+SELECT cast_to_type(([NULL::DATE, DATE '2020-01-01'])[1:1], array_value(true)) FROM range(3);
+----
+[NULL]
+[NULL]
+[NULL]
+
+statement error
+SELECT cast_to_type(([NULL::DATE, DATE '2020-01-01'])[2:2], array_value(true)) FROM range(3);
+----
+Unimplemented type for cast (DATE -> BOOLEAN)
+
+query I
+SELECT TRY_CAST(([NULL::DATE, DATE '2020-01-01'])[2:2] AS BOOLEAN[1]);
+----
+[NULL]
+
+# the whole list
+query I
+SELECT cast_to_type([NULL::DATE], array_value(true));
+----
+[NULL]
+
+statement error
+SELECT cast_to_type([DATE '2020-01-01'], array_value(true));
+----
+Unimplemented type for cast (DATE -> BOOLEAN)
+
+# the same slices to a LIST
+query I
+SELECT cast_to_type(([NULL::DATE, DATE '2020-01-01'])[1:1], [true]);
+----
+[NULL]
+
+statement error
+SELECT cast_to_type(([NULL::DATE, DATE '2020-01-01'])[2:2], [true]);
+----
+Unimplemented type for cast (DATE -> BOOLEAN)
+
+# element types with a cast: only the entries of the slice are cast
+query I
+SELECT cast_to_type((['1', 'x'])[1:1], array_value(1));
+----
+[1]
+
+query I
+SELECT cast_to_type((['x', '1'])[2:2], array_value(1));
+----
+[1]
+
+statement error
+SELECT cast_to_type((['x', '1'])[1:1], array_value(1));
+----
+Could not convert string 'x' to INT32
+
+query I
+SELECT cast_to_type((['1', '2', 'x'])[1:2], array_value(1, 2));
+----
+[1, 2]
+
+query II
+SELECT TRY_CAST((['x', '1'])[2:2] AS INTEGER[1]), TRY_CAST((['x', '1'])[1:1] AS INTEGER[1]);
+----
+[1]	[NULL]
+
+# with the slice folded to a constant
+statement ok
+RESET disabled_optimizers;
+
+query I
+SELECT cast_to_type(([NULL::DATE, DATE '2020-01-01'])[1:1], array_value(true));
+----
+[NULL]
+
+statement error
+SELECT cast_to_type(([NULL::DATE, DATE '2020-01-01'])[2:2], array_value(true));
+----
+Unimplemented type for cast (DATE -> BOOLEAN)
