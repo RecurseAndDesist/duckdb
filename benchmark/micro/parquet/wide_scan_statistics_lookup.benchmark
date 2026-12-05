@@ -1,0 +1,22 @@
+# name: benchmark/micro/parquet/wide_scan_statistics_lookup.benchmark
+# description: Column statistics of a wide single-file scan - every column is looked up by name in the file
+# group: [parquet]
+
+name Wide Scan Statistics Lookup
+group micro
+subgroup parquet
+
+require parquet
+
+load
+SET VARIABLE wide_scan_sql = (
+	SELECT 'SELECT ' || string_agg(format('i::BIGINT AS c{}', c), ', ' ORDER BY c) || ' FROM range(100) r(i)'
+	FROM range(8000) t(c)
+);
+COPY (FROM query(getvariable('wide_scan_sql'))) TO '${BENCHMARK_DIR}/wide_scan_statistics_lookup.parquet';
+
+run
+SELECT sum(list_sum([*COLUMNS(*)])) FROM '${BENCHMARK_DIR}/wide_scan_statistics_lookup.parquet';
+
+result I
+39600000

@@ -1,0 +1,65 @@
+# name: test/sql/copy/parquet/scan_statistics_lookup_by_name.test
+# description: Statistics of a single-file scan find each column of the file by name, whatever its position or case
+# group: [parquet]
+
+require parquet
+
+# 300 columns, column c<k> holds k .. k + 9
+statement ok
+SET VARIABLE wide_sql = (
+	SELECT 'SELECT ' || string_agg(format('(i + {0})::BIGINT AS c{0}', c), ', ' ORDER BY c) || ' FROM range(10) r(i)'
+	FROM range(300) t(c)
+)
+
+statement ok
+COPY (FROM query(getvariable('wide_sql'))) TO '{TEST_DIR}/scan_stats_lookup.parquet'
+
+query IIIIII
+SELECT min(c0), max(c0), min(c150), max(c150), min(c299), max(c299) FROM '{TEST_DIR}/scan_stats_lookup.parquet'
+----
+0	9	150	159	299	308
+
+# a filter the statistics of the column prove always true is dropped from the scan: first, middle and last column
+query II
+EXPLAIN SELECT c0, c150, c299 FROM '{TEST_DIR}/scan_stats_lookup.parquet' WHERE c0 >= 0 AND c150 <= 159 AND c299 >= 299
+----
+physical_plan	<!REGEX>:.*Filters.*
+
+# the bounds are those of the named column, not of a neighbour
+query II
+EXPLAIN SELECT c150 FROM '{TEST_DIR}/scan_stats_lookup.parquet' WHERE c150 >= 151
+----
+physical_plan	<REGEX>:.*Filters.*
+
+query II
+EXPLAIN SELECT c150 FROM '{TEST_DIR}/scan_stats_lookup.parquet' WHERE c150 > 159
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+query II
+EXPLAIN SELECT c149 FROM '{TEST_DIR}/scan_stats_lookup.parquet' WHERE c149 > 158
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+# the column is found under another case
+query II
+EXPLAIN SELECT C150 FROM '{TEST_DIR}/scan_stats_lookup.parquet' WHERE C150 > 159
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/scan_stats_lookup.parquet' WHERE C150 >= 155
+----
+5
+
+# the same through the single-file scan function
+query II
+EXPLAIN SELECT c150 FROM read_parquet('{TEST_DIR}/scan_stats_lookup.parquet') WHERE c150 > 159
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+# every column at once
+query I
+SELECT sum(list_sum([*COLUMNS(*)])) FROM '{TEST_DIR}/scan_stats_lookup.parquet'
+----
+462000
