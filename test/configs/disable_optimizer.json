@@ -230,12 +230,6 @@
       ]
     },
     {
-      "reason": "Checks what statistics propagation does to the key of a RANGE frame.",
-      "paths": [
-        "test/sql/sql_export/range_statistics_key.test"
-      ]
-    },
-    {
       "reason": "Checks what the optimizer rules do to a RANGE offset that the window holds apart from its ordering key.",
       "paths": [
         "test/sql/window/test_window_range_offset_rewrites.test"
