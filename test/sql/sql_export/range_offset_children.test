@@ -730,7 +730,7 @@ statement ok
 RESET explain_output;
 
 # a BIGINT key over a DOUBLE offset has a DOUBLE frame, and the cast merges keys above 2^53: 2^53 and 2^53 + 1 are
-# peers. The window orders by the cast key, so no rule takes the ranks of a unique BIGINT column for unique
+# peers. The rules read the cast key, so none takes the ranks of a unique BIGINT column for unique
 statement ok
 CREATE TABLE range_rank(k BIGINT PRIMARY KEY);
 
@@ -791,7 +791,7 @@ SELECT count(*) FROM (SELECT p FROM range_rank_parts QUALIFY row_number() OVER (
 ----
 2
 
-# a cast that keeps the keys distinct and in their order is held back, and the ranks of the key stay unique
+# a cast that keeps the keys distinct and in their order keeps the ranks of the key unique
 query I
 SELECT count(*) FROM (SELECT rank() OVER (ORDER BY k RANGE BETWEEN 1::HUGEINT PRECEDING AND CURRENT ROW) AS r FROM range_rank) WHERE r = 1
 ----
@@ -830,7 +830,7 @@ EXPLAIN SELECT k FROM range_rank QUALIFY row_number() OVER (ORDER BY k RANGE BET
 ----
 physical_plan	<REGEX>:.*arg_min_nulls_last.*CAST\(k AS DOUBLE\).*
 
-# Window fusion reads the ordering key of the lowered frame, also where the window holds the frame cast back: the
+# Window fusion reads the ordering key of the lowered frame, also where the frame cast keeps the keys apart: the
 # cast key is no column, and the window is not limited. A key of the frame type is limited
 query II
 EXPLAIN SELECT count(*) FROM (SELECT rank() OVER (ORDER BY k RANGE BETWEEN 1::HUGEINT PRECEDING AND CURRENT ROW) AS r FROM range_rank) WHERE r = 1
@@ -845,7 +845,7 @@ physical_plan	<REGEX>:.*Limit: 1.*
 statement ok
 RESET explain_output;
 
-# the frame is exported from the key before the cast, for which the functions of the frame were selected
+# the frame is exported from the ordering key, for which the functions of the frame were selected
 query TT
 EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY b RANGE BETWEEN 1::DOUBLE PRECEDING AND x::DOUBLE FOLLOWING) FROM range_rewrites
 ----

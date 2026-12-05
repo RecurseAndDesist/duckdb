@@ -1,0 +1,173 @@
+# name: test/sql/window/test_window_range_nested_keys.test
+# description: RANGE frames over a struct field, a list element or a map value whose cast to the frame type is not part of the ordering key
+# group: [window]
+
+statement ok
+SET threads=1
+
+statement ok
+CREATE TABLE range_nested AS SELECT i::INTEGER AS id, {'a': i % 2, 'b': (i * 3)::BIGINT, 'd': DATE '2024-01-01' + i::INTEGER, 'n': {'b': (i * 2)::BIGINT}} AS st, [i::BIGINT, 2] AS l, MAP {'b': (i * 3)::BIGINT} AS m FROM range(1, 7) r(i)
+
+# The frame of a BIGINT key under a DOUBLE offset is a DOUBLE frame, and the frame of a DATE key under an INTERVAL is a
+# TIMESTAMP frame. The window holds the key once, as its ordering key, and the cast to the frame type apart from it.
+# Unused column removal pushes the extraction of a struct field into the scan and replaces the key by a column. A
+# window that held a second copy of the key under the cast got two columns for them, and the plan was refused when it
+# was read: Window RANGE frame endpoints do not match the frame boundaries
+foreach verify_serializer false true
+
+foreach verify_statement none explain_sql_strict
+
+statement ok
+SET debug_verify_serializer={verify_serializer}
+
+statement ok
+SET debug_verify_statement='{verify_statement}'
+
+query II
+SELECT id, sum(id) OVER (ORDER BY st.b RANGE BETWEEN CURRENT ROW AND 3::DOUBLE FOLLOWING) FROM range_nested ORDER BY id
+----
+1	3
+2	5
+3	7
+4	9
+5	11
+6	6
+
+# one endpoint takes the BIGINT, the other the DOUBLE
+query II
+SELECT id, sum(id) OVER (ORDER BY st.n.b RANGE BETWEEN 2 PRECEDING AND 2::DOUBLE FOLLOWING) FROM range_nested ORDER BY id
+----
+1	3
+2	6
+3	9
+4	12
+5	15
+6	11
+
+query II
+SELECT id, sum(id) OVER (ORDER BY struct_extract(st, 'b') DESC RANGE BETWEEN 3::DOUBLE PRECEDING AND CURRENT ROW) FROM range_nested ORDER BY id
+----
+1	3
+2	5
+3	7
+4	9
+5	11
+6	6
+
+query II
+SELECT id, sum(id) OVER (PARTITION BY st.a ORDER BY st.b RANGE BETWEEN 6::DOUBLE PRECEDING AND CURRENT ROW) FROM range_nested ORDER BY id
+----
+1	1
+2	2
+3	4
+4	6
+5	8
+6	10
+
+# a cast that can fail
+query II
+SELECT id, count(*) OVER (ORDER BY st.d RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) FROM range_nested ORDER BY id
+----
+1	1
+2	2
+3	2
+4	2
+5	2
+6	2
+
+query II
+SELECT id, sum(id) OVER (ORDER BY l[1] RANGE BETWEEN 1::DOUBLE PRECEDING AND CURRENT ROW) FROM range_nested ORDER BY id
+----
+1	1
+2	3
+3	5
+4	7
+5	9
+6	11
+
+query II
+SELECT id, sum(id) OVER (ORDER BY m['b'] RANGE BETWEEN CURRENT ROW AND 3::DOUBLE FOLLOWING) FROM range_nested ORDER BY id
+----
+1	3
+2	5
+3	7
+4	9
+5	11
+6	6
+
+# the field is read by the frame, by a window without a frame and by the select list
+query IIII
+SELECT id, sum(id) OVER (ORDER BY st.b RANGE BETWEEN 3::DOUBLE PRECEDING AND CURRENT ROW), count(*) OVER (ORDER BY st.b), st.b FROM range_nested ORDER BY id
+----
+1	1	1	3
+2	3	2	6
+3	5	3	9
+4	7	4	12
+5	9	5	15
+6	11	6	18
+
+# the rules that read the ordering take the cast key
+query I
+SELECT id FROM range_nested QUALIFY row_number() OVER (ORDER BY st.b RANGE BETWEEN 3::DOUBLE PRECEDING AND CURRENT ROW) = 1
+----
+1
+
+query I
+SELECT id FROM (SELECT id, rank() OVER (ORDER BY st.n.b DESC RANGE BETWEEN 2::DOUBLE PRECEDING AND CURRENT ROW) AS r FROM range_nested) q WHERE r <= 2 ORDER BY id
+----
+5
+6
+
+endloop
+
+endloop
+
+statement ok
+SET debug_verify_serializer=false
+
+statement ok
+SET debug_verify_statement='none'
+
+# the scan reads the field once
+query II
+EXPLAIN SELECT sum(id) OVER (ORDER BY st.b RANGE BETWEEN CURRENT ROW AND 3::DOUBLE FOLLOWING) FROM range_nested
+----
+physical_plan	<REGEX>:.*Projections: id, st\.b .*
+
+query II
+EXPLAIN SELECT sum(id) OVER (ORDER BY st.b RANGE BETWEEN CURRENT ROW AND 3::DOUBLE FOLLOWING) FROM range_nested
+----
+physical_plan	<!REGEX>:.*st\.b, st\.b.*
+
+# and the window is still replaced by an aggregate over the cast key
+query II
+EXPLAIN SELECT id FROM range_nested QUALIFY row_number() OVER (ORDER BY st.b RANGE BETWEEN 3::DOUBLE PRECEDING AND CURRENT ROW) = 1
+----
+physical_plan	<!REGEX>:.*Window.*
+
+# a plan that is written for a reader before v2.1.0 holds the lowered frame
+statement ok
+SET storage_compatibility_version='v2.0.0'
+
+statement ok
+SET debug_verify_serializer=true
+
+query II
+SELECT id, sum(id) OVER (ORDER BY st.n.b RANGE BETWEEN 2 PRECEDING AND 2::DOUBLE FOLLOWING) FROM range_nested ORDER BY id
+----
+1	3
+2	6
+3	9
+4	12
+5	15
+6	11
+
+query II
+SELECT id, count(*) OVER (ORDER BY st.d RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) FROM range_nested ORDER BY id
+----
+1	1
+2	2
+3	2
+4	2
+5	2
+6	2

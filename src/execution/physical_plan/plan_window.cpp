@@ -306,9 +306,8 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalWindow &op) {
 			HoistVolatileKey(partition, input_width, hoisted);
 		}
 		if (wexpr.HasRangeOffsets()) {
-			//	RANGE offsets become frame endpoints: offsets from the key, which the window holds once
-			auto &key = wexpr.RangeKeyMutable() ? wexpr.RangeKeyMutable() : wexpr.OrderByMutable()[0].expression;
-			HoistVolatileKey(key, input_width, hoisted);
+			//	RANGE offsets become frame endpoints: offsets from the ordering key, which the window holds once
+			HoistVolatileKey(wexpr.OrderByMutable()[0].expression, input_width, hoisted);
 			wexpr.LowerRangeFrame();
 		} else {
 			for (auto &order : wexpr.OrderByMutable()) {

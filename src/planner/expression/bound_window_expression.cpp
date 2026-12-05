@@ -7,9 +7,7 @@
 #include "duckdb/function/function_serialization.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/planner/binder.hpp"
-#include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
-#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -25,7 +23,7 @@ BoundWindowExpression::BoundWindowExpression(LogicalType return_type, unique_ptr
 }
 
 //! Whether one of the expressions the window holds apart from its children satisfies the predicate: the frame
-//! endpoints of a RANGE frame and the cast of its key run with the window
+//! endpoints of a RANGE frame and the cast of its key to the frame type run with the window
 template <class PREDICATE>
 static bool AnyRangeExpression(const BoundWindowExpression &window, PREDICATE predicate) {
 	for (auto &expr : {&window.RangeStart(), &window.RangeEnd(), &window.RangeOrder()}) {
@@ -125,7 +123,7 @@ bool BoundWindowExpression::Equals(const BaseExpression &other_p) const {
 	}
 	// equal offsets can be bound to different endpoints: a constant offset is fitted to the ordering key
 	if (!Expression::Equals(range_start, other.range_start) || !Expression::Equals(range_end, other.range_end) ||
-	    !Expression::Equals(range_order, other.range_order) || !Expression::Equals(range_key, other.range_key)) {
+	    !Expression::Equals(range_order, other.range_order)) {
 		return false;
 	}
 
@@ -229,7 +227,7 @@ static void BindRangeOperands(unique_ptr<Expression> &expr, const Expression &ke
 unique_ptr<Expression> BoundWindowExpression::LoweredOrderKey() const {
 	D_ASSERT(orders.size() == 1);
 	// what LowerRangeFrame makes the ordering key: the readers of the ordering agree with the window operator
-	auto &key = range_key ? *range_key : *orders[0].expression;
+	auto &key = *orders[0].expression;
 	if (!range_order) {
 		return key.Copy();
 	}
@@ -245,8 +243,9 @@ void BoundWindowExpression::LowerRangeFrame() {
 	}
 	D_ASSERT(orders.size() == 1);
 	auto &order = orders[0];
-	// the endpoints and the ordering key of the lowered frame are computed from one key
-	auto &key = range_key ? *range_key : *order.expression;
+	// the endpoints and the ordering key of the lowered frame are computed from the ordering key, which the window
+	// holds once
+	auto &key = *order.expression;
 	if (range_start) {
 		BindRangeOperands(range_start, key, start_expr);
 		start_expr = std::move(range_start);
@@ -259,14 +258,13 @@ void BoundWindowExpression::LowerRangeFrame() {
 		unique_ptr<Expression> no_offset;
 		BindRangeOperands(range_order, key, no_offset);
 		order.expression = std::move(range_order);
-		if (order.stats && !range_key) {
+		if (order.stats) {
 			// the statistics are those of the key before the cast, which keeps NULL and nothing else of them
 			auto stats = BaseStatistics::CreateUnknown(order.expression->GetReturnType());
 			stats.CopyValidity(*order.stats);
 			order.stats = stats.ToUnique();
 		}
 	}
-	range_key.reset();
 }
 
 //! The references a RANGE frame expression holds to the key (0) and to the offset (1)
@@ -346,22 +344,11 @@ static bool IsRangeOperand(const Expression &expr, idx_t operand) {
 	       operand_reference.Cast<BoundReferenceExpression>().Index() == operand;
 }
 
-//! Whether the expression reads no column that the other expression does not read
-static bool ReadsColumnsOf(const Expression &expr, const Expression &other) {
-	column_binding_set_t columns;
-	ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
-	    other, [&](const BoundColumnRefExpression &column) { columns.insert(column.Binding()); });
-	bool result = true;
-	ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
-	    expr, [&](const BoundColumnRefExpression &column) { result = result && columns.count(column.Binding()); });
-	return result;
-}
-
 bool BoundWindowExpression::RangeFrameIsValid() const {
 	const bool start_offset = IsRangeOffset(start);
 	const bool end_offset = IsRangeOffset(end);
 	if (!start_offset && !end_offset) {
-		return !range_start && !range_end && !range_order && !range_key;
+		return !range_start && !range_end && !range_order;
 	}
 	// a RANGE offset is measured from one ordering key, and the boundary holds the offset or the endpoint
 	if (orders.size() != 1 || (start_offset && !start_expr) || (end_offset && !end_expr)) {
@@ -375,18 +362,16 @@ bool BoundWindowExpression::RangeFrameIsValid() const {
 	if (orders[0].type != OrderType::ASCENDING && orders[0].type != OrderType::DESCENDING) {
 		return false;
 	}
-	auto &order = *orders[0].expression;
+	auto &key_type = orders[0].expression->GetReturnType();
 	if (!HasRangeOffsets()) {
 		// a lowered frame: the window operator looks the endpoints up among the ordering keys, in one type
-		return !range_order && !range_key && IsRangeType(order.GetReturnType()) &&
-		       (!start_offset || start_expr->GetReturnType() == order.GetReturnType()) &&
-		       (!end_offset || end_expr->GetReturnType() == order.GetReturnType());
+		return !range_order && IsRangeType(key_type) && (!start_offset || start_expr->GetReturnType() == key_type) &&
+		       (!end_offset || end_expr->GetReturnType() == key_type);
 	}
 	// every offset has its endpoint: a frame is lowered as a whole
 	if (start_offset != (range_start != nullptr) || end_offset != (range_end != nullptr)) {
 		return false;
 	}
-	auto &key_type = range_key ? range_key->GetReturnType() : order.GetReturnType();
 	auto &frame_type = range_order ? range_order->GetReturnType() : key_type;
 	if (!IsRangeType(frame_type)) {
 		return false;
@@ -406,12 +391,9 @@ bool BoundWindowExpression::RangeFrameIsValid() const {
 			// another offset binds an endpoint that is not NULL
 			return IsNullConstant(*endpoint) && IsNullConstant(*offset);
 		}
-		// an offset from the key. The offset is moved into its one reference (a subquery cannot be copied)
-		if (counts.key == 0 || counts.offset != 1) {
-			return false;
-		}
-		// PRECEDING and FOLLOWING count along the sense of the key: the endpoint before a row is the key minus the
-		// offset if the key ascends, and the key plus the offset if it descends
+		// an offset from the key, cast to the frame type. PRECEDING and FOLLOWING count along the sense of the key:
+		// the endpoint before a row is the key minus the offset if the key ascends, and the key plus the offset if
+		// it descends
 		auto &call = BelowCasts(*endpoint);
 		if (call.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 			return false;
@@ -422,7 +404,8 @@ bool BoundWindowExpression::RangeFrameIsValid() const {
 		if (function.Function().GetName() != name) {
 			return false;
 		}
-		// the key is the first operand and the offset the second: offset minus key is another endpoint
+		// the key is the first operand and the offset the second: offset minus key is another endpoint. The offset
+		// is moved into its one reference (a subquery cannot be copied)
 		auto &operands = function.GetChildren();
 		return operands.size() == 2 && IsRangeOperand(*operands[0], 0) && IsRangeOperand(*operands[1], 1);
 	};
@@ -430,26 +413,12 @@ bool BoundWindowExpression::RangeFrameIsValid() const {
 		return false;
 	}
 	if (!range_order) {
-		// no cast: the ordering key is the key
-		return !range_key;
+		// no cast: the window is sorted by the ordering key
+		return true;
 	}
-	// the ordering key of the lowered frame is the key cast to the frame type
-	RangeOperandCounts counts;
-	if (!BoundCastExpression::IsCast(*range_order) ||
-	    !RangeExpressionIsValid(*range_order, key_type, nullptr, counts)) {
-		return false;
-	}
-	if (BoundCastExpression::Child(range_order->Cast<BoundFunctionExpression>()).GetExpressionClass() !=
-	    ExpressionClass::BOUND_REF) {
-		return false;
-	}
-	if (range_key) {
-		// that cast is part of the ordering key, which the optimizer rewrites apart from the key: it is still
-		// computed from the columns of the key
-		return order.GetReturnType() == frame_type && ReadsColumnsOf(order, *range_key);
-	}
-	// the cast is held back from the ordering key: it has to be one that the readers of the ordering can ignore
-	return BoundCastExpression::CastIsOrderPreserving(key_type, frame_type);
+	// the window is sorted by the ordering key cast to the frame type
+	return IsRangeOperand(*range_order, 0) && BoundCastExpression::IsCast(*range_order) &&
+	       BoundCastExpression::SourceType(range_order->Cast<BoundFunctionExpression>()) == key_type;
 }
 
 unique_ptr<Expression> BoundWindowExpression::Copy() const {
@@ -499,7 +468,6 @@ unique_ptr<Expression> BoundWindowExpression::Copy() const {
 	new_window->range_start = range_start ? range_start->Copy() : nullptr;
 	new_window->range_end = range_end ? range_end->Copy() : nullptr;
 	new_window->range_order = range_order ? range_order->Copy() : nullptr;
-	new_window->range_key = range_key ? range_key->Copy() : nullptr;
 	new_window->ignore_nulls = ignore_nulls;
 	new_window->distinct = distinct;
 
@@ -590,7 +558,6 @@ void BoundWindowExpression::Serialize(Serializer &serializer) const {
 		serializer.WritePropertyWithDefault(221, "range_start", range_start, unique_ptr<Expression>());
 		serializer.WritePropertyWithDefault(222, "range_end", range_end, unique_ptr<Expression>());
 		serializer.WritePropertyWithDefault(223, "range_order", range_order, unique_ptr<Expression>());
-		serializer.WritePropertyWithDefault(224, "range_key", range_key, unique_ptr<Expression>());
 	}
 }
 
@@ -672,7 +639,6 @@ unique_ptr<Expression> BoundWindowExpression::Deserialize(Deserializer &deserial
 	deserializer.ReadPropertyWithExplicitDefault(221, "range_start", result->range_start, unique_ptr<Expression>());
 	deserializer.ReadPropertyWithExplicitDefault(222, "range_end", result->range_end, unique_ptr<Expression>());
 	deserializer.ReadPropertyWithExplicitDefault(223, "range_order", result->range_order, unique_ptr<Expression>());
-	deserializer.ReadPropertyWithExplicitDefault(224, "range_key", result->range_key, unique_ptr<Expression>());
 	if (!result->RangeFrameIsValid()) {
 		throw SerializationException("Window RANGE frame endpoints do not match the frame boundaries");
 	}

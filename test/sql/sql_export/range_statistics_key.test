@@ -1,5 +1,5 @@
 # name: test/sql/sql_export/range_statistics_key.test
-# description: What statistics propagation does to the key of a RANGE frame: the exported text and the key before the cast
+# description: What statistics propagation does to the key of a RANGE frame: the exported text and a frame with a cast
 # group: [sql_export]
 
 require skip_reload
@@ -204,9 +204,8 @@ SELECT 42 FROM (SELECT sum(CAST(id::VARCHAR || 'x' AS INTEGER)) OVER (PARTITION 
 statement ok
 SET debug_verify_statement='none';
 
-# Statistics propagation rewrites the key before the cast of a frame as it rewrites the ordering key, which holds a
-# copy of it under the cast. The exported frame is written from the key before the cast, so a DOUBLE frame over the
-# key above is refused as the BIGINT frame is
+# The window holds the key of a frame with a cast once, as it does the key of a frame without one. The exported frame
+# is written from that key, so a DOUBLE frame over the key above is refused as the BIGINT frame is
 statement error
 EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY CASE WHEN x IS NULL AND x IS NOT NULL THEN y END RANGE BETWEEN nextval('stats_seq')::DOUBLE PRECEDING AND CURRENT ROW) FROM range_stats
 ----
@@ -217,9 +216,9 @@ EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY CASE WHEN x IS NULL AND x IS NOT NU
 ----
 The RANGE frame has a computed ordering key and an offset that is not a constant
 
-# A part of the key that the statistics remove is removed from both. The key of
+# A part of the key that the statistics remove is removed from the window. The key of
 # range_stats_unique holds no NULL, so the volatile fallback goes, the window is not volatile, and a window that
-# nothing reads is removed with its failing argument. With the fallback left in the key before the cast the window
+# nothing reads is removed with its failing argument. With the fallback left in a second copy of the key the window
 # would stay and raise
 statement ok
 CREATE OR REPLACE SEQUENCE stats_seq START 1

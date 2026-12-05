@@ -21,7 +21,7 @@ unique_ptr<Expression> NullRangeKeyRule::Apply(LogicalOperator &op, vector<refer
 		return nullptr;
 	}
 	// the key the endpoints are computed from. The rules have folded it before they reach the window
-	auto &key = window.RangeKey() ? *window.RangeKey() : *window.OrderBy()[0].expression;
+	auto &key = *window.OrderBy()[0].expression;
 	if (key.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
 	    !key.Cast<BoundConstantExpression>().GetValue().IsNull()) {
 		return nullptr;

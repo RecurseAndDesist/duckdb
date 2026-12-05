@@ -21,12 +21,6 @@ unique_ptr<NodeStatistics> StatisticsPropagator::PropagateStatistics(LogicalWind
 		for (auto &bound_order : over_expr.OrderByMutable()) {
 			bound_order.stats = PropagateExpression(bound_order.expression);
 		}
-		if (over_expr.RangeKey()) {
-			// the key of a RANGE frame before its cast is rewritten as the ordering key is, which holds a copy of it
-			// under that cast. A part that the statistics remove from one would otherwise stay in the other and keep
-			// the window volatile. Its statistics are not kept: the window is ordered by the cast key
-			PropagateExpression(over_expr.RangeKeyMutable());
-		}
 
 		if (over_expr.StartExpr()) {
 			over_expr.ExprStatsMutable().push_back(PropagateExpression(over_expr.StartExprMutable()));

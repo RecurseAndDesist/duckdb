@@ -33,7 +33,7 @@ SELECT 42 FROM (SELECT sum(CAST(id::VARCHAR || 'x' AS INTEGER)) OVER (ORDER BY C
 42
 42
 
-# a BIGINT key in a DOUBLE frame, where the window holds the key before its cast
+# a BIGINT key in a DOUBLE frame, where the window holds the cast of the key apart from it
 query I
 SELECT 42 FROM (SELECT sum(CAST(id::VARCHAR || 'x' AS INTEGER)) OVER (ORDER BY CASE WHEN FALSE THEN y END DESC RANGE BETWEEN UNBOUNDED PRECEDING AND nextval('late_seq')::DOUBLE FOLLOWING) AS unused FROM range_folded) q
 ----

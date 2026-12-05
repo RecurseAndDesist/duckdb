@@ -1,5 +1,5 @@
 # name: test/sql/sql_export/range_offset_key.test
-# description: The key of a RANGE frame is held once, and a frame cast that merges keys or can fail is part of the ordering key
+# description: The key of a RANGE frame is held once, as the ordering key, also under a frame cast that merges keys or can fail
 # group: [sql_export]
 
 require skip_reload
@@ -68,7 +68,7 @@ SELECT currval('range_seq')
 2
 
 
-# the same over a DOUBLE frame, whose start takes the BIGINT key before the cast to the frame type
+# the same over a DOUBLE frame, whose start takes the BIGINT key and not its cast to the frame type
 statement ok
 CREATE OR REPLACE SEQUENCE range_seq START 1
 
@@ -164,7 +164,7 @@ SELECT max(c) < count(*), count(*) FROM (SELECT count(*) OVER (ORDER BY (random(
 true	2000
 
 
-# a volatile key is evaluated once per row, also where the endpoints take it before the cast to the frame type. The
+# a volatile key is evaluated once per row, also where an endpoint takes it without the cast to the frame type. The
 # keys are five apart at least, so each frame holds its own row, or every row up to it
 query I
 SELECT count(*) OVER (ORDER BY CAST(i * 10 + random() * 5 AS BIGINT) RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) FROM range(5) r(i)
@@ -446,8 +446,8 @@ SELECT id, count(*) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOL
 ----
 2	1
 
-# Statistics propagation rewrites the ordering key and the key before the cast alike: x holds no NULL, so the
-# condition is false in both, and a serializer reads the window back
+# Statistics propagation rewrites the ordering key, which is the only copy of the key the window holds: x holds no
+# NULL, so the condition is false, and a serializer reads the window back
 query II
 SELECT id, count(*) OVER (ORDER BY CASE WHEN x IS NULL AND x IS NOT NULL THEN 0 ELSE k END RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) FROM range_wide ORDER BY id
 ----
@@ -565,7 +565,7 @@ endloop
 statement ok
 SET debug_verify_serializer=false;
 
-# the exported frame is written from the key before the cast, for which the endpoint functions were selected
+# the exported frame is written from the ordering key, for which the endpoint functions were selected
 query TT
 EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) FROM range_wide
 ----
@@ -597,32 +597,33 @@ EXPLAIN (SQL) SELECT count(*) OVER (ORDER BY 20 RANGE BETWEEN uh PRECEDING AND C
 ----
 The RANGE endpoint does not retain its SQL offset and ordering operand
 
-# The window orders by the key the window operator sorts by, where the cast to the frame type merges keys or can fail.
-# No rule takes the ranks of the unique BIGINT column for unique, and top-N aggregates over the cast key
+# The window holds the key as it is written and the cast to the frame type apart from it, also where that cast merges
+# keys or can fail. The rules that read the ordering take the key the window operator sorts by: no rule takes the
+# ranks of the unique BIGINT column for unique, and top-N aggregates over the cast key
 statement ok
 SET explain_output='optimized_only';
 
 query II
 EXPLAIN SELECT count(*) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) FROM range_unique
 ----
-logical_opt	<REGEX>:.*ORDER BY CAST\(k AS DOUBLE\) ASC NULLS LAST RANGE BETWEEN 1 PRECEDING AND 1\.0 FOLLOWING.*
+logical_opt	<REGEX>:.*ORDER BY k ASC NULLS LAST RANGE BETWEEN 1 PRECEDING AND 1\.0 FOLLOWING.*
 
 query II
 EXPLAIN SELECT count(*) OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) FROM range_far
 ----
-logical_opt	<REGEX>:.*ORDER BY CAST\(d AS TIMESTAMP\) ASC NULLS LAST RANGE BETWEEN.*
+logical_opt	<REGEX>:.*ORDER BY d ASC NULLS LAST RANGE BETWEEN.*
 
 query II
 EXPLAIN SELECT count(*) OVER (ORDER BY ts_s RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND CURRENT ROW) FROM range_times
 ----
-logical_opt	<REGEX>:.*ORDER BY CAST\(ts_s AS TIMESTAMP\) ASC NULLS LAST RANGE BETWEEN.*
+logical_opt	<REGEX>:.*ORDER BY ts_s ASC NULLS LAST RANGE BETWEEN.*
 
 query II
 EXPLAIN SELECT count(*) OVER (ORDER BY ts_ms RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND CURRENT ROW) FROM range_times
 ----
-logical_opt	<REGEX>:.*ORDER BY CAST\(ts_ms AS TIMESTAMP\) ASC NULLS LAST RANGE BETWEEN.*
+logical_opt	<REGEX>:.*ORDER BY ts_ms ASC NULLS LAST RANGE BETWEEN.*
 
-# frames whose key has the frame type hold no cast: TIMESTAMP and TIMESTAMP_NS over INTERVAL, DATE over INTEGER
+# the plan before the frame is lowered shows no cast of a key, whether the frame has one or not
 query II
 EXPLAIN SELECT count(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND CURRENT ROW), count(*) OVER (ORDER BY ts_ns RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND CURRENT ROW), count(*) OVER (ORDER BY d RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range_times
 ----
@@ -651,8 +652,8 @@ EXPLAIN SELECT d FROM range_far QUALIFY row_number() OVER (ORDER BY d RANGE BETW
 ----
 physical_plan	<REGEX>:.*arg_min_nulls_last.*CAST\(d AS TIMESTAMP\).*
 
-# A cast that keeps the keys apart and cannot fail stays held back. Window fusion reads the ordering key of the
-# lowered frame, which is the cast key and no column: the window is not limited either
+# A cast that keeps the keys apart and cannot fail is held in the same way. Window fusion reads the ordering key of
+# the lowered frame, which is the cast key and no column: the window is not limited either
 query II
 EXPLAIN SELECT count(*) FROM (SELECT rank() OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1::HUGEINT FOLLOWING) AS r FROM range_unique) WHERE r = 1
 ----

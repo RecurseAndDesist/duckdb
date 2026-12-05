@@ -242,8 +242,8 @@ TEST_CASE("Window SQL RANGE offsets survive copies and serialization, and a lowe
 	    "SELECT count(*) OVER (ORDER BY CAST(x AS TIMESTAMP) RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) "
 	    "FROM (VALUES (DATE '2024-02-28'),(DATE '2024-02-29')) t(x)",
 	    "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1),(2)) t(x)"};
-	// the key keeps its type, the endpoints have the frame type. The cast of a DATE to the TIMESTAMP frame can fail,
-	// so the window orders by the cast key and holds the DATE next to it
+	// the ordering key keeps its type, the endpoints have the frame type. The window holds the cast of the DATE to the
+	// TIMESTAMP frame apart from the key
 	const vector<LogicalType> key_types {LogicalType::INTEGER, LogicalType::DATE, LogicalType::TIMESTAMP,
 	                                     LogicalType::INTEGER};
 	const vector<LogicalType> frame_types {LogicalType::INTEGER, LogicalType::TIMESTAMP, LogicalType::TIMESTAMP,
@@ -262,10 +262,7 @@ TEST_CASE("Window SQL RANGE offsets survive copies and serialization, and a lowe
 			}
 			auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
 			REQUIRE(window.HasRangeOffsets());
-			auto &key = window.RangeKey() ? *window.RangeKey() : *window.OrderBy()[0].expression;
-			REQUIRE(key.GetReturnType() == key_types[i]);
-			REQUIRE((window.RangeKey() != nullptr) == (i == 1));
-			REQUIRE(window.OrderBy()[0].expression->GetReturnType() == (i == 1 ? frame_types[i] : key_types[i]));
+			REQUIRE(window.OrderBy()[0].expression->GetReturnType() == key_types[i]);
 			REQUIRE(window.RangeStart()->GetReturnType() == frame_types[i]);
 			REQUIRE((window.RangeOrder() != nullptr) == (key_types[i] != frame_types[i]));
 			auto exported = LogicalPlanSQLExporter::Export(*connection.context, *plan);
@@ -273,7 +270,7 @@ TEST_CASE("Window SQL RANGE offsets survive copies and serialization, and a lowe
 			// the lowered frame holds the endpoint in place of the offset, as a plan written before v2.1.0 does
 			window.LowerRangeFrame();
 			REQUIRE(!window.HasRangeOffsets());
-			REQUIRE(!window.RangeKey());
+			REQUIRE(!window.RangeOrder());
 			REQUIRE(window.OrderBy()[0].expression->GetReturnType() == frame_types[i]);
 			REQUIRE(window.StartExpr()->GetReturnType() == frame_types[i]);
 			auto lowered = plan->Copy(*connection.context);
@@ -401,19 +398,19 @@ TEST_CASE("Window expressions written for v2.0.0 hold no RANGE frame endpoint fi
 	    "SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1),(2)) t(x)",
 	    "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 2::BIGINT FOLLOWING) FROM (VALUES (1),(2)) "
 	    "t(x)",
-	    // the window holds the key before its cast to the DOUBLE and to the TIMESTAMP frame
+	    // the window holds the cast of the key to the DOUBLE and to the TIMESTAMP frame
 	    "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 2::DOUBLE FOLLOWING) "
 	    "FROM (VALUES (1::BIGINT),(2)) t(x)",
 	    "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) "
 	    "FROM (VALUES (DATE '2024-02-28'),(DATE '2024-02-29')) t(x)"};
-	const vector<field_id_t> range_fields {221, 222, 223, 224};
-	idx_t with_range_key = 0;
+	const vector<field_id_t> range_fields {221, 222, 223};
+	idx_t with_range_order = 0;
 	for (auto &query : queries) {
 		auto plan = OptimizeLogicalPlanExportQuery(connection, query);
 		auto op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
 		REQUIRE(op);
 		auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
-		with_range_key += window.RangeKey() ? 1 : 0;
+		with_range_order += window.RangeOrder() ? 1 : 0;
 		for (auto serialize_default_values : {false, true}) {
 			CAPTURE(query, serialize_default_values);
 			SerializationOptions options;
@@ -432,10 +429,9 @@ TEST_CASE("Window expressions written for v2.0.0 hold no RANGE frame endpoint fi
 			REQUIRE(latest.Wrote(221) == (serialize_default_values || window.RangeStart()));
 			REQUIRE(latest.Wrote(222) == (serialize_default_values || window.RangeEnd()));
 			REQUIRE(latest.Wrote(223) == (serialize_default_values || window.RangeOrder()));
-			REQUIRE(latest.Wrote(224) == (serialize_default_values || window.RangeKey()));
 		}
 	}
-	REQUIRE(with_range_key == 2);
+	REQUIRE(with_range_order == 3);
 	connection.Rollback();
 }
 
@@ -464,8 +460,7 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 	// an INTEGER key in a BIGINT frame: the cast is held back in range_order
 	const string held_back = "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 2::BIGINT FOLLOWING) "
 	                         "FROM (VALUES (1),(2)) t(x)";
-	// a BIGINT key in a DOUBLE frame, whose start takes the BIGINT: the window orders by the cast key and holds
-	// the BIGINT in range_key
+	// a BIGINT key in a DOUBLE frame, whose start takes the BIGINT: the cast merges keys
 	const string with_key = "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 2::DOUBLE FOLLOWING) "
 	                        "FROM (VALUES (1::BIGINT),(2)) t(x)";
 	// a BIGINT key in a DOUBLE frame, whose endpoints take the key as a DOUBLE
@@ -566,45 +561,9 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 	    Defect {"a held back cast that is not a cast of the key", held_back, [](BoundWindowExpression &window) {
 		            window.RangeOrderMutable() = make_uniq<BoundConstantExpression>(Value::BIGINT(1));
 	            }});
-	// windows of an earlier state of this representation, which held every frame cast back: the window orders by the
-	// BIGINT while the window operator sorts by a DOUBLE that merges keys, or by the DATE while the cast to TIMESTAMP
-	// raises for dates beyond its range
-	const auto hold_back = [](BoundWindowExpression &window) {
-		window.OrderByMutable()[0].expression = std::move(window.RangeKeyMutable());
-	};
-	defects.emplace_back(Defect {"a held back cast that merges keys", with_key, hold_back});
-	defects.emplace_back(Defect {"a held back cast that can fail", date_key, hold_back});
 	defects.emplace_back(
-	    Defect {"the key before the cast without that cast", with_key, [](BoundWindowExpression &window) {
+	    Defect {"a key of another type than the frame without its cast", with_key, [](BoundWindowExpression &window) {
 		            window.RangeOrderMutable().reset();
-	            }});
-	defects.emplace_back(Defect {"the key before the cast in another type than the endpoints were bound over", with_key,
-	                             [](BoundWindowExpression &window) {
-		                             window.RangeKeyMutable() = make_uniq<BoundConstantExpression>(Value::INTEGER(1));
-	                             }});
-	defects.emplace_back(Defect {"an ordering key of another type than the frame next to the key before the cast",
-	                             with_key, [](BoundWindowExpression &window) {
-		                             window.OrderByMutable()[0].expression = window.RangeKey()->Copy();
-	                             }});
-	defects.emplace_back(
-	    Defect {"the key before the cast of a frame without a cast", no_cast, [](BoundWindowExpression &window) {
-		            window.RangeKeyMutable() = window.OrderBy()[0].expression->Copy();
-	            }});
-	defects.emplace_back(
-	    Defect {"the key before the cast of a lowered frame", with_key, [](BoundWindowExpression &window) {
-		            auto key = window.RangeKey()->Copy();
-		            window.LowerRangeFrame();
-		            window.RangeKeyMutable() = std::move(key);
-	            }});
-	defects.emplace_back(
-	    Defect {"the key before the cast of a frame without offsets", with_key, [](BoundWindowExpression &window) {
-		            window.RangeStartMutable().reset();
-		            window.RangeEndMutable().reset();
-		            window.RangeOrderMutable().reset();
-		            window.StartExprMutable().reset();
-		            window.EndExprMutable().reset();
-		            window.WindowStartMutable() = WindowBoundary::UNBOUNDED_PRECEDING;
-		            window.WindowEndMutable() = WindowBoundary::CURRENT_ROW_RANGE;
 	            }});
 	defects.emplace_back(Defect {"a lowered frame without its endpoint", held_back, [](BoundWindowExpression &window) {
 		                             window.LowerRangeFrame();
@@ -674,29 +633,21 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 	defects.emplace_back(Defect {"a constant endpoint that is not NULL", folded, [&](BoundWindowExpression &window) {
 		                             window.RangeStartMutable() = constant(Value::BIGINT(0))();
 	                             }});
-	defects.emplace_back(Defect {"the cast of the key before the cast does not refer to it", with_key,
-	                             [&](BoundWindowExpression &window) {
-		                             ReplaceRangeReference(window.RangeOrderMutable(), 0, constant(Value::BIGINT(1)));
-	                             }});
-	// what relates the parts of a frame to each other: the ordering key to the key before the cast, the two
-	// boundaries, and the sense of the ordering key to the arithmetic of the endpoints
 	defects.emplace_back(
-	    Defect {"an ordering key over another column than the key before the cast", with_key,
-	            [&](BoundWindowExpression &window) {
-		            auto &order = window.OrderByMutable()[0].expression;
-		            unique_ptr<Expression> other = make_uniq<BoundColumnRefExpression>(
-		                window.RangeKey()->GetReturnType(), ColumnBinding(TableIndex(99), ProjectionIndex(0)));
-		            order = BoundCastExpression::AddCastToType(context, std::move(other), order->GetReturnType());
+	    Defect {"the cast of the key does not refer to it", with_key, [&](BoundWindowExpression &window) {
+		            ReplaceRangeReference(window.RangeOrderMutable(), 0, constant(Value::BIGINT(1)));
 	            }});
-	defects.emplace_back(Defect {"a function of the key before the cast that is not its cast", with_key,
-	                             [&](BoundWindowExpression &window) {
-		                             vector<unique_ptr<Expression>> operands;
-		                             operands.emplace_back(std::move(window.RangeOrderMutable()));
-		                             FunctionBinder function_binder(context);
-		                             window.RangeOrderMutable() = function_binder.BindScalarFunction(
-		                                 Identifier::DefaultSchema(), Identifier("-"), std::move(operands), true);
-		                             REQUIRE(window.RangeOrder()->GetReturnType() == LogicalType::DOUBLE);
-	                             }});
+	// what relates the parts of a frame to each other: the two boundaries, and the sense of the ordering key to the
+	// arithmetic of the endpoints
+	defects.emplace_back(
+	    Defect {"a function of the key that is not its cast", with_key, [&](BoundWindowExpression &window) {
+		            vector<unique_ptr<Expression>> operands;
+		            operands.emplace_back(std::move(window.RangeOrderMutable()));
+		            FunctionBinder function_binder(context);
+		            window.RangeOrderMutable() = function_binder.BindScalarFunction(
+		                Identifier::DefaultSchema(), Identifier("-"), std::move(operands), true);
+		            REQUIRE(window.RangeOrder()->GetReturnType() == LogicalType::DOUBLE);
+	            }});
 	for (auto boundary : {WindowBoundary::EXPR_FOLLOWING_ROWS, WindowBoundary::EXPR_FOLLOWING_GROUPS}) {
 		defects.emplace_back(Defect {"an offset in rows or groups next to the offset of a RANGE frame", held_back,
 		                             [boundary](BoundWindowExpression &window) {
@@ -704,20 +655,6 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 			                             window.WindowEndMutable() = boundary;
 		                             }});
 	}
-	defects.emplace_back(
-	    Defect {"an ordering key that reads a column more than the key before the cast", with_key,
-	            [&](BoundWindowExpression &window) {
-		            auto &order = window.OrderByMutable()[0].expression;
-		            const auto frame_type = order->GetReturnType();
-		            vector<unique_ptr<Expression>> operands;
-		            operands.emplace_back(window.RangeKey()->Copy());
-		            operands.emplace_back(make_uniq<BoundColumnRefExpression>(
-		                window.RangeKey()->GetReturnType(), ColumnBinding(TableIndex(99), ProjectionIndex(0))));
-		            FunctionBinder function_binder(context);
-		            auto sum = function_binder.BindScalarFunction(Identifier::DefaultSchema(), Identifier("+"),
-		                                                          std::move(operands), true);
-		            order = BoundCastExpression::AddCastToType(context, std::move(sum), frame_type);
-	            }});
 	// the boundary next to a RANGE offset is one a RANGE frame has at that end: a current row in rows or groups gives
 	// the frame that unit in its text, and a frame does not start after its partition or end before it
 	for (auto boundary :
@@ -776,7 +713,7 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 	defects.emplace_back(
 	    Defect {"an ordering key of the other sense than its endpoints were bound for", held_back, flip_sense});
 	defects.emplace_back(
-	    Defect {"an ordering key of the other sense next to the key before the cast", date_key, flip_sense});
+	    Defect {"an ordering key of the other sense under a cast that can fail", date_key, flip_sense});
 
 	const auto read = [&](LogicalOperator &plan) {
 		Allocator allocator;
@@ -797,7 +734,6 @@ TEST_CASE("A window whose RANGE frame cannot be lowered is refused when read",
 			REQUIRE(op);
 			auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
 			REQUIRE(window.HasRangeOffsets());
-			REQUIRE((window.RangeKey() != nullptr) == (query != held_back && query != no_cast && query != folded));
 			REQUIRE((window.RangeOrder() != nullptr) == (query != no_cast));
 			if (lowered) {
 				window.LowerRangeFrame();
@@ -854,18 +790,19 @@ TEST_CASE("The endpoints of a RANGE frame count for what the window is and are c
 	REQUIRE(window.OrderBy()[0].Equals(other.OrderBy()[0]));
 	REQUIRE(!window.Equals(other));
 
-	// one key before the cast to the DOUBLE frame, and another under the same ordering key
+	// one cast of the key to the DOUBLE frame, and no cast over the same ordering key and endpoints
 	auto key_plan = OptimizeLogicalPlanExportQuery(
 	    connection, "SELECT count(*) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND 1::DOUBLE FOLLOWING) "
 	                "FROM (VALUES (1::BIGINT),(2)) t(x)");
 	auto key_op = FindLogicalPlanExportOperator(*key_plan, LogicalOperatorType::LOGICAL_WINDOW);
 	REQUIRE(key_op);
 	auto &key_window = key_op->expressions[0]->Cast<BoundWindowExpression>();
-	REQUIRE(key_window.RangeKey());
+	REQUIRE(key_window.RangeOrder());
+	REQUIRE(key_window.OrderBy()[0].expression->GetReturnType() == LogicalType::BIGINT);
 	auto key_copy = key_window.Copy();
 	REQUIRE(key_window.Equals(*key_copy));
 	auto &other_key = key_copy->Cast<BoundWindowExpression>();
-	other_key.RangeKeyMutable() = make_uniq<BoundConstantExpression>(Value::BIGINT(1));
+	other_key.RangeOrderMutable().reset();
 	REQUIRE(key_window.OrderBy()[0].Equals(other_key.OrderBy()[0]));
 	REQUIRE(!key_window.Equals(other_key));
 
@@ -907,21 +844,21 @@ TEST_CASE("Lowering a RANGE frame keeps the statistics that describe its orderin
 	REQUIRE(!NumericStats::HasMinMax(*order.stats));
 	REQUIRE(order.stats->CanHaveNull() == can_have_null);
 
-	// the window orders by the cast key, whose statistics stay those of the lowered key
+	// a cast that merges keys is held apart from the ordering key as well
 	plan = OptimizeLogicalPlanExportQuery(connection, "SELECT count(*) OVER (ORDER BY b RANGE BETWEEN 1 PRECEDING AND "
 	                                                  "2::DOUBLE FOLLOWING) FROM range_stats");
 	op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
 	REQUIRE(op);
 	auto &cast_window = op->expressions[0]->Cast<BoundWindowExpression>();
 	auto &cast_order = cast_window.OrderByMutable()[0];
-	REQUIRE(cast_window.RangeKey());
+	REQUIRE(cast_window.RangeOrder());
 	REQUIRE(cast_order.stats);
-	REQUIRE(cast_order.stats->GetType() == LogicalType::DOUBLE);
+	REQUIRE(cast_order.stats->GetType() == LogicalType::BIGINT);
 	REQUIRE(NumericStats::HasMinMax(*cast_order.stats));
 	cast_window.LowerRangeFrame();
 	REQUIRE(cast_order.expression->GetReturnType() == LogicalType::DOUBLE);
 	REQUIRE(cast_order.stats->GetType() == LogicalType::DOUBLE);
-	REQUIRE(NumericStats::HasMinMax(*cast_order.stats));
+	REQUIRE(!NumericStats::HasMinMax(*cast_order.stats));
 	connection.Rollback();
 }
 
@@ -1088,10 +1025,9 @@ TEST_CASE("Window SQL export decides on a RANGE frame without a client context",
 
 TEST_CASE("The readers of a RANGE ordering take the key the window operator sorts by",
           "[sql_export][logical_plan_sql_export][window_sql_export][serialization]") {
-	// SQL cannot reach this window: the binder casts the key itself into the ordering key. A plan of another writer
-	// can hold an ordering key of another order there, since the read check relates the ordering key to the key before
-	// the cast by the columns they read. The window operator sorts by the cast of the key before the cast, and a rule
-	// that reads the ordering has to take that key as well
+	// SQL does not show which key a rule takes: the window orders by the BIGINT and holds its cast to the DOUBLE frame
+	// apart from it. The window operator sorts by the cast key, and LoweredOrderKey is that key for a rule that reads
+	// the ordering before the frame is lowered
 	DuckDB db(nullptr);
 	Connection connection(db);
 	REQUIRE_NO_FAIL(connection.Query("CREATE TABLE range_keys AS SELECT * FROM (VALUES (1::BIGINT), (2)) t(k)"));
@@ -1110,14 +1046,9 @@ TEST_CASE("The readers of a RANGE ordering take the key the window operator sort
 		auto op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
 		REQUIRE(op);
 		auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
-		REQUIRE(window.RangeKey());
-		// the ordering key in the reverse order of the key before the cast
-		auto &order = window.OrderByMutable()[0].expression;
-		vector<unique_ptr<Expression>> negated;
-		negated.emplace_back(std::move(order));
-		FunctionBinder function_binder(context);
-		order =
-		    function_binder.BindScalarFunction(Identifier::DefaultSchema(), Identifier("-"), std::move(negated), true);
+		REQUIRE(window.RangeOrder());
+		REQUIRE(window.OrderBy()[0].expression->GetReturnType() == LogicalType::BIGINT);
+		REQUIRE(window.LoweredOrderKey()->GetReturnType() == LogicalType::DOUBLE);
 		REQUIRE(window.RangeFrameIsValid());
 		auto lowered = window.Copy();
 		auto &lowered_window = lowered->Cast<BoundWindowExpression>();

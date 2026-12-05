@@ -29,9 +29,9 @@ INSERT INTO {keys} SELECT i, i, i FROM range(3000) r(i)
 endloop
 
 # The window operator sorts a RANGE frame by the cast of its key to the frame type and computes the frame boundaries
-# for every row it reads. A window may hold that cast back from its ordering key until the frame is lowered. The two
+# for every row it reads. The window holds that cast apart from its ordering key until the frame is lowered. The two
 # rules decide over the cast key all the same, so the rows the window reads, and with them the calls of a volatile
-# offset and the errors of the frame arithmetic, do not depend on where the window holds the cast.
+# offset and the errors of the frame arithmetic, are those of a window that is ordered by the cast key.
 
 # rank() and dense_rank(): window fusion limits the window if the ordering key is a unique column. The frame of the
 # BIGINT key over the BIGINT offset has no cast and is limited to its first row. The frames of the INTEGER and the
@@ -260,7 +260,7 @@ EXPLAIN SELECT k FROM keys_float QUALIFY row_number() OVER (ORDER BY k RANGE BET
 ----
 physical_plan	<REGEX>:.*row_number\(\) OVER \(ORDER BY CAST\(k AS DOUBLE\).*Limit: 1.*
 
-# A cast that is part of the ordering key (BIGINT to DOUBLE merges keys) is read where it is
+# A cast that merges keys (BIGINT to DOUBLE) is read in the same way
 query II
 EXPLAIN SELECT k FROM keys_bigint QUALIFY rank() OVER (ORDER BY k RANGE BETWEEN 1::DOUBLE PRECEDING AND CURRENT ROW) = 1
 ----

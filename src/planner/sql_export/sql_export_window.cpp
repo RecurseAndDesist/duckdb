@@ -145,8 +145,6 @@ BoundExpressionSQLExportState::ExportWindowFunction(const BoundWindowExpression 
 		return BoundExpressionSQLExportResult::Failure({BoundExpressionSQLExportState::UnsupportedFeature(
 		    path, "window_range_offset", "The RANGE endpoint does not retain its SQL offset and ordering operand")});
 	}
-	// the functions of a RANGE frame are selected for the key before a cast that only the ordering key shows
-	auto &range_key = expression.RangeKey();
 	if (expression.HasRangeOffsets()) {
 		// The frame evaluates an offset for the rows whose key is not a constant NULL: the endpoint is the key minus or
 		// plus the offset, and a NULL key that is a constant skips the offset. The text is bound and optimized again,
@@ -155,7 +153,7 @@ BoundExpressionSQLExportState::ExportWindowFunction(const BoundWindowExpression 
 		// of the frame are the same either way, the evaluation of the offsets is not. The frame of a key that stays
 		// what it is is written with any offset, and the frame of another key only with offsets whose evaluation
 		// cannot be observed
-		auto &key = range_key ? *range_key : *expression.OrderBy()[0].expression;
+		auto &key = *expression.OrderBy()[0].expression;
 		if (!IsStableRangeKey(key) && (IsObservedRangeOffset(expression.WindowStart(), expression.StartExpr()) ||
 		                               IsObservedRangeOffset(expression.WindowEnd(), expression.EndExpr()))) {
 			return BoundExpressionSQLExportResult::Failure({BoundExpressionSQLExportState::UnsupportedFeature(
@@ -170,7 +168,7 @@ BoundExpressionSQLExportState::ExportWindowFunction(const BoundWindowExpression 
 		source_children.emplace_back(partition.get());
 	}
 	for (auto &order : expression.OrderBy()) {
-		source_children.emplace_back(range_key ? range_key.get() : order.expression.get());
+		source_children.emplace_back(order.expression.get());
 	}
 	for (idx_t i = 0; i < expression.GetChildren().size(); i++) {
 		source_children.emplace_back(expression.GetChildren()[i].get());
@@ -211,12 +209,12 @@ BoundExpressionSQLExportState::ExportWindowFunction(const BoundWindowExpression 
 	}
 	for (auto &order : expression.OrderBy()) {
 		auto &child = children[ordinal++];
-		auto &key = range_key ? *range_key : *order.expression;
-		if (!needs_order && SQLExportHelpers::IsConstantOrderKey(key, *child)) {
+		if (!needs_order && SQLExportHelpers::IsConstantOrderKey(*order.expression, *child)) {
 			continue;
 		}
-		window->OrderByMutable().emplace_back(order.type, order.null_order,
-		                                      SQLExportHelpers::OrderExpression(key.GetReturnType(), std::move(child)));
+		window->OrderByMutable().emplace_back(
+		    order.type, order.null_order,
+		    SQLExportHelpers::OrderExpression(order.expression->GetReturnType(), std::move(child)));
 	}
 	auto &named_arguments = function.GetNamedArguments();
 	auto positional_count = function.GetPositionalArgumentCount();
