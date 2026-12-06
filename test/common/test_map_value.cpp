@@ -26,15 +26,14 @@ static string MapEntriesError(duckdb::vector<Value> entries) {
 }
 
 TEST_CASE("Value::MAP over entries checks keys of the key type", "[value]") {
-	auto map = Value::MAP(IntegerKeyEntryType(), {MapEntry(Value::INTEGER(1), Value("a")),
-	                                              MapEntry(Value::INTEGER(2), Value("b"))});
+	auto map = Value::MAP(IntegerKeyEntryType(),
+	                      {MapEntry(Value::INTEGER(1), Value("a")), MapEntry(Value::INTEGER(2), Value("b"))});
 	REQUIRE(map.type() == LogicalType::MAP(LogicalType::INTEGER, LogicalType::VARCHAR));
 	REQUIRE(map.ToString() == "{1=a, 2=b}");
 
 	REQUIRE(MapEntriesError({MapEntry(Value::INTEGER(1), Value("a")), MapEntry(Value::INTEGER(1), Value("b"))}) ==
 	        "Invalid Input: Map keys must be unique.");
-	REQUIRE(MapEntriesError({MapEntry(Value::INTEGER(1), Value("a")),
-	                         MapEntry(Value(LogicalType::INTEGER), Value("b")),
+	REQUIRE(MapEntriesError({MapEntry(Value::INTEGER(1), Value("a")), MapEntry(Value(LogicalType::INTEGER), Value("b")),
 	                         MapEntry(Value::INTEGER(1), Value("c"))}) == "Invalid Input: Map keys can not be NULL.");
 }
 
@@ -44,7 +43,8 @@ TEST_CASE("Value::MAP over entries casts keys of another type", "[value]") {
 	REQUIRE(map.ToString() == "{1=a, 2=b}");
 
 	// keys of the key type and keys to cast in one list
-	map = Value::MAP(IntegerKeyEntryType(), {MapEntry(Value::INTEGER(1), Value("a")), MapEntry(Value("2"), Value("b"))});
+	map =
+	    Value::MAP(IntegerKeyEntryType(), {MapEntry(Value::INTEGER(1), Value("a")), MapEntry(Value("2"), Value("b"))});
 	REQUIRE(map.ToString() == "{1=a, 2=b}");
 
 	// distinct keys that are equal after the cast
@@ -54,7 +54,7 @@ TEST_CASE("Value::MAP over entries casts keys of another type", "[value]") {
 	        "Invalid Input: Map keys must be unique.");
 
 	// a key that fails to cast
-	REQUIRE(StringUtil::StartsWith(MapEntriesError({MapEntry(Value("abc"), Value("a"))}), "Conversion Error: "));
+	REQUIRE(StringUtil::Contains(MapEntriesError({MapEntry(Value("abc"), Value("a"))}), "Could not convert string"));
 
 	// a NULL or duplicate key is reported before a key that fails to cast, wherever it is in the list
 	REQUIRE(MapEntriesError({MapEntry(Value("abc"), Value("a")), MapEntry(Value(LogicalType::VARCHAR), Value("b"))}) ==
