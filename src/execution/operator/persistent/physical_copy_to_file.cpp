@@ -1495,6 +1495,9 @@ public:
 	SinkCombineResultType FinishSink(ExecutionContext &execution_context, PartitionedCopyLocalState &lstate,
 	                                 InterruptState &interrupt_state);
 	void Finalize(Pipeline &pipeline, Event &event, InterruptState &interrupt_state);
+	//! Works on the last flush and on the delayed partitions until nothing is left of them.
+	//! Returns false if the task was blocked: other threads hold the work that is left.
+	bool FinishFlush(ExecutionContext &execution_context, InterruptState &interrupt_state);
 	void Flush(ExecutionContext &execution_context, InterruptState &interrupt_state);
 	void NotifyFlushProgress();
 
@@ -1580,7 +1583,7 @@ public:
 
 	//! Whether a flushing state currently exists
 	atomic<bool> flushing;
-	//! Progress used to register blocked producers without missing a wakeup
+	//! Progress used to register blocked producers and finalize tasks without missing a wakeup
 	idx_t flush_progress DUCKDB_GUARDED_BY(lock) = 0;
 	//! How many threads are active
 	atomic<idx_t> locals;
@@ -3802,8 +3805,8 @@ void PartitionedCopy::NotifyFlushProgress() {
 		to_wake = TakeBlockedTasks();
 	}
 	// Waking outside the lock is safe: parking re-checks flush_progress under the lock
-	for (auto &blocked_sink : to_wake) {
-		blocked_sink.Callback();
+	for (auto &blocked_task : to_wake) {
+		blocked_task.Callback();
 	}
 }
 
@@ -3949,15 +3952,8 @@ public:
 		ExecutionContext execution_context(event->GetClientContext(), *thread_context,
 		                                   event->Cast<BasePipelineEvent>().pipeline);
 		InterruptState interrupt_state(shared_from_this());
-		while (partitioned_copy.flushing.load(std::memory_order_relaxed) || partitioned_copy.HasDelayedPartitions()) {
-			event->GetClientContext().FastInterruptCheck();
-			if (partitioned_copy.flushing.load(std::memory_order_relaxed)) {
-				partitioned_copy.Flush(execution_context, interrupt_state);
-			} else {
-				if (!partitioned_copy.DrainDelayedPartitions(execution_context, interrupt_state)) {
-					TaskScheduler::YieldThread();
-				}
-			}
+		if (!partitioned_copy.FinishFlush(execution_context, interrupt_state)) {
+			return TaskExecutionResult::TASK_BLOCKED;
 		}
 		event->FinishTask();
 		return TaskExecutionResult::TASK_FINISHED;
@@ -4051,6 +4047,33 @@ void PartitionedCopy::Finalize(Pipeline &pipeline, Event &event, InterruptState 
 	}
 }
 
+bool PartitionedCopy::FinishFlush(ExecutionContext &execution_context, InterruptState &interrupt_state) {
+	while (true) {
+		idx_t observed_progress;
+		bool flush_active;
+		{
+			annotated_lock_guard<annotated_mutex> guard(lock);
+			flush_active = flushing;
+			if (!flush_active && !HasDelayedPartitions()) {
+				return true;
+			}
+			observed_progress = flush_progress;
+		}
+		// The delayed partitions keep collecting rows while a flush is active
+		if (!flush_active && DrainDelayedPartitions(execution_context, interrupt_state)) {
+			continue;
+		}
+		// Work on the active flush. Block if other threads hold what is left of it: flush tasks that are running,
+		// or delayed partitions that are being written
+		auto can_finish = [&]() DUCKDB_REQUIRES(lock) {
+			return !flushing && !HasDelayedPartitions();
+		};
+		if (TryBlockOnFlush(execution_context, interrupt_state, observed_progress, can_finish)) {
+			return false;
+		}
+	}
+}
+
 void PartitionedCopy::Flush(ExecutionContext &execution_context, InterruptState &interrupt_state) {
 	shared_ptr<PartitionedCopyState> flushing_state_copy;
 	{
@@ -4137,6 +4160,8 @@ bool PartitionedCopy::DrainDelayedPartitions(ExecutionContext &execution_context
 	while (auto partition = TakeNextDelayedPartition()) {
 		drained = true;
 		FlushPartitionCollection(execution_context, interrupt_state, std::move(*partition));
+		// A finalize task that found every partition taken waits for one of them to be written
+		NotifyFlushProgress();
 	}
 	return drained;
 }
