@@ -4,9 +4,12 @@
 #include "duckdb/planner/sql_export_helpers.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
+#include "duckdb/function/aggregate/distributive_functions.hpp"
 #include "duckdb/function/function_binder.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/parsed_data/create_aggregate_function_info.hpp"
 #include "duckdb/planner/bound_expression_sql_exporter.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -129,6 +132,101 @@ TEST_CASE("Aggregate SQL clauses retain logical result annotations",
 		}
 	}
 	connection.Rollback();
+}
+
+// The exporter writes the constants an aggregate records in its state layout. The record is keyed by argument index
+// and comes from the aggregate, and it is read only of an aggregate with a bind callback, since no other consumes an
+// argument. No aggregate in the tree records an index it has no argument for or records a constant without a bind
+// callback, and SQL cannot register an aggregate with a state layout, so both cases need a registration.
+static AggregateStateLayout RecordedCountLayout(AggregateLayoutInput &input) {
+	AggregateStateInput state_input(input.function, input.bind_data.get());
+	AggregateStateLayout layout(LogicalType::BIGINT, AlignValue(input.function.GetStateSizeCallback()(state_input)));
+	layout.constant_parameters.emplace(0, Value::BIGINT(7));
+	return layout;
+}
+
+static unique_ptr<FunctionData> BindRecordedCount(BindAggregateFunctionInput &) {
+	return nullptr;
+}
+
+TEST_CASE("SQL export skips a recorded aggregate constant that the call has no argument for",
+          "[sql_export][bound_expression_sql_export][extension]") {
+	DuckDB db(nullptr);
+	Connection connection(db);
+	ExtensionLoader loader(*db.instance, "sql_export_recorded_constant");
+	auto function = CountStarFun::GetFunction();
+	function.SetName(Identifier("recorded_count"));
+	function.SetBindCallback(BindRecordedCount);
+	function.SetStructStateExport(RecordedCountLayout);
+	loader.RegisterFunction(CreateAggregateFunctionInfo(std::move(function)));
+	for (const string sql :
+	     {"SELECT recorded_count() FROM range(3)",
+	      "SELECT recorded_count() OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM range(3)"}) {
+		CAPTURE(sql);
+		auto text = connection.Query("EXPLAIN (SQL) " + sql);
+		REQUIRE_NO_FAIL(*text);
+		REQUIRE(text->Collection().GetValue(1, 0).ToString().find("recorded_count()") != string::npos);
+		REQUIRE_NO_FAIL(connection.Query("SET debug_verify_statement='explain_sql_strict'"));
+		auto result = connection.Query(sql);
+		REQUIRE_NO_FAIL(*result);
+		REQUIRE(result->Collection().GetValue(0, 0) == Value::BIGINT(3));
+		REQUIRE_NO_FAIL(connection.Query("RESET debug_verify_statement"));
+	}
+}
+
+TEST_CASE("SQL export writes the argument of the plan for an aggregate without a bind callback",
+          "[sql_export][bound_expression_sql_export][extension]") {
+	DuckDB db(nullptr);
+	Connection connection(db);
+	ExtensionLoader loader(*db.instance, "sql_export_recorded_constant");
+	// the layout records a constant for the argument, which no bind callback consumed: the call keeps its argument
+	auto function = CountStarFun::GetFunction();
+	function.SetName(Identifier("recorded_count"));
+	function.GetSignature().AddParameter(LogicalType::BIGINT);
+	function.SetStructStateExport(RecordedCountLayout);
+	loader.RegisterFunction(CreateAggregateFunctionInfo(std::move(function)));
+	for (const string sql :
+	     {"SELECT recorded_count(i) FROM range(3) t(i)", "SELECT recorded_count(i) OVER (ROWS BETWEEN UNBOUNDED "
+	                                                     "PRECEDING AND UNBOUNDED FOLLOWING) FROM range(3) t(i)"}) {
+		CAPTURE(sql);
+		auto text = connection.Query("EXPLAIN (SQL) " + sql);
+		REQUIRE_NO_FAIL(*text);
+		auto exported = text->Collection().GetValue(1, 0).ToString();
+		REQUIRE(exported.find("recorded_count(") != string::npos);
+		REQUIRE(exported.find("CAST(7 AS BIGINT)") == string::npos);
+	}
+}
+
+// An ordered aggregate that exports its state buffers its arguments, so there the recorded constant is written only
+// where it is buffered as the argument of the plan is. No aggregate in the tree records a constant that is not
+// distinct from the buffered one and still another value, as 0.0 is for -0.0, so the case needs a registration.
+static AggregateStateLayout RecordedZeroLayout(AggregateLayoutInput &input) {
+	auto layout = RecordedCountLayout(input);
+	layout.constant_parameters[0] = Value::DOUBLE(0.0);
+	return layout;
+}
+
+TEST_CASE("SQL export writes the buffered argument of an ordered aggregate state where the recorded constant differs",
+          "[sql_export][bound_expression_sql_export][extension]") {
+	DuckDB db(nullptr);
+	Connection connection(db);
+	ExtensionLoader loader(*db.instance, "sql_export_recorded_constant");
+	auto function = CountStarFun::GetFunction();
+	function.SetName(Identifier("recorded_count"));
+	function.GetSignature().AddParameter(LogicalType::DOUBLE);
+	function.SetBindCallback(BindRecordedCount);
+	function.SetStructStateExport(RecordedZeroLayout);
+	loader.RegisterFunction(CreateAggregateFunctionInfo(std::move(function)));
+	auto text = connection.Query(
+	    "EXPLAIN (SQL) SELECT recorded_count('-0.0'::DOUBLE ORDER BY i) EXPORT_STATE FROM range(3) t(i)");
+	REQUIRE_NO_FAIL(*text);
+	REQUIRE(text->Collection().GetValue(1, 0).ToString().find("main.recorded_count(CAST('-0.0' AS DOUBLE)") !=
+	        string::npos);
+	// Protection: the call that does not export its state holds the recorded constant
+	text = connection.Query("EXPLAIN (SQL) SELECT recorded_count('-0.0'::DOUBLE ORDER BY i) FROM range(3) t(i)");
+	REQUIRE_NO_FAIL(*text);
+	REQUIRE(text->Collection().GetValue(1, 0).ToString().find("main.recorded_count(CAST(0.0 AS DOUBLE)") !=
+	        string::npos);
 }
 
 } // namespace bound_expression_sql_export_test

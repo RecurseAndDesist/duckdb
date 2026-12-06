@@ -1,0 +1,413 @@
+# name: test/sql/sql_export/aggregate_bind_constants.test
+# description: The SQL text of an aggregate call holds the constants the aggregate was bound with, under their types
+# group: [sql_export]
+
+statement ok
+CREATE TABLE numbers AS SELECT i, i % 5 AS g FROM range(40) t(i);
+
+statement ok
+CREATE TABLE kept AS SELECT * FROM (VALUES
+	(0, true), (0, true), (10, true), (20, true), (30, true), (NULL, true), (-1000, false)
+) t(v, keep);
+
+statement ok
+CREATE TABLE halves AS SELECT * FROM (VALUES (0::DOUBLE), (1::DOUBLE)) t(x);
+
+statement ok
+CREATE TABLE words AS SELECT * FROM (VALUES (0, 'A0'), (1, 'B1'), (2, 'C2')) t(i, s);
+
+# a discrete quantile is exact for a DECIMAL fraction and rounds a DOUBLE one: two aggregates with two results
+query I
+SELECT quantile_disc(i, 0.5000000000000001) FROM numbers WHERE g = 0;
+----
+20
+
+query I
+SELECT quantile_disc(i, 0.5000000000000001::DOUBLE) FROM numbers WHERE g = 0;
+----
+15
+
+# the argument of the bound call is the fraction after its cast to the DOUBLE of the signature. The text holds the
+# fraction the quantile was bound with
+query TT
+EXPLAIN (SQL) SELECT quantile_disc(i, 0.5000000000000001) FROM numbers WHERE g = 0;
+----
+sql	<REGEX>:(?s).*quantile_disc[(]\s*r0[.]column0,\s*CAST[(]0[.]5000000000000001 AS DECIMAL[(]17, 16[)][)][)].*
+
+query TT
+EXPLAIN (SQL) SELECT quantile_disc(i, 0.5000000000000001::DOUBLE) FROM numbers WHERE g = 0;
+----
+sql	<REGEX>:(?s).*quantile_disc[(]\s*r0[.]column0,\s*CAST[(]0[.]5000000000000001 AS DOUBLE[)][)].*
+
+query TT
+EXPLAIN (SQL) SELECT quantile_disc(i, [0.25, 0.5000000000000001]) FROM numbers;
+----
+sql	<REGEX>:(?s).*quantile_disc[(]\s*r0[.]column0,\s*CAST[(].*list_value[(]0[.]2500000000000000, 0[.]5000000000000001[)] AS DECIMAL[(]17, 16[)] \[\][)][)].*
+
+# a descending quantile is bound with the negated fraction and without its ORDER BY
+query TT
+EXPLAIN (SQL) SELECT quantile_disc(i, 0.25 ORDER BY i DESC) FROM numbers;
+----
+sql	<REGEX>:(?s).*quantile_disc[(]\s*r0[.]column0,\s*CAST[(]- 0[.]25 AS DECIMAL[(]3, 2[)][)][)].*
+
+# an aggregate in a window
+query TT
+EXPLAIN (SQL) SELECT quantile_disc(i, 0.5000000000000001) OVER (ORDER BY i ROWS BETWEEN 3 PRECEDING AND 4 FOLLOWING) FROM numbers;
+----
+sql	<REGEX>:(?s).*quantile_disc[(]\s*r0[.]column0,\s*CAST[(]0[.]5000000000000001 AS DECIMAL[(]17, 16[)][)][)] OVER.*
+
+# the fraction keeps the type it was bound with, also where that is no type of the literal
+query TT
+EXPLAIN (SQL) SELECT quantile_disc(i, 0.5000000000000001::DECIMAL(38,16)) FROM numbers WHERE g = 0;
+----
+sql	<REGEX>:(?s).*quantile_disc[(]\s*r0[.]column0,\s*CAST[(]0[.]5000000000000001 AS DECIMAL[(]38, 16[)][)][)].*
+
+# a list that repeats a fraction, with the cast of the fraction left unfolded in the plan: the repeated entry is a
+# column of a projection below the aggregate, so the list that stays in the expression is no constant. The text holds
+# the list the quantile was bound with
+statement ok
+SET disabled_optimizers = 'expression_rewriter';
+
+query TT
+EXPLAIN (SQL) SELECT quantile_disc(i, [0.5000000000000001, 0.25, 0.75, 0.25]) FROM numbers WHERE g = 0;
+----
+sql	<REGEX>:(?s).*quantile_disc[(]\s*r[0-9]+[.]c0,\s*CAST[(].*list_value[(]0[.]5000000000000001, 0[.]2500000000000000, 0[.]7500000000000000, 0[.]2500000000000000[)] AS DECIMAL[(]17, 16[)] \[\][)][)].*
+
+statement ok
+RESET disabled_optimizers;
+
+# Protection: a constant that the aggregate is bound with under the type of the signature is written as before
+query TT
+EXPLAIN (SQL) SELECT approx_quantile(i, 0.25), string_agg(i::VARCHAR, ','), lttb(i, i::DOUBLE, 3) FROM numbers;
+----
+sql	<REGEX>:(?s).*approx_quantile[(]r[0-9]+[.]c0, CAST[(]0[.]25 AS FLOAT[)][)].*CAST[(]',' AS VARCHAR[)].*lttb[(]r[0-9]+[.]c[0-9], r[0-9]+[.]c[0-9], CAST[(]3 AS BIGINT[)][)].*
+
+# approx_quantile is bound with the fraction converted to a DOUBLE and then to a FLOAT. For a fraction just above
+# the middle of two FLOAT values that is the lower one, where the cast of the argument to FLOAT is the upper one
+query TT
+EXPLAIN (SQL) SELECT approx_quantile(x, 0.5000000298023223876953125001) FROM halves;
+----
+sql	<REGEX>:(?s).*approx_quantile[(]\s*r0[.]column0,\s*CAST[(]0[.]5 AS FLOAT[)][)].*
+
+# string_agg records its separator as a plain string. A NULL separator is ',', where the bind replaced the data
+# argument by NULL, and a collated separator is written without its collation
+query TT
+EXPLAIN (SQL) SELECT string_agg(s, NULL) FROM words;
+----
+sql	<REGEX>:(?s).*string_agg[(]\s*CAST[(]NULL AS VARCHAR[)],\s*CAST[(]',' AS VARCHAR[)][)].*
+
+query TT
+EXPLAIN (SQL) SELECT string_agg(s, ',' COLLATE nocase ORDER BY i) FROM words;
+----
+sql	<REGEX>:(?s).*string_agg[(]r0[.]column1, CAST[(]',' AS VARCHAR[)]\s*ORDER BY.*
+
+# An ordered aggregate buffers every argument, and its exported state is that buffer. There the text holds the
+# recorded constant only where its cast to the type of the argument is the value the plan buffers. The DECIMAL
+# fraction of a quantile is
+query TT
+EXPLAIN (SQL) SELECT quantile(i, 0.5000000000000001 ORDER BY i) EXPORT_STATE FROM numbers;
+----
+sql	<REGEX>:(?s).*quantile[(]r0[.]column0, CAST[(]0[.]5000000000000001 AS DECIMAL[(]17, 16[)][)]\s*ORDER BY.*EXPORT_STATE.*
+
+# the ',' that string_agg records for a NULL separator and the FLOAT that approx_quantile records for a fraction
+# between two FLOAT values are not
+query TT
+EXPLAIN (SQL) SELECT string_agg(s, NULL ORDER BY i) EXPORT_STATE FROM words;
+----
+sql	<REGEX>:(?s).*string_agg[(]CAST[(]NULL AS VARCHAR[)], CAST[(]NULL AS VARCHAR[)]\s*ORDER BY.*EXPORT_STATE.*
+
+query TT
+EXPLAIN (SQL) SELECT approx_quantile(x, 0.5000000298023223876953125001 ORDER BY x) EXPORT_STATE FROM halves;
+----
+sql	<REGEX>:(?s).*approx_quantile[(]r0[.]column0, CAST[(]0[.]50000006 AS FLOAT[)]\s*ORDER BY.*EXPORT_STATE.*
+
+# Protection: the ordered call that does not export its state and the exported state of a call without ORDER BY
+# hold the recorded constant
+query TT
+EXPLAIN (SQL) SELECT approx_quantile(x, 0.5000000298023223876953125001 ORDER BY x) FROM halves;
+----
+sql	<REGEX>:(?s).*approx_quantile[(]r0[.]column0, CAST[(]0[.]5 AS FLOAT[)]\s*ORDER BY.*
+
+query TT
+EXPLAIN (SQL) SELECT approx_quantile(x, 0.5000000298023223876953125001) EXPORT_STATE FROM halves;
+----
+sql	<REGEX>:(?s).*approx_quantile[(]\s*r0[.]column0,\s*CAST[(]0[.]5 AS FLOAT[)][)] EXPORT_STATE.*
+
+# Protection: an argument that is no constant of the binding is written from the plan
+query TT
+EXPLAIN (SQL) SELECT arg_max(i, g), sum(i) FROM numbers;
+----
+sql	<REGEX>:(?s).*arg_max[(]r0[.]column0, r0[.]column1[)].*sum[(]r0[.]column0[)].*
+
+# Protection: a window function that is no aggregate and an aggregate without a state layout have no such record
+query TT
+EXPLAIN (SQL) SELECT row_number() OVER (ORDER BY i) FROM numbers;
+----
+sql	<REGEX>:(?s).*row_number[(][)] OVER.*
+
+query TT
+EXPLAIN (SQL) SELECT mode(g) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM numbers;
+----
+sql	<REGEX>:(?s).*"mode"[(]r0[.]column1[)] OVER.*
+
+# the statement answers through its text as it does natively
+foreach mode explain_sql explain_sql_strict
+
+statement ok
+SET debug_verify_statement = '{mode}';
+
+query I
+SELECT quantile_disc(i, 0.5000000000000001) FROM numbers WHERE g = 0;
+----
+20
+
+query I
+SELECT quantile_disc(i, 0.5000000000000001::DOUBLE) FROM numbers WHERE g = 0;
+----
+15
+
+query T
+SELECT quantile_disc(i, [0.25, 0.5000000000000001]) FROM numbers WHERE g = 0;
+----
+[5, 20]
+
+query T
+SELECT quantile_disc(i, [0.25, 0.5000000000000001]::DOUBLE[]) FROM numbers WHERE g = 0;
+----
+[5, 15]
+
+query RII
+SELECT quantile_cont(i, 0.5000000000000001), quantile_disc(i, 0.5000000000000001 ORDER BY i DESC),
+       quantile_disc(i, -0.5000000000000001)
+FROM numbers WHERE g = 0;
+----
+17.500000000000004	15	15
+
+query II
+SELECT g, quantile_disc(i, 0.5000000000000001) FROM numbers GROUP BY g ORDER BY g;
+----
+0	20
+1	21
+2	22
+3	23
+4	24
+
+# DISTINCT and FILTER stay with the call
+query I
+SELECT quantile_disc(DISTINCT v, 0.5000000000000001) FILTER (WHERE keep) FROM kept;
+----
+20
+
+# Protection: without DISTINCT or without FILTER the quantile is 10
+query II
+SELECT quantile_disc(v, 0.5000000000000001) FILTER (WHERE keep), quantile_disc(DISTINCT v, 0.5000000000000001)
+FROM kept;
+----
+10	10
+
+# every grouping set holds the call
+query II
+SELECT g, quantile_disc(i, 0.5000000000000001) FROM numbers GROUP BY GROUPING SETS ((g), ()) ORDER BY g NULLS LAST;
+----
+0	20
+1	21
+2	22
+3	23
+4	24
+NULL	20
+
+query I
+SELECT DISTINCT quantile_disc(i, 0.5000000000000001) OVER (PARTITION BY g) FROM numbers WHERE g = 0;
+----
+20
+
+query II
+SELECT i, quantile_disc(i, 0.5000000000000001) OVER (ORDER BY i ROWS BETWEEN 3 PRECEDING AND 4 FOLLOWING)
+FROM numbers WHERE g = 0 ORDER BY i;
+----
+0	10
+5	15
+10	15
+15	20
+20	20
+25	25
+30	25
+35	30
+
+query I
+SELECT finalize(quantile_disc(i, 0.5000000000000001) EXPORT_STATE) FROM numbers WHERE g = 0;
+----
+20
+
+query I
+SELECT finalize(st) FROM (SELECT quantile_disc(i, 0.5000000000000001) EXPORT_STATE AS st FROM numbers WHERE g = 0);
+----
+20
+
+# a constant argument of an aggregate that exports its state: the state layout is that of the aggregate itself, also
+# where the exported state is the list of the rows of an ordered aggregate
+query TIII
+SELECT finalize(string_agg(i::VARCHAR, ',' ORDER BY i DESC) EXPORT_STATE), finalize(first(42) EXPORT_STATE),
+       finalize(max(7) EXPORT_STATE), finalize(arg_max(i, 1) EXPORT_STATE)
+FROM numbers WHERE g = 0;
+----
+35,30,25,20,15,10,5,0	42	7	0
+
+query II
+SELECT finalize(first(42 ORDER BY i DESC) EXPORT_STATE), finalize(last(i + 0 * 42 ORDER BY g, i) EXPORT_STATE)
+FROM numbers WHERE g < 2;
+----
+42	36
+
+query IIII
+SELECT quantile_disc(i, 0.25 + 0.25), quantile_disc(i, 1), quantile_disc(i, 0.5::FLOAT),
+       quantile_disc(i, 0.5000000000000001::DECIMAL(38,16))
+FROM numbers WHERE g = 0;
+----
+15	35	15	20
+
+query ITTRR
+SELECT approx_quantile(i, 0.25), string_agg(i::VARCHAR, ',' ORDER BY i DESC), lttb(i, i::DOUBLE, 3), median(i), mad(i)
+FROM numbers WHERE g = 0;
+----
+8	35,30,25,20,15,10,5,0	[{'x': 0.0, 'y': 0.0}, {'x': 5.0, 'y': 5.0}, {'x': 35.0, 'y': 35.0}]	17.5	10.0
+
+# a fraction of approx_quantile between two FLOAT values
+query RT
+SELECT approx_quantile(x, 0.5000000298023223876953125001), approx_quantile(x, [0.5000000298023223876953125001, 0.25])
+FROM halves;
+----
+0.5	[0.5, 0.0]
+
+# Protection: a NULL separator and a collated separator return what they return natively
+query TI
+SELECT string_agg(s, NULL), count(*) FROM words;
+----
+NULL	3
+
+query TT
+SELECT string_agg(s, ',' COLLATE nocase ORDER BY i), string_agg(s, ',' COLLATE nocase ORDER BY i) = 'a0,b1,c2'
+FROM words;
+----
+A0,B1,C2	false
+
+# the exported state of an ordered aggregate holds its arguments as the plan buffers them: the NULL separator and
+# the FLOAT next to the fraction of approx_quantile
+query T
+SELECT (string_agg(s, NULL ORDER BY i) EXPORT_STATE)::VARCHAR FROM words;
+----
+[{'v0': NULL, 'v1': NULL, 'v2': 0}, {'v0': NULL, 'v1': NULL, 'v2': 1}, {'v0': NULL, 'v1': NULL, 'v2': 2}]
+
+query ITT
+SELECT i % 2, (group_concat(s, NULL ORDER BY i) EXPORT_STATE)::VARCHAR, (listagg(s, NULL ORDER BY i DESC) EXPORT_STATE)::VARCHAR
+FROM words GROUP BY ALL ORDER BY ALL;
+----
+0	[{'v0': NULL, 'v1': NULL, 'v2': 0}, {'v0': NULL, 'v1': NULL, 'v2': 2}]	[{'v0': NULL, 'v1': NULL, 'v2': 0}, {'v0': NULL, 'v1': NULL, 'v2': 2}]
+1	[{'v0': NULL, 'v1': NULL, 'v2': 1}]	[{'v0': NULL, 'v1': NULL, 'v2': 1}]
+
+query T
+SELECT (approx_quantile(x, 0.5000000298023223876953125001 ORDER BY x) EXPORT_STATE)::VARCHAR FROM halves;
+----
+[{'v0': 0.0, 'v1': 0.50000006}, {'v0': 1.0, 'v1': 0.50000006}]
+
+# a quantile that keeps its ORDER BY is bound with the DECIMAL fraction as well, and buffers the DOUBLE
+query T
+SELECT (quantile(i, 0.5000000000000001 ORDER BY i) EXPORT_STATE)::VARCHAR FROM numbers WHERE g = 0 AND i < 15;
+----
+[{'v0': 0, 'v1': 0.5000000000000001}, {'v0': 5, 'v1': 0.5000000000000001}, {'v0': 10, 'v1': 0.5000000000000001}]
+
+query ITII
+SELECT finalize(quantile(i, 0.5000000000000001 ORDER BY i) EXPORT_STATE),
+       finalize(quantile_disc(i, [0.25, 0.5000000000000001] ORDER BY i, g) EXPORT_STATE),
+       quantile(i, 0.5000000000000001 ORDER BY i), quantile_disc(i, 0.5000000000000001 ORDER BY i, g)
+FROM numbers WHERE g = 0;
+----
+20	[5, 20]	20	20
+
+# the fraction of approx_quantile in an ordered call and in the exported state of a call without ORDER BY
+query RR
+SELECT approx_quantile(x, 0.5000000298023223876953125001 ORDER BY x),
+       finalize(approx_quantile(x, 0.5000000298023223876953125001) EXPORT_STATE)
+FROM halves;
+----
+0.5	0.5
+
+# with the cast of the fraction left unfolded in the plan
+statement ok
+SET disabled_optimizers = 'expression_rewriter';
+
+# the fraction that an ordered aggregate buffers is a constant of a projection below it
+query TIR
+SELECT (quantile(i, 0.5000000000000001 ORDER BY i) EXPORT_STATE)::VARCHAR,
+       finalize(quantile(i, 0.5000000000000001 ORDER BY i) EXPORT_STATE), max(0.5000000000000001::DOUBLE)
+FROM words;
+----
+[{'v0': 0, 'v1': 0.5000000000000001}, {'v0': 1, 'v1': 0.5000000000000001}, {'v0': 2, 'v1': 0.5000000000000001}]	1	0.5000000000000001
+
+query IR
+SELECT quantile_disc(i, 0.5000000000000001), max(0.5000000000000001::DOUBLE) FROM numbers WHERE g = 0;
+----
+20	0.5000000000000001
+
+query TI
+SELECT quantile_disc(i, [0.25, 0.5000000000000001]), quantile_disc(i, 0.5000000000000001 ORDER BY i DESC)
+FROM numbers WHERE g = 0;
+----
+[5, 20]	15
+
+# a list that repeats a fraction is no constant of the plan
+query T
+SELECT quantile_disc(i, [0.5000000000000001, 0.25, 0.75, 0.25]) FROM numbers WHERE g = 0;
+----
+[20, 5, 25, 5]
+
+query T
+SELECT quantile_cont(i, [0.5000000000000001, 0.25, 0.25]) FROM numbers WHERE g = 0;
+----
+[17.500000000000004, 8.75, 8.75]
+
+query T
+SELECT DISTINCT quantile_disc(i, [0.5000000000000001, 0.25, 0.75, 0.25]) OVER () FROM numbers WHERE g = 0;
+----
+[20, 5, 25, 5]
+
+query T
+SELECT finalize(quantile_disc(i, [0.5000000000000001, 0.25, 0.75, 0.25]) EXPORT_STATE) FROM numbers WHERE g = 0;
+----
+[20, 5, 25, 5]
+
+# the other aggregates that record a constant, where a part of it is shared with another aggregate
+query TR
+SELECT approx_quantile(i, [0.25::FLOAT, 0.5, 0.25::FLOAT]), max(0.25::FLOAT) FROM numbers WHERE g = 0;
+----
+[8, 18, 8]	0.25
+
+query TT
+SELECT list_sort(string_split(string_agg(i::VARCHAR, concat('|', 1::VARCHAR)), '|1')), max(1::VARCHAR)
+FROM numbers WHERE g = 0;
+----
+[0, 10, 15, 20, 25, 30, 35, 5]	1
+
+statement ok
+RESET disabled_optimizers;
+
+# a window function that is no aggregate and an aggregate without a state layout
+query III
+SELECT i, row_number() OVER (ORDER BY i), mode(g) OVER (PARTITION BY g) FROM numbers WHERE i < 3 ORDER BY i;
+----
+0	1	0
+1	2	1
+2	3	2
+
+query II
+SELECT i, mode(g) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM numbers WHERE i < 4 ORDER BY i;
+----
+0	0
+1	0
+2	1
+3	2
+
+statement ok
+RESET debug_verify_statement;
+
+endloop

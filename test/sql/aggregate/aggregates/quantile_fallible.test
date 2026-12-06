@@ -34,8 +34,7 @@ SELECT median(i) FROM (VALUES (INTERVAL '2147483647 months'), (INTERVAL '2147483
 ----
 Could not convert Month to Microseconds
 
-# the raising high-scale DECIMAL quantile parameter fixtures live in
-# quantile_fallible_decimal_param.test, which is excluded from the explain_sql verification config
+# the raising high-scale DECIMAL quantile parameter fixtures live in quantile_fallible_decimal_param.test
 
 query I
 SELECT quantile_disc(v, 0.5::DECIMAL(2,1)) FROM (VALUES (1), (2)) t(v);
