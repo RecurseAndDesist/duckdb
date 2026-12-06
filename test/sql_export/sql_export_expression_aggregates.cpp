@@ -229,4 +229,70 @@ TEST_CASE("SQL export writes the buffered argument of an ordered aggregate state
 	        string::npos);
 }
 
+// The plan asks an aggregate for its state layout only where it uses the layout, so an aggregate whose layout is not
+// implemented for a binding still runs. The exporter asks every aggregate that has a bind callback. No aggregate in
+// the tree has a layout callback that throws, so the case needs a registration.
+static AggregateStateLayout UnimplementedLayout(AggregateLayoutInput &) {
+	throw NotImplementedException("layout_limited_count has no state layout");
+}
+
+static AggregateStateLayout FailingLayout(AggregateLayoutInput &) {
+	throw InvalidInputException("layout_failing_count cannot build its state layout");
+}
+
+TEST_CASE("SQL export fails for an aggregate whose state layout is not implemented",
+          "[sql_export][bound_expression_sql_export][extension]") {
+	DuckDB db(nullptr);
+	Connection connection(db);
+	ExtensionLoader loader(*db.instance, "sql_export_unimplemented_layout");
+	auto function = CountStarFun::GetFunction();
+	function.SetName(Identifier("layout_limited_count"));
+	function.SetBindCallback(BindRecordedCount);
+	function.SetStructStateExport(UnimplementedLayout);
+	loader.RegisterFunction(CreateAggregateFunctionInfo(std::move(function)));
+	// a frame of one row is computed without the state layout
+	const vector<pair<string, int64_t>> statements {
+	    {"SELECT layout_limited_count() FROM range(3)", 3},
+	    {"SELECT layout_limited_count() OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM range(3) t(i)",
+	     1}};
+	for (auto &statement : statements) {
+		auto &sql = statement.first;
+		CAPTURE(sql);
+		auto native = connection.Query(sql);
+		REQUIRE_NO_FAIL(*native);
+		REQUIRE(native->Collection().GetValue(0, 0) == Value::BIGINT(statement.second));
+		// a statement that cannot be exported runs natively under explain_sql and fails under explain_sql_strict
+		REQUIRE_NO_FAIL(connection.Query("SET debug_verify_statement='explain_sql'"));
+		auto fallback = connection.Query(sql);
+		REQUIRE_NO_FAIL(*fallback);
+		REQUIRE(fallback->Collection().GetValue(0, 0) == Value::BIGINT(statement.second));
+		REQUIRE_NO_FAIL(connection.Query("SET debug_verify_statement='explain_sql_strict'"));
+		REQUIRE_FAIL(connection.Query(sql));
+		REQUIRE_NO_FAIL(connection.Query("RESET debug_verify_statement"));
+		// the export fails as unsupported, with the reason of the aggregate
+		auto text = connection.Query("EXPLAIN (SQL) " + sql);
+		REQUIRE(text->HasError());
+		REQUIRE(text->GetErrorObject().Type() == ExceptionType::NOT_IMPLEMENTED);
+		REQUIRE(
+		    text->GetError().find("EXPLAIN (SQL) cannot render this query: layout_limited_count has no state layout") !=
+		    string::npos);
+	}
+	// any other exception of the callback is no unsupported feature of the export: it is raised, also under
+	// explain_sql, which does not run the statement natively then
+	auto failing = CountStarFun::GetFunction();
+	failing.SetName(Identifier("layout_failing_count"));
+	failing.SetBindCallback(BindRecordedCount);
+	failing.SetStructStateExport(FailingLayout);
+	loader.RegisterFunction(CreateAggregateFunctionInfo(std::move(failing)));
+	const string failing_sql = "SELECT layout_failing_count() FROM range(3)";
+	REQUIRE_NO_FAIL(connection.Query(failing_sql));
+	for (const string prefix : {"EXPLAIN (SQL) ", "SET debug_verify_statement='explain_sql'; "}) {
+		CAPTURE(prefix);
+		auto raised = connection.Query(prefix + failing_sql);
+		REQUIRE(raised->HasError());
+		REQUIRE(raised->GetErrorObject().Type() == ExceptionType::INVALID_INPUT);
+		REQUIRE(raised->GetError().find("layout_failing_count cannot build its state layout") != string::npos);
+	}
+}
+
 } // namespace bound_expression_sql_export_test

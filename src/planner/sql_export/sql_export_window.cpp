@@ -175,8 +175,9 @@ BoundExpressionSQLExportState::ExportWindowFunction(const BoundWindowExpression 
 	for (auto &order : expression.OrderBy()) {
 		source_children.emplace_back(frame.order ? frame.order : order.expression.get());
 	}
+	vector<LogicalPlanVerificationIssue> issues;
 	auto bind_constants = AggregateBindConstants(expression.AggregateFunction().get(), expression.BindInfo().get(),
-	                                             expression.GetChildren());
+	                                             expression.GetChildren(), path, issues);
 	for (idx_t i = 0; i < expression.GetChildren().size(); i++) {
 		auto &bind_constant = bind_constants[i];
 		source_children.emplace_back(bind_constant ? bind_constant.get() : expression.GetChildren()[i].get());
@@ -194,7 +195,6 @@ BoundExpressionSQLExportState::ExportWindowFunction(const BoundWindowExpression 
 		source_children.emplace_back(order.expression.get());
 	}
 	vector<unique_ptr<ParsedExpression>> children;
-	vector<LogicalPlanVerificationIssue> issues;
 	ExportChildren(source_children, path, children, issues);
 	if (!issues.empty()) {
 		return BoundExpressionSQLExportResult::Failure(std::move(issues));
