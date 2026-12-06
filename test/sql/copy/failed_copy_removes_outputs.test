@@ -1,0 +1,216 @@
+# name: test/sql/copy/failed_copy_removes_outputs.test
+# description: A COPY to a directory that fails removes the files it created when the execution ends
+# group: [copy]
+
+require parquet
+
+statement ok
+SET threads=1;
+
+# the source fails at its last row, after the COPY has finished more than ten files
+statement ok
+CREATE MACRO failing_source(bad_row) AS TABLE
+SELECT CAST(CASE WHEN i = bad_row THEN 'x' ELSE i::VARCHAR END AS INTEGER) AS v FROM range(2000000) t(i);
+
+statement error
+COPY (FROM failing_source(1999999)) TO '{TEST_DIR}/failed_copy' (FORMAT parquet, FILE_SIZE_BYTES '200kb');
+----
+Could not convert string 'x' to INT32
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/failed_copy/**');
+----
+0
+
+# a prepared statement keeps its plan: the files are removed when the execution fails, not when the plan goes.
+# The source is written out: behind a table macro the statement did not keep these files in the first place.
+statement ok
+PREPARE failing AS
+COPY (SELECT CAST(CASE WHEN i = 1999999 THEN 'x' ELSE i::VARCHAR END AS INTEGER) AS v FROM range(2000000) t(i))
+TO '{TEST_DIR}/failed_prepared' (FORMAT parquet, FILE_SIZE_BYTES '200kb');
+
+statement error
+EXECUTE failing;
+----
+Could not convert string 'x' to INT32
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/failed_prepared/**');
+----
+0
+
+statement error
+EXECUTE failing;
+----
+Could not convert string 'x' to INT32
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/failed_prepared/**');
+----
+0
+
+statement ok
+DEALLOCATE failing;
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/failed_prepared/**');
+----
+0
+
+# inside a transaction
+statement ok
+PREPARE failing AS
+COPY (SELECT CAST(CASE WHEN i = 1999999 THEN 'x' ELSE i::VARCHAR END AS INTEGER) AS v FROM range(2000000) t(i))
+TO '{TEST_DIR}/failed_transaction' (FORMAT parquet, FILE_SIZE_BYTES '200kb');
+
+statement ok
+BEGIN;
+
+statement error
+EXECUTE failing;
+----
+Could not convert string 'x' to INT32
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/failed_transaction/**');
+----
+0
+
+statement ok
+DEALLOCATE failing;
+
+# the files of an execution that succeeded stay when the statement runs again and fails
+statement ok
+PREPARE copying AS
+COPY (SELECT CAST(CASE WHEN i = $1 THEN 'x' ELSE i::VARCHAR END AS INTEGER) AS v FROM range(2000000) t(i))
+TO '{TEST_DIR}/prepared_twice'
+(FORMAT parquet, FILE_SIZE_BYTES '200kb', OVERWRITE_OR_IGNORE, FILENAME_PATTERN 'data_{uuid}');
+
+statement ok
+EXECUTE copying(-1);
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/prepared_twice/*.parquet');
+----
+2000000
+
+statement error
+EXECUTE copying(1999999);
+----
+Could not convert string 'x' to INT32
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/prepared_twice/*.parquet');
+----
+2000000
+
+statement ok
+DEALLOCATE copying;
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/prepared_twice/*.parquet');
+----
+2000000
+
+# files that were in the directory before are kept. An output under the name of one of them is written again and
+# stays, the other outputs are removed
+statement ok
+COPY (SELECT 42 AS v) TO '{TEST_DIR}/failed_existing' (FORMAT parquet, PER_THREAD_OUTPUT);
+
+query I
+SELECT file.replace('\', '/').split('/')[-1] FROM glob('{TEST_DIR}/failed_existing/**');
+----
+data_0.parquet
+
+statement error
+COPY (FROM failing_source(1999999)) TO '{TEST_DIR}/failed_existing'
+(FORMAT parquet, FILE_SIZE_BYTES '200kb', OVERWRITE_OR_IGNORE);
+----
+Could not convert string 'x' to INT32
+
+query I
+SELECT file.replace('\', '/').split('/')[-1] FROM glob('{TEST_DIR}/failed_existing/**');
+----
+data_0.parquet
+
+# under drawn names no output has the name of a file that was there
+statement ok
+COPY (SELECT 42 AS v) TO '{TEST_DIR}/failed_drawn' (FORMAT parquet, PER_THREAD_OUTPUT);
+
+statement error
+COPY (FROM failing_source(1999999)) TO '{TEST_DIR}/failed_drawn'
+(FORMAT parquet, FILE_SIZE_BYTES '200kb', OVERWRITE_OR_IGNORE, FILENAME_PATTERN 'data_{uuid}');
+----
+Could not convert string 'x' to INT32
+
+query I
+SELECT * FROM read_parquet('{TEST_DIR}/failed_drawn/*.parquet');
+----
+42
+
+# RETURN_FILES and RETURN_STATS: no file of the failed COPY is left
+statement error
+COPY (FROM failing_source(1999999)) TO '{TEST_DIR}/failed_return_files'
+(FORMAT csv, FILE_SIZE_BYTES '2mb', RETURN_FILES);
+----
+Could not convert string 'x' to INT32
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/failed_return_files/**');
+----
+0
+
+statement error
+COPY (FROM failing_source(1999999)) TO '{TEST_DIR}/failed_return_stats'
+(FORMAT parquet, FILE_SIZE_BYTES '200kb', RETURN_STATS);
+----
+Could not convert string 'x' to INT32
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/failed_return_stats/**');
+----
+0
+
+# a partitioned COPY
+statement error
+COPY (SELECT v, v % 3 AS p FROM failing_source(1999999))
+TO '{TEST_DIR}/failed_partitioned' (FORMAT parquet, PARTITION_BY (p), FILENAME_PATTERN 'data_{uuid}');
+----
+Could not convert string 'x' to INT32
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/failed_partitioned/**');
+----
+0
+
+# EXPORT DATABASE runs one COPY for every table. The table that fails leaves nothing, and the file that was in its
+# place is kept. The tables that were exported before it stay: their COPY had finished.
+statement ok
+CREATE TABLE first_table AS SELECT i FROM range(200000) t(i);
+
+statement ok
+CREATE TABLE second_table AS SELECT i FROM range(200000) t(i);
+
+statement ok
+COPY (SELECT 41 AS v) TO '{TEST_DIR}/failed_export' (FORMAT csv, PER_THREAD_OUTPUT);
+
+statement ok
+COPY (SELECT 42 AS v) TO '{TEST_DIR}/failed_export/second_table.csv' (FORMAT csv);
+
+statement error
+EXPORT DATABASE '{TEST_DIR}/failed_export' (FORMAT csv, FILE_SIZE_BYTES '100kb');
+----
+it exists and is a file, not a directory
+
+query I
+SELECT count(*) FROM read_csv('{TEST_DIR}/failed_export/first_table.csv/*.csv');
+----
+200000
+
+query I
+SELECT * FROM read_csv('{TEST_DIR}/failed_export/second_table.csv');
+----
+42

@@ -356,15 +356,34 @@ void Executor::CancelTasks() {
 	}
 #endif
 	// Now safe to destroy pipelines, events and states — no tasks reference them
-	lock_guard<mutex> elock(executor_lock);
-	for (auto &rec_cte_ref : recursive_ctes) {
-		auto &rec_cte = rec_cte_ref.get().Cast<PhysicalRecursiveCTE>();
-		rec_cte.recursive_meta_pipeline.reset();
+	vector<unique_ptr<GlobalSinkState>> unfinished_sink_states;
+	{
+		lock_guard<mutex> elock(executor_lock);
+		for (auto &rec_cte_ref : recursive_ctes) {
+			auto &rec_cte = rec_cte_ref.get().Cast<PhysicalRecursiveCTE>();
+			rec_cte.recursive_meta_pipeline.reset();
+		}
+		// The pipelines that are left belong to an execution that failed or was abandoned. Nothing reads their sink
+		// states again, and the plan of a prepared statement would keep them until it runs again or is destroyed,
+		// which can be after the transaction or the connection has ended. A sink that has to undo work that it did
+		// not finish, like a COPY removing the files it wrote, does so when its state is destroyed.
+		for (auto &pipeline : pipelines) {
+			auto sink = pipeline->GetSink();
+			if (!sink) {
+				continue;
+			}
+			lock_guard<mutex> guard(sink->lock);
+			if (sink->sink_state) {
+				unfinished_sink_states.push_back(std::move(sink->sink_state));
+			}
+		}
+		pipelines.clear();
+		root_pipelines.clear();
+		to_be_rescheduled_tasks.clear();
+		events.clear();
 	}
-	pipelines.clear();
-	root_pipelines.clear();
-	to_be_rescheduled_tasks.clear();
-	events.clear();
+	// destroyed outside the lock: a sink state can take its time
+	unfinished_sink_states.clear();
 }
 
 bool Executor::WorkOnTasks() {
