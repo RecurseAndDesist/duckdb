@@ -2,11 +2,12 @@
 # description: SQL export restores constant-required aggregate arguments shared with other aggregate inputs
 # group: [sql_export]
 
-# Protection: with the expression rewriter enabled, the fraction already exports as a constant.
+# Protection: with the expression rewriter enabled, the fraction already exports as a constant. It is the
+# constant the quantile was bound with, a DECIMAL, and not its cast to the DOUBLE of the signature.
 query TT
 EXPLAIN (SQL) SELECT quantile_disc(1, 0.5), max(0.5::DOUBLE);
 ----
-sql	<REGEX>:(?s).*quantile_disc[(]CAST[(]1 AS INTEGER[)], CAST[(]0.5 AS DOUBLE[)][)].*
+sql	<REGEX>:(?s).*quantile_disc[(]CAST[(]1 AS INTEGER[)], CAST[(]0.5 AS DECIMAL[(]2, 1[)][)][)].*
 
 statement ok
 SET disabled_optimizers='expression_rewriter';
@@ -17,7 +18,7 @@ SET disabled_optimizers='expression_rewriter';
 query TT
 EXPLAIN (SQL) SELECT quantile_disc(1, 0.5), max(0.5::DOUBLE);
 ----
-sql	<REGEX>:(?s).*quantile_disc[(]CAST[(]1 AS INTEGER[)], CAST[(]0.5 AS DOUBLE[)][)].*
+sql	<REGEX>:(?s).*quantile_disc[(]CAST[(]1 AS INTEGER[)], CAST[(]0.5 AS DECIMAL[(]2, 1[)][)][)].*
 
 query TT
 EXPLAIN (SQL) SELECT quantile_disc(1, 0.5), max(0.5::DOUBLE);

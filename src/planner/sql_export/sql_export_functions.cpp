@@ -8,6 +8,7 @@
 #include "duckdb/parser/expression/lambda_expression.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_lambda_expression.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
@@ -243,6 +244,43 @@ BoundExpressionSQLExportState::ExportScalarFunction(const BoundFunctionExpressio
 	return BoundExpressionSQLExportResult::Success(std::move(result));
 }
 
+vector<unique_ptr<Expression>>
+BoundExpressionSQLExportState::AggregateBindConstants(optional_ptr<const BoundAggregateFunction> function,
+                                                      optional_ptr<const FunctionData> bind_info,
+                                                      const vector<unique_ptr<Expression>> &arguments) {
+	// A bind callback sees the arguments before they are cast to the argument types of the function. An aggregate
+	// that consumes a constant argument there is bound with the constant under the constant's own type, and the
+	// argument that stays in the expression is its cast: quantile_disc(x, 0.5) is bound with a DECIMAL fraction and
+	// keeps a DOUBLE argument. A call written from that argument binds another aggregate wherever the bind tells the
+	// two types apart. The constants an aggregate has to be bound with again are part of its state layout, so the
+	// call is written with those. The argument that stays in the expression need not be a constant any more: one
+	// that it shares with another expression is a column of a projection below the aggregate.
+	vector<unique_ptr<Expression>> result;
+	result.resize(arguments.size());
+	if (!function || !function->GetDefinition()->HasBindCallback() || !function->HasGetStateTypeCallback()) {
+		// without a bind callback no argument was consumed, without a state layout nothing is recorded
+		return result;
+	}
+	AggregateStateLayout layout;
+	if (function->ReturnsExportedState()) {
+		// EXPORT_STATE replaced the return type of the function, which its state layout can be derived from
+		auto aggregate = *function;
+		aggregate.SetReturnType(function->GetLogicalReturnType());
+		layout = aggregate.GetStateType(bind_info);
+	} else {
+		layout = function->GetStateType(bind_info);
+	}
+	for (auto &constant : layout.constant_parameters) {
+		// The record is keyed by argument index and comes from the aggregate, which can be one of an extension: an
+		// index without an argument is skipped here, as to_aggregate_state refuses one. A recorded value that has
+		// no SQL constructor makes the export fail: the argument of the plan is not what the aggregate was bound with
+		if (constant.first < arguments.size()) {
+			result[constant.first] = make_uniq<BoundConstantExpression>(constant.second);
+		}
+	}
+	return result;
+}
+
 BoundAggregateSQLExportResult
 BoundExpressionSQLExportState::BuildAggregateCall(const BoundAggregateExpression &expression,
                                                   const LogicalPlanVerificationPath &path) {
@@ -274,9 +312,11 @@ BoundExpressionSQLExportState::BuildAggregateCall(const BoundAggregateExpression
 		return BoundAggregateSQLExportResult::Failure({BoundExpressionSQLExportState::UnsupportedFunction(
 		    path, std::move(identity), "The bound aggregate requires argument aliases that are not retained")});
 	}
+	auto bind_constants = AggregateBindConstants(&function, expression.BindInfo().get(), expression.GetChildren());
 	vector<ChildExpression> source_children;
 	for (idx_t child_index = 0; child_index < expression.GetChildren().size(); child_index++) {
-		source_children.emplace_back(expression.GetChildren()[child_index].get());
+		auto &bind_constant = bind_constants[child_index];
+		source_children.emplace_back(bind_constant ? bind_constant.get() : expression.GetChildren()[child_index].get());
 	}
 	if (expression.GetFilter()) {
 		source_children.emplace_back(expression.GetFilter().get(), LogicalType::BOOLEAN);
