@@ -4698,13 +4698,19 @@ void PartitionFileOpenRequest::Run(CopyToFileGlobalState &copy_gstate) {
 	auto output_path = std::move(pending_file_state.output_path);
 	if (copy_gstate.op.overwrite_mode == CopyOverwriteMode::COPY_APPEND) {
 		while (fs.FileExists(output_path)) {
-			if (!copy_gstate.op.filename_pattern.HasUUID()) {
-				throw InternalException("CopyOverwriteMode::COPY_APPEND without {uuid} - and file exists");
-			}
+			// how often a name is drawn rests on what the file system answers
+			copy_gstate.context.InterruptCheck();
 			// every draw has the origin of the first one: the UUID is in the file name for all of them or for none
-			output_path = copy_gstate.op.filename_pattern
-			                  .CreateFilename(fs, directory.path, copy_gstate.op.file_extension, offset)
-			                  .path;
+			auto redrawn_path = copy_gstate.op.filename_pattern
+			                        .CreateFilename(fs, directory.path, copy_gstate.op.file_extension, offset)
+			                        .path;
+			if (redrawn_path == output_path) {
+				// the drawn UUID does not reach the path, so that every draw creates this one
+				throw IOException("Cannot APPEND to \"%s\": the file exists and drawing another {uuid} for "
+				                  "FILENAME_PATTERN creates the same path",
+				                  output_path);
+			}
+			output_path = std::move(redrawn_path);
 		}
 	}
 	{

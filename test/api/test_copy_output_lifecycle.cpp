@@ -943,6 +943,62 @@ TEST_CASE("A failed COPY to remote storage removes the output that APPEND drew a
 	REQUIRE(copy.RemovedNames() == copy.Outputs());
 }
 
+TEST_CASE("APPEND to remote storage fails when every draw creates the path of a file that exists", "[api][copy]") {
+	FailedRemoteCopy copy({"PARTITION_BY (p), APPEND", "SELECT i % 4 AS p, i FROM range(8192) t(i)", 1, false, 1});
+	// the file "fixed" is there in the first partition, and every draw creates its path
+	auto result = copy.connection.Query(
+	    "COPY (" + copy.failure.source + ") TO '" + copy.directory +
+	    "' (FORMAT copy_remote_failure, PARTITION_BY (p), APPEND, FILENAME_PATTERN 'data_{uuid}', "
+	    "FILE_EXTENSION 'x/../fixed')");
+	REQUIRE_FAIL(result);
+	REQUIRE(result->GetError().find("creates the same path") != string::npos);
+	result.reset();
+	// one check finds the file and one draw creates its path again: the partitions that follow ask once each
+	REQUIRE(copy.counting->existence_checks <= 4);
+	REQUIRE(copy.counting->removal_requests == 0);
+	REQUIRE(copy.counting->Files() == copy.existing_files);
+}
+
+TEST_CASE("APPEND to remote storage draws again for a taken name whose UUID is not in the file name", "[api][copy]") {
+	// the UUID names a directory or is in the fragment of the URL: the name is stated, and another draw creates
+	// another path
+	for (string pattern : {"{uuid}/data_{i}", "data_{i}#{uuid}", "data_{i}?version={uuid}"}) {
+		INFO(pattern);
+		FailedRemoteCopy copy({"PARTITION_BY (p), APPEND", "SELECT i % 4 AS p, i FROM range(8192) t(i)", 1, false, 1});
+		copy.counting->taken_names = 1;
+		copy.Run(pattern);
+		REQUIRE(copy.counting->existence_checks == copy.info->initialized_paths.size() + 1);
+		auto taken = copy.counting->TakenFiles();
+		REQUIRE(taken.size() == 1);
+		REQUIRE(std::find(copy.info->initialized_paths.begin(), copy.info->initialized_paths.end(), taken[0]) ==
+		        copy.info->initialized_paths.end());
+		// outputs under a stated name are kept
+		REQUIRE(copy.counting->removal_requests == 0);
+		auto kept = copy.info->finalized_paths;
+		kept.insert(kept.end(), taken.begin(), taken.end());
+		REQUIRE(copy.counting->Files() == copy.ExistingFilesAnd(kept));
+	}
+}
+
+TEST_CASE("APPEND to remote storage stops drawing names when the query is interrupted", "[api][copy]") {
+	FailedRemoteCopy copy({"PARTITION_BY (p), APPEND", "SELECT i % 4 AS p, i FROM range(8192) t(i)", 1, false, 1});
+	// every name is taken, and the third check interrupts the query
+	copy.counting->taken_names = NumericLimits<idx_t>::Maximum();
+	copy.counting->interrupted_client = copy.connection.context.get();
+	copy.counting->interrupt_at_existence_check = 3;
+	auto result = copy.connection.Query("COPY (" + copy.failure.source + ") TO '" + copy.directory +
+	                                    "' (FORMAT copy_remote_failure, PARTITION_BY (p), APPEND, "
+	                                    "FILENAME_PATTERN 'data_{uuid}')");
+	REQUIRE_FAIL(result);
+	REQUIRE(result->GetError().find("Interrupted") != string::npos);
+	result.reset();
+	// the partitions that follow ask once each
+	REQUIRE(copy.counting->existence_checks <= 6);
+	REQUIRE(copy.info->initialized_paths.empty());
+	REQUIRE(copy.counting->removal_requests == 0);
+	REQUIRE(copy.HoldsExistingFiles());
+}
+
 TEST_CASE("A failed COPY to remote storage keeps the outputs whose name holds no drawn UUID", "[api][copy]") {
 	// the pattern draws no UUID, the UUID names a directory, a ".." in the pattern or in the extension drops it from
 	// the path, or it is part of the query or of the fragment of the URL
