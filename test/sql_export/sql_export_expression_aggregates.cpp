@@ -4,9 +4,12 @@
 #include "duckdb/planner/sql_export_helpers.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
+#include "duckdb/function/aggregate/distributive_functions.hpp"
 #include "duckdb/function/function_binder.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/parsed_data/create_aggregate_function_info.hpp"
 #include "duckdb/planner/bound_expression_sql_exporter.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -129,6 +132,40 @@ TEST_CASE("Aggregate SQL clauses retain logical result annotations",
 		}
 	}
 	connection.Rollback();
+}
+
+// The exporter writes the constants an aggregate records in its state layout. The record is keyed by argument index
+// and comes from the aggregate. No aggregate in the tree records an index it has no argument for, and SQL cannot
+// register an aggregate with a state layout, so the skipped index needs a registration.
+static AggregateStateLayout RecordedCountLayout(AggregateLayoutInput &input) {
+	AggregateStateInput state_input(input.function, input.bind_data.get());
+	AggregateStateLayout layout(LogicalType::BIGINT, AlignValue(input.function.GetStateSizeCallback()(state_input)));
+	layout.constant_parameters.emplace(0, Value::BIGINT(7));
+	return layout;
+}
+
+TEST_CASE("SQL export skips a recorded aggregate constant that the call has no argument for",
+          "[sql_export][bound_expression_sql_export][extension]") {
+	DuckDB db(nullptr);
+	Connection connection(db);
+	ExtensionLoader loader(*db.instance, "sql_export_recorded_constant");
+	auto function = CountStarFun::GetFunction();
+	function.SetName(Identifier("recorded_count"));
+	function.SetStructStateExport(RecordedCountLayout);
+	loader.RegisterFunction(CreateAggregateFunctionInfo(std::move(function)));
+	for (const string sql :
+	     {"SELECT recorded_count() FROM range(3)",
+	      "SELECT recorded_count() OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM range(3)"}) {
+		CAPTURE(sql);
+		auto text = connection.Query("EXPLAIN (SQL) " + sql);
+		REQUIRE_NO_FAIL(*text);
+		REQUIRE(text->Collection().GetValue(1, 0).ToString().find("recorded_count()") != string::npos);
+		REQUIRE_NO_FAIL(connection.Query("SET debug_verify_statement='explain_sql_strict'"));
+		auto result = connection.Query(sql);
+		REQUIRE_NO_FAIL(*result);
+		REQUIRE(result->Collection().GetValue(0, 0) == Value::BIGINT(3));
+		REQUIRE_NO_FAIL(connection.Query("RESET debug_verify_statement"));
+	}
 }
 
 } // namespace bound_expression_sql_export_test
