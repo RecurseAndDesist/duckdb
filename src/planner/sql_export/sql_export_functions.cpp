@@ -244,10 +244,10 @@ BoundExpressionSQLExportState::ExportScalarFunction(const BoundFunctionExpressio
 	return BoundExpressionSQLExportResult::Success(std::move(result));
 }
 
-vector<unique_ptr<Expression>>
-BoundExpressionSQLExportState::AggregateBindConstants(optional_ptr<const BoundAggregateFunction> function,
-                                                      optional_ptr<const FunctionData> bind_info,
-                                                      const vector<unique_ptr<Expression>> &arguments) {
+vector<unique_ptr<Expression>> BoundExpressionSQLExportState::AggregateBindConstants(
+    optional_ptr<const BoundAggregateFunction> function, optional_ptr<const FunctionData> bind_info,
+    const vector<unique_ptr<Expression>> &arguments, const LogicalPlanVerificationPath &path,
+    vector<LogicalPlanVerificationIssue> &issues) {
 	// A bind callback sees the arguments before they are cast to the argument types of the function. An aggregate
 	// that consumes a constant argument there is bound with the constant under the constant's own type, and the
 	// argument that stays in the expression is its cast: quantile_disc(x, 0.5) is bound with a DECIMAL fraction and
@@ -262,13 +262,21 @@ BoundExpressionSQLExportState::AggregateBindConstants(optional_ptr<const BoundAg
 		return result;
 	}
 	AggregateStateLayout layout;
-	if (function->ReturnsExportedState()) {
-		// EXPORT_STATE replaced the return type of the function, which its state layout can be derived from
-		auto aggregate = *function;
-		aggregate.SetReturnType(function->GetLogicalReturnType());
-		layout = aggregate.GetStateType(bind_info);
-	} else {
-		layout = function->GetStateType(bind_info);
+	try {
+		if (function->ReturnsExportedState()) {
+			// EXPORT_STATE replaced the return type of the function, which its state layout can be derived from
+			auto aggregate = *function;
+			aggregate.SetReturnType(function->GetLogicalReturnType());
+			layout = aggregate.GetStateType(bind_info);
+		} else {
+			layout = function->GetStateType(bind_info);
+		}
+	} catch (const NotImplementedException &ex) {
+		// A plan asks an aggregate for its state layout only where it uses the layout, so an aggregate that has
+		// none for this binding can still run. Its call cannot be written, since the argument of the plan need
+		// not be what the aggregate was bound with
+		issues.push_back(UnsupportedFeature(path, "aggregate_state_layout", ErrorData(ex).RawMessage()));
+		return result;
 	}
 	for (auto &constant : layout.constant_parameters) {
 		// The record is keyed by argument index and comes from the aggregate, which can be one of an extension: an
@@ -312,7 +320,9 @@ BoundExpressionSQLExportState::BuildAggregateCall(const BoundAggregateExpression
 		return BoundAggregateSQLExportResult::Failure({BoundExpressionSQLExportState::UnsupportedFunction(
 		    path, std::move(identity), "The bound aggregate requires argument aliases that are not retained")});
 	}
-	auto bind_constants = AggregateBindConstants(&function, expression.BindInfo().get(), expression.GetChildren());
+	vector<LogicalPlanVerificationIssue> issues;
+	auto bind_constants =
+	    AggregateBindConstants(&function, expression.BindInfo().get(), expression.GetChildren(), path, issues);
 	vector<ChildExpression> source_children;
 	for (idx_t child_index = 0; child_index < expression.GetChildren().size(); child_index++) {
 		auto &bind_constant = bind_constants[child_index];
@@ -331,7 +341,6 @@ BoundExpressionSQLExportState::BuildAggregateCall(const BoundAggregateExpression
 	}
 
 	vector<unique_ptr<ParsedExpression>> children;
-	vector<LogicalPlanVerificationIssue> issues;
 	ExportChildren(source_children, path, children, issues);
 	if (!issues.empty()) {
 		return BoundAggregateSQLExportResult::Failure(std::move(issues));
