@@ -95,19 +95,44 @@ void FilenamePattern::SetFilenamePattern(const string &pattern) {
 	}
 }
 
+//! Whether the last component of a created path holds one of the UUIDs that were drawn for it
+static bool FileNameHoldsUUID(const string &path, const vector<string> &uuids) {
+	// what follows a '?' or a '#' can be the query or the fragment of a URL, which a file system need not keep in the
+	// name of the file: a UUID there does not count
+	auto name = path.substr(0, path.find_first_of("?#"));
+	auto separator = name.find_last_of("/\\");
+	if (separator != string::npos) {
+		name = name.substr(separator + 1);
+	}
+	for (auto &uuid : uuids) {
+		if (name.find(uuid) != string::npos) {
+			return true;
+		}
+	}
+	return false;
+}
+
 string FilenamePattern::CreateFilename(FileSystem &fs, const string &path, const string &extension,
                                        idx_t offset) const {
+	return CreateFilenameWithOrigin(fs, path, extension, offset).path;
+}
+
+CreatedFilename FilenamePattern::CreateFilenameWithOrigin(FileSystem &fs, const string &path, const string &extension,
+                                                          idx_t offset) const {
 	string result;
+	vector<string> uuids;
 	for (auto &segment : segments) {
 		switch (segment.type) {
 		case FileNameSegmentType::LITERAL:
 			result += segment.data;
 			break;
 		case FileNameSegmentType::UUID_V4:
-			result += UUID::ToString(UUID::GenerateRandomUUID());
+			uuids.push_back(UUID::ToString(UUID::GenerateRandomUUID()));
+			result += uuids.back();
 			break;
 		case FileNameSegmentType::UUID_V7:
-			result += UUID::ToString(UUIDv7::GenerateRandomUUID());
+			uuids.push_back(UUID::ToString(UUIDv7::GenerateRandomUUID()));
+			result += uuids.back();
 			break;
 		case FileNameSegmentType::OFFSET:
 			result += std::to_string(offset);
@@ -116,7 +141,10 @@ string FilenamePattern::CreateFilename(FileSystem &fs, const string &path, const
 			throw InternalException("Unsupported type for Filename Pattern");
 		}
 	}
-	return fs.JoinPath(path, result + "." + extension);
+	CreatedFilename created;
+	created.path = fs.JoinPath(path, result + "." + extension);
+	created.origin = FileNameHoldsUUID(created.path, uuids) ? FileNameOrigin::DRAWN : FileNameOrigin::STATED;
+	return created;
 }
 
 bool FilenamePattern::HasUUID() const {

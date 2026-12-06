@@ -31,6 +31,19 @@ public:
 	static FileNameSegment Deserialize(Deserializer &deserializer);
 };
 
+//! Where the name of an output file comes from
+enum class FileNameOrigin {
+	//! The statement states the name, so a file of that name can exist before the statement runs
+	STATED,
+	//! The name holds a UUID that was drawn for this file
+	DRAWN
+};
+
+struct CreatedFilename {
+	string path;
+	FileNameOrigin origin = FileNameOrigin::STATED;
+};
+
 class FilenamePattern {
 public:
 	FilenamePattern();
@@ -39,6 +52,11 @@ public:
 public:
 	void SetFilenamePattern(const string &pattern);
 	string CreateFilename(FileSystem &fs, const string &path, const string &extension, idx_t offset) const;
+	//! Creates the path of a file in the directory "path", together with the origin of its name. The origin is decided
+	//! on the created path, not on the pattern: joining the name onto the directory normalizes it, so a ".." in the
+	//! pattern or in the extension can drop the UUID again.
+	CreatedFilename CreateFilenameWithOrigin(FileSystem &fs, const string &path, const string &extension,
+	                                         idx_t offset) const;
 
 	void Serialize(Serializer &serializer) const;
 	static FilenamePattern Deserialize(Deserializer &deserializer);

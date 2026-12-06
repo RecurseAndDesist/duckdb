@@ -137,11 +137,15 @@ public:
 	//! Opens the output file, or the next file of a rotating copy
 	void OpenFile(ClientContext &context, const PhysicalBatchCopyToFile &op) {
 		auto path = op.file_path;
+		auto origin = FileNameOrigin::STATED;
 		if (op.Rotate()) {
 			auto &fs = FileSystem::GetFileSystem(context);
-			path = op.filename_pattern.CreateFilename(fs, op.file_path, op.file_extension, file_count);
+			auto filename =
+			    op.filename_pattern.CreateFilenameWithOrigin(fs, op.file_path, op.file_extension, file_count);
+			path = std::move(filename.path);
+			origin = filename.origin;
 		}
-		output_lifecycle.RegisterFile(path);
+		output_lifecycle.RegisterFile(path, origin);
 		auto new_global_state = op.function.copy_to_initialize_global(context, *op.bind_data, path);
 		if (op.function.initialize_operator) {
 			op.function.initialize_operator(*new_global_state, op);
