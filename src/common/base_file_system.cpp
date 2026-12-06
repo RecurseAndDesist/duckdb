@@ -680,8 +680,19 @@ bool BaseFileSystem::TryRemoveFile(Context &context, const string &filename) {
 }
 
 void BaseFileSystem::RemoveFiles(Context &context, const vector<string> &filenames) {
+	// a file that cannot be removed does not keep the files after it
+	std::exception_ptr first_error;
 	for (const auto &filename : filenames) {
-		TryRemoveFile(context, filename);
+		try {
+			TryRemoveFile(context, filename);
+		} catch (...) { // NOLINT
+			if (!first_error) {
+				first_error = std::current_exception();
+			}
+		}
+	}
+	if (first_error) {
+		std::rethrow_exception(first_error);
 	}
 }
 

@@ -1,0 +1,13 @@
+diff --git a/src/functions/ducklake_compaction_functions.cpp b/src/functions/ducklake_compaction_functions.cpp
+index ab7d75bd..b1fbb963 100644
+--- a/src/functions/ducklake_compaction_functions.cpp
++++ b/src/functions/ducklake_compaction_functions.cpp
+@@ -733,7 +733,7 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
+ 		    sort_applied ? PreserveOrderType::PRESERVE_ORDER : PreserveOrderType::DONT_PRESERVE_ORDER;
+ 	} else {
+ 		auto &fs = FileSystem::GetFileSystem(context);
+-		copy->file_path = copy->filename_pattern.CreateFilename(fs, copy->file_path, "parquet", 0);
++		copy->file_path = copy->filename_pattern.CreateFilename(fs, copy->file_path, "parquet", 0).path;
+ 		copy->batch_size = DEFAULT_ROW_GROUP_SIZE;
+ 		copy->file_size_bytes = optional_idx();
+ 		copy->rotate = false;

@@ -265,7 +265,9 @@ public:
 	DUCKDB_API virtual void RemoveFile(Context &context, const string &filename);
 	//! Remove a file from disk if it exists - if it does not exist, return false
 	DUCKDB_API virtual bool TryRemoveFile(Context &context, const string &filename);
-	//! Remove multiple files from disk - does not error if any file does not exist
+	//! Remove multiple files from disk - does not error if any file does not exist. The default attempts every file
+	//! and rethrows the error of the first one that cannot be removed after the last one. An override that removes
+	//! in bulk decides what it attempts after a request has failed.
 	DUCKDB_API virtual void RemoveFiles(Context &context, const vector<string> &filenames);
 	//! Sync a file handle to disk
 	DUCKDB_API virtual void FileSync(FileHandle &handle);

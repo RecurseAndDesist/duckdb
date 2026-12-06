@@ -114,6 +114,8 @@ public:
 //===--------------------------------------------------------------------===//
 struct PendingFileState {
 	string output_path;
+	//! Whether the statement states the name of the file or drew a UUID for it
+	FileNameOrigin origin = FileNameOrigin::STATED;
 	optional_ptr<CopyToFileInfo> written_file_info;
 };
 
@@ -479,7 +481,7 @@ public:
 	PendingFileStateOpen CreateFileStateOpenLocked(FileStateHandle &file_state, string output_path = string(),
 	                                               optional_ptr<const vector<Value>> partition_values = nullptr)
 	    DUCKDB_REQUIRES(lock);
-	PendingFileStateOpen CreatePartitionFileStateOpenLocked(FileStateHandle &file_state, string output_path,
+	PendingFileStateOpen CreatePartitionFileStateOpenLocked(FileStateHandle &file_state, CreatedFilename filename,
 	                                                        optional_ptr<const vector<Value>> partition_values)
 	    DUCKDB_REQUIRES(lock);
 	unique_ptr<GlobalFileState> InitializeFileState(PendingFileState pending_file_state) DUCKDB_EXCLUDES(lock);
@@ -4212,9 +4214,9 @@ optional<PartitionFileRequest> PartitionFileRequestBuilder::Build() {
 	reservation = partitioned_copy.partition_writes.ReserveFileState(reservation_lock, values, reason);
 
 	auto &fs = FileSystem::GetFileSystem(context);
-	auto full_path = op.filename_pattern.CreateFilename(fs, directory.path, op.file_extension, reservation.offset);
+	auto filename = op.filename_pattern.CreateFilename(fs, directory.path, op.file_extension, reservation.offset);
 	auto pending_file_state_open =
-	    partitioned_copy.copy_gstate.CreatePartitionFileStateOpenLocked(file_state, std::move(full_path), values);
+	    partitioned_copy.copy_gstate.CreatePartitionFileStateOpenLocked(file_state, std::move(filename), values);
 	D_ASSERT(pending_file_state_open);
 
 	PartitionFileOpenRequest open_request(std::move(pending_file_state_open), std::move(directory), reservation.offset);
@@ -4589,10 +4591,14 @@ void CopyToFileGlobalState::EnsureDirectory(const string &dir_path) {
 PendingFileState CopyToFileGlobalState::PrepareFileStateLocked(string output_path,
                                                                optional_ptr<const vector<Value>> partition_values) {
 	auto &fs = FileSystem::GetFileSystem(context);
+	auto origin = FileNameOrigin::STATED;
 	if (output_path.empty()) {
-		output_path = op.filename_pattern.CreateFilename(fs, op.file_path, op.file_extension, last_file_offset++);
+		auto filename = op.filename_pattern.CreateFilename(fs, op.file_path, op.file_extension, last_file_offset++);
+		output_path = std::move(filename.path);
+		origin = filename.origin;
 	}
 	auto result = output_files.ReserveFile(context.GetContext(), std::move(output_path), partition_values);
+	result.origin = origin;
 	output_files.PublishCreatedPath(result, result.output_path);
 	return result;
 }
@@ -4603,7 +4609,7 @@ void CopyToFileGlobalState::RegisterPendingFileStatePathLocked(PendingFileState 
 }
 
 unique_ptr<GlobalFileState> CopyToFileGlobalState::InitializeFileState(PendingFileState pending_file_state) {
-	output_lifecycle.RegisterFile(pending_file_state.output_path);
+	output_lifecycle.RegisterFile(pending_file_state.output_path, pending_file_state.origin);
 	auto data = op.function.copy_to_initialize_global(context, *op.bind_data, pending_file_state.output_path);
 	if (pending_file_state.written_file_info && pending_file_state.written_file_info->file_stats) {
 		op.function.copy_to_get_written_statistics(context, *op.bind_data, *data,
@@ -4636,14 +4642,15 @@ CopyToFileGlobalState::CreateFileStateOpenLocked(FileStateHandle &file_state, st
 }
 
 PendingFileStateOpen
-CopyToFileGlobalState::CreatePartitionFileStateOpenLocked(FileStateHandle &file_state, string output_path,
+CopyToFileGlobalState::CreatePartitionFileStateOpenLocked(FileStateHandle &file_state, CreatedFilename filename,
                                                           optional_ptr<const vector<Value>> partition_values) {
 	if (file_state.HasFileState()) {
 		return PendingFileStateOpen();
 	}
 	PendingFileStateOpen result;
 	result.pending_file_state =
-	    output_files.ReserveFile(context.GetContext(), std::move(output_path), partition_values);
+	    output_files.ReserveFile(context.GetContext(), std::move(filename.path), partition_values);
+	result.pending_file_state.origin = filename.origin;
 	result.open_job = make_shared_ptr<FileStateOpenJob>();
 	file_state.open_job = result.open_job;
 	return result;
@@ -4694,8 +4701,10 @@ void PartitionFileOpenRequest::Run(CopyToFileGlobalState &copy_gstate) {
 			if (!copy_gstate.op.filename_pattern.HasUUID()) {
 				throw InternalException("CopyOverwriteMode::COPY_APPEND without {uuid} - and file exists");
 			}
-			output_path = copy_gstate.op.filename_pattern.CreateFilename(fs, directory.path,
-			                                                             copy_gstate.op.file_extension, offset);
+			// every draw has the origin of the first one: the UUID is in the file name for all of them or for none
+			output_path = copy_gstate.op.filename_pattern
+			                  .CreateFilename(fs, directory.path, copy_gstate.op.file_extension, offset)
+			                  .path;
 		}
 	}
 	{

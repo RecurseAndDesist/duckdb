@@ -148,8 +148,19 @@ void FileSystem::RemoveFiles(const vector<string> &filenames) {
 		VerifyCanAccessFile(filename);
 		files_by_fs[FindFileSystem(filename)].push_back(filename);
 	}
+	// a file system that cannot remove its files does not keep the files of the others
+	std::exception_ptr first_error;
 	for (auto &entry : files_by_fs) {
-		entry.first.get().RemoveFiles(GetContext(), entry.second);
+		try {
+			entry.first.get().RemoveFiles(GetContext(), entry.second);
+		} catch (...) { // NOLINT
+			if (!first_error) {
+				first_error = std::current_exception();
+			}
+		}
+	}
+	if (first_error) {
+		std::rethrow_exception(first_error);
 	}
 }
 

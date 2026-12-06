@@ -15,6 +15,7 @@
 namespace duckdb {
 
 class ClientContext;
+enum class FileNameOrigin : uint8_t;
 
 enum class CopyOutputOwnership : uint8_t {
 	//! Preserve the path because this query cannot prove that it created it.
@@ -29,7 +30,10 @@ public:
 	~CopyOutputLifecycle();
 
 public:
-	void RegisterFile(string path) DUCKDB_EXCLUDES(lock);
+	//! Registers an output file before it is opened. The file is owned when nothing exists at its path. A remote path
+	//! is not checked, since that is a request for every file: it is owned under a drawn name and preserved under a
+	//! stated one.
+	void RegisterFile(string path, FileNameOrigin origin) DUCKDB_EXCLUDES(lock);
 	void RegisterCreatedDirectory(string path) DUCKDB_EXCLUDES(lock);
 	void MarkSuccessful() noexcept DUCKDB_EXCLUDES(lock);
 
@@ -40,7 +44,7 @@ private:
 	};
 
 private:
-	CopyOutputOwnership GetOwnership(const string &path) const DUCKDB_EXCLUDES(lock);
+	CopyOutputOwnership GetOwnership(const string &path, FileNameOrigin origin) const DUCKDB_EXCLUDES(lock);
 	void Cleanup() DUCKDB_EXCLUDES(lock);
 
 private:
