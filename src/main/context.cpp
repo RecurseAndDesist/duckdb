@@ -294,6 +294,15 @@ bool Context::IsInterrupted() const {
 	return context && context->IsInterrupted();
 }
 
+optional_idx Context::GetRetryDeadline() const {
+	const auto deadline = retry_deadline.load();
+	return deadline == DConstants::INVALID_INDEX ? optional_idx() : optional_idx(deadline);
+}
+
+void Context::SetRetryDeadline(optional_idx deadline) {
+	retry_deadline = deadline.IsValid() ? deadline.GetIndex() : DConstants::INVALID_INDEX;
+}
+
 CatalogTransaction Context::GetSystemCatalogTransaction() {
 	if (context) {
 		return CatalogTransaction::GetSystemCatalogTransaction(*context);

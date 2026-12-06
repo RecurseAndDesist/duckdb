@@ -8,7 +8,9 @@
 
 #pragma once
 
+#include "duckdb/common/atomic.hpp"
 #include "duckdb/common/helper.hpp"
+#include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/unique_ptr.hpp"
@@ -64,6 +66,10 @@ public:
 	DUCKDB_API bool IsClient() const;
 	//! Whether the query of the client was interrupted (always false for database-wide services)
 	DUCKDB_API bool IsInterrupted() const;
+	//! The time (TimePoint::GetTickMs) after which a request made with these services is not retried, if there is
+	//! one. HTTPParams::Initialize hands it to the requests that are set up while it is in place.
+	DUCKDB_API optional_idx GetRetryDeadline() const;
+	DUCKDB_API void SetRetryDeadline(optional_idx deadline);
 	//! A catalog transaction on the system catalog: the client's own for client services, otherwise a system one
 	DUCKDB_API CatalogTransaction GetSystemCatalogTransaction();
 
@@ -117,6 +123,8 @@ private:
 	unique_ptr<FileSystem> client_file_system;
 	//! The buffer manager wrapper of the services
 	unique_ptr<BufferManager> buffer_manager;
+	//! The retry deadline, or DConstants::INVALID_INDEX
+	atomic<idx_t> retry_deadline {DConstants::INVALID_INDEX};
 };
 
 } // namespace duckdb

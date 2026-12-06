@@ -1002,3 +1002,67 @@ TEST_CASE("HTTP params take the throttled retry settings of the session", "[http
 	Connection third(db);
 	REQUIRE_FALSE(params(third)->retry_quota_throttled);
 }
+
+TEST_CASE("HTTP retries are not admitted past the retry deadline of the operation", "[http]") {
+	HTTPUtil http_util;
+	HTTPParams params(http_util);
+	params.retries = 3;
+	params.retry_wait_ms = 0;
+	auto run = [&]() {
+		HTTPRetryBudget budget(params);
+		idx_t attempts = 0;
+		budget.Run([&]() {
+			attempts++;
+			return HTTPRetryDecision::Throttled();
+		});
+		return attempts;
+	};
+	const auto now = NumericCast<idx_t>(TimePoint::GetTickMs());
+	// without a deadline, and with one that is far away, every retry is admitted
+	const auto all_attempts = 1 + 3 + HTTPRetryBudget::THROTTLE_EXTRA_RETRIES;
+	REQUIRE(run() == all_attempts);
+	params.retry_deadline_ms = now + 60000;
+	REQUIRE(run() == all_attempts);
+	// a deadline that has passed admits none: the first attempt is the only one
+	params.retry_deadline_ms = now - 1;
+	REQUIRE(run() == 1);
+
+#ifndef DUCKDB_NO_THREADS
+	// a retry whose back-off ends after the deadline is not admitted either, and is not waited for
+	params.retry_wait_ms = 2000;
+	params.retry_deadline_ms = NumericCast<idx_t>(TimePoint::GetTickMs()) + 500;
+	const auto start = std::chrono::steady_clock::now();
+	REQUIRE(run() == 1);
+	REQUIRE(std::chrono::steady_clock::now() - start < std::chrono::milliseconds(500));
+	// the Retry-After of the server counts for it
+	params.retry_wait_ms = 0;
+	params.retry_deadline_ms = NumericCast<idx_t>(TimePoint::GetTickMs()) + 500;
+	HTTPRetryBudget budget(params);
+	idx_t attempts = 0;
+	budget.Run([&]() {
+		attempts++;
+		return HTTPRetryDecision::Throttled("5");
+	});
+	REQUIRE(attempts == 1);
+#endif
+}
+
+TEST_CASE("HTTP params take the retry deadline of their context", "[http]") {
+	DuckDB db(nullptr);
+	auto params = [](Connection &con) {
+		// a provider that replaces the built-in one reads secrets while it initializes the parameters
+		con.BeginTransaction();
+		auto result = HTTPUtil::Get(*con.context->db).InitializeParameters(*con.context, "http://localhost/");
+		con.Commit();
+		return result;
+	};
+	Connection con(db);
+	REQUIRE(!params(con)->retry_deadline_ms.IsValid());
+	con.context->GetContext().SetRetryDeadline(12345);
+	REQUIRE(params(con)->retry_deadline_ms.GetIndex() == 12345);
+	// the deadline belongs to the client: the parameters of another connection have none
+	Connection other(db);
+	REQUIRE(!params(other)->retry_deadline_ms.IsValid());
+	con.context->GetContext().SetRetryDeadline(optional_idx());
+	REQUIRE(!params(con)->retry_deadline_ms.IsValid());
+}
