@@ -34,6 +34,10 @@ public:
 public:
 	//! Parse a filename that follows the hive partitioning scheme
 	DUCKDB_API static std::map<string, string> Parse(const string &filename);
+	//! Parse only the part of the filename below the root directory, so that a "key=value" component of the root is
+	//! not a partition. The root is compared as text and has to end at a path separator of the filename. An empty
+	//! root parses the whole filename. Throws if the filename does not start with the root
+	DUCKDB_API static std::map<string, string> Parse(const string &filename, const string &root);
 	//! Prunes a list of filenames based on a set of filters, can be used by TableFunctions in the
 	//! pushdown_complex_filter function to skip files with filename-based filters. Also removes the filters that always
 	//! evaluate to true.
