@@ -19,6 +19,7 @@
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression_binder.hpp"
 #include "duckdb/function/aggregate/distributive_functions.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
@@ -909,9 +910,13 @@ unique_ptr<FunctionData> BindToAggregateState(INPUT &input) {
 		entry.second = entry.second.CastAs(context, argument_types[entry.first]);
 	}
 
-	auto bind_aggregate = [&]() {
+	// binds the overload of the aggregate that the argument types of the signature select, or the one of a binding
+	auto bind_aggregate = [&](optional_ptr<const FunctionBinding> binding = nullptr) {
 		auto function_binder = input.NestedFunctionBinder();
-		auto result = BindExportedAggregate(function_binder, function_name, argument_types, constant_parameters);
+		auto result =
+		    binding
+		        ? BindExportedAggregate(function_binder, function_name, *binding, argument_types, constant_parameters)
+		        : BindExportedAggregate(function_binder, function_name, argument_types, constant_parameters);
 		if (!result->aggr.HasGetStateTypeCallback()) {
 			throw BinderException(
 			    "Aggregate function \"%s\" does not have a state type callback defined - cannot convert to its state",
@@ -921,13 +926,18 @@ unique_ptr<FunctionData> BindToAggregateState(INPUT &input) {
 	};
 	auto bind_data = bind_aggregate();
 	if (!recorded_parameters.empty()) {
-		// A signature that holds constants is the parameters of a state type, and is accepted only as such. The
-		// aggregate is bound above as the constant parameters bind it, with every constant cast to the type of its
-		// argument. A call hands the bind callback its constant before that cast, which is how a state type comes to
-		// hold a DECIMAL quantile parameter although the signature says DOUBLE. Only an argument that binding holds a
-		// constant for is bound again with the constant of the signature as it is, the way finalize and combine bind
-		// the constants of a state type. The second binding has to hold that constant again: the signature is then
-		// the parameters of the state type that is returned
+		// A signature that holds constants is the parameters of a state type. A call hands the bind callback its
+		// constant before the cast to the type of the argument, which is how a state type comes to hold a DECIMAL
+		// quantile parameter although the signature says DOUBLE, so the constant of the signature is handed to the
+		// bind callback as it is, the way finalize and combine hand over the constants of a state type. A signature
+		// is written by hand too, and unlike a state type it can hold what no bind has seen. It is accepted for
+		// these state types only, which are not all the state types finalize and combine bind:
+		// 1. The aggregate, bound above as the constant parameters bind it with every constant cast to the type of
+		//    its argument, holds a constant for each argument the signature holds one for.
+		// 2. A call of the aggregate with these constants binds to the same overload, see below. Only then is the
+		//    aggregate bound with the constants as they are, as that call binds it.
+		// 3. That binding holds each constant again, under its type. This is a check that the signature is the
+		//    parameters of the state type that is returned, not what keeps a constant from the bind callback.
 		auto layout = bind_data->aggr.GetStateType(bind_data->bind_data.get());
 		auto held_constant = [&](idx_t arg_idx) {
 			auto held_entry = layout.constant_parameters.find(arg_idx);
@@ -940,11 +950,51 @@ unique_ptr<FunctionData> BindToAggregateState(INPUT &input) {
 			// as the state type holds it, see EncodeStateParameters and ParseStateParameters
 			return VariantValue::GetValue(held_entry->second.DefaultCastAs(LogicalType::VARIANT()));
 		};
+		// The bind callback is handed the constants only as a call of the aggregate hands them over. That a constant
+		// casts to the type of its argument does not make it one: a VARCHAR[] casts to the DOUBLE[] of a list of
+		// quantiles, and no call with a VARCHAR[] binds to that overload. So the call with these constants is selected
+		// as the binder selects every call: over all overloads of the aggregate, without explicit casts, and from all
+		// arguments at once, which determine the templates of a declaration together. It has to select the overload
+		// the signature selects, the declaration the aggregate was bound from: that one takes every constant for an
+		// argument it declares ANY, whatever type the bind callback left in the signature.
+		// The constants are matched under their types first. A state type also holds the value of an untyped literal,
+		// which a call binds to arguments that a constant of its type does not bind to: a string literal to every
+		// type, an integer literal to every integer type it fits. A value does not tell whether it was written with a
+		// type, so the constants are matched as such literals second, the way the binder matches a constant
+		// expression. The aggregate is then bound as the call that was found binds it
+		auto call_types = argument_types;
+		auto literal_types = argument_types;
 		for (auto &entry : recorded_parameters) {
 			held_constant(entry.first);
+			call_types[entry.first] = entry.second.type();
+			literal_types[entry.first] =
+			    ExpressionBinder::GetExpressionReturnType(BoundConstantExpression(entry.second));
 			constant_parameters[entry.first] = entry.second;
 		}
-		bind_data = bind_aggregate();
+		const auto definition = bind_data->aggr.GetDefinition();
+		auto &overloads = GetExportedAggregate(context, function_name);
+		const auto width_limit = input.NestedFunctionBinder().FixedDecimalWidthLimit();
+		auto bind_call = [&](const vector<LogicalType> &types) -> unique_ptr<ExportAggregateBindData> {
+			const auto call = FunctionBinder::SelectFunction(context, overloads, types, false, width_limit);
+			if (!call || &call.GetBinding().GetFunction() != definition.get()) {
+				return nullptr;
+			}
+			return bind_aggregate(call.GetBinding());
+		};
+		bind_data = bind_call(call_types);
+		if (!bind_data) {
+			bind_data = bind_call(literal_types);
+		}
+		if (!bind_data) {
+			vector<LogicalType> declared_types;
+			for (auto &parameter : definition->GetSignature().GetParameters()) {
+				declared_types.push_back(parameter.GetType());
+			}
+			throw BinderException("to_aggregate_state: no call hands the constants of the signature to %s(%s): "
+			                      "%s(%s) does not bind to it without a cast",
+			                      function_name, StringUtil::ToString(declared_types, ", "), function_name,
+			                      StringUtil::ToString(call_types, ", "));
+		}
 		layout = bind_data->aggr.GetStateType(bind_data->bind_data.get());
 		for (auto &entry : recorded_parameters) {
 			const auto held = held_constant(entry.first);
