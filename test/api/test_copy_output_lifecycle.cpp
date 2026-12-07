@@ -528,6 +528,76 @@ TEST_CASE("Partitioned COPY bounds overlapping input and wakes combined producer
 	pending->Complete();
 	REQUIRE_NO_FAIL(*pending);
 }
+
+TEST_CASE("Partitioned COPY finalize tasks do not wait for a partition that another task writes", "[api][copy]") {
+	DuckDB db(nullptr);
+	Connection connection(db);
+	// One worker thread beside this one: it takes the first finalize task, the second one is left for this thread
+	REQUIRE_NO_FAIL(connection.Query("SET threads=2"));
+	REQUIRE_NO_FAIL(connection.Query("SET async_threads=0"));
+	auto info = make_shared_ptr<BackpressureCopyInfo>();
+	{
+		ExtensionInfo extension_info {};
+		ExtensionActiveLoad load_info {*db.instance, extension_info, "copy_output_lifecycle_test", ""};
+		ExtensionLoader loader {load_info};
+		auto function = CreateLifecycleCopyFunction("copy_stalled_write", info);
+		function.prepare_batch = BackpressurePrepare;
+		function.flush_batch = BackpressureFlush;
+		loader.RegisterFunction(function);
+	}
+	// Two pipelines sink into the COPY, so two finalize tasks are scheduled for its two partitions
+	REQUIRE_NO_FAIL(connection.Query("CREATE TABLE first_input AS SELECT 0 AS p, i FROM range(0, 10) t(i)"));
+	REQUIRE_NO_FAIL(connection.Query("CREATE TABLE second_input AS SELECT 1 AS p, i FROM range(10, 20) t(i)"));
+	auto pending =
+	    connection.Submit("COPY (FROM first_input UNION ALL FROM second_input) TO '" +
+	                      TestCreatePath("copy_finalize_ends") + "' (FORMAT copy_stalled_write, PARTITION_BY (p))");
+	// Ends the stall after ten seconds: a finalize task that polls on this thread would never return to it
+	auto release = std::async(std::launch::async, [&]() {
+		unique_lock<mutex> guard(info->lock);
+		info->cv.wait_for(guard, std::chrono::seconds(10), [&]() { return info->flush_released; });
+		info->flush_released = true;
+		info->cv.notify_all();
+	});
+	// Ends the stall when the test leaves, before the timer above is joined
+	BackpressureFlushGuard release_on_exit(*info, {});
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+	const auto in_time = [&]() {
+		return std::chrono::steady_clock::now() < deadline;
+	};
+
+	// The worker's finalize task has taken a partition and is held in its write
+	REQUIRE(info->WaitForFlush());
+	// The other finalize task runs on this thread. It writes the other partition, finds nothing more to take and
+	// ends, which leaves the query without a task to run while the first write is still held
+	auto state = QueryResultState::NOT_READY;
+	while (state != QueryResultState::NO_TASKS_AVAILABLE && !IsObservable(state) && in_time()) {
+		state = pending->ExecuteTask();
+		if (state == QueryResultState::BLOCKED) {
+			pending->WaitForTask();
+		}
+	}
+	REQUIRE(state == QueryResultState::NO_TASKS_AVAILABLE);
+	{
+		lock_guard<mutex> guard(info->lock);
+		REQUIRE(!info->flush_released);
+		REQUIRE(info->rows.size() == 10);
+	}
+
+	info->ReleaseFlush();
+	while (!IsObservable(state = pending->ExecuteTask())) {
+		REQUIRE(in_time());
+		if (state == QueryResultState::BLOCKED || state == QueryResultState::NO_TASKS_AVAILABLE) {
+			pending->WaitForTask();
+		}
+	}
+	pending->Complete();
+	REQUIRE_NO_FAIL(*pending);
+	std::sort(info->rows.begin(), info->rows.end());
+	REQUIRE(info->rows.size() == 20);
+	for (idx_t i = 0; i < info->rows.size(); i++) {
+		REQUIRE(info->rows[i] == NumericCast<int64_t>(i));
+	}
+}
 #endif
 
 TEST_CASE("Partitioned COPY to remote storage does not require the local filesystem", "[api][copy]") {

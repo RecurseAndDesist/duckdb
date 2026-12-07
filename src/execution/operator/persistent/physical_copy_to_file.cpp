@@ -3953,12 +3953,14 @@ public:
 			event->GetClientContext().FastInterruptCheck();
 			if (partitioned_copy.flushing.load(std::memory_order_relaxed)) {
 				partitioned_copy.Flush(execution_context, interrupt_state);
-			} else {
-				if (!partitioned_copy.DrainDelayedPartitions(execution_context, interrupt_state)) {
-					TaskScheduler::YieldThread();
-				}
+			} else if (!partitioned_copy.DrainDelayedPartitions(execution_context, interrupt_state)) {
+				// Other tasks are writing the delayed partitions that are left. Only a flush buffers rows into a
+				// delayed partition, and none starts before this event has finished: nothing is left for this task
+				break;
 			}
 		}
+		// The check above is throttled, and nothing polls any more while the last partitions are written
+		event->GetClientContext().InterruptCheck();
 		event->FinishTask();
 		return TaskExecutionResult::TASK_FINISHED;
 	}
@@ -4002,6 +4004,10 @@ public:
 	}
 
 	void FinishEvent() override {
+		if (partitioned_copy.HasDelayedPartitions()) {
+			// A task ends once it finds no delayed partition to take. That loses rows if one can be taken later
+			throw InternalException("Partitioned COPY finalize event ended with delayed partitions left");
+		}
 		bool done;
 		{
 			annotated_lock_guard<annotated_mutex> global_guard(partitioned_copy.lock);
