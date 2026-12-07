@@ -92,7 +92,7 @@ TEST_CASE("Read-ahead settles a file open that never runs", "[api]") {
 	std::atomic<bool> settled {false};
 	{
 		ScanReadAhead read_ahead(*con.context, ScanReadAheadPolicy::ORDERED, 1, nullptr);
-		read_ahead.PushError(ErrorData("injected read-ahead error"));
+		read_ahead.PushError("injected read-ahead error");
 		read_ahead.ScheduleFileOpen([&]() { opened = true; }, [&]() { settled = true; });
 		// leaving the scope cancels and drains, retiring the open without running it
 	}

@@ -199,8 +199,10 @@ public:
 	                                     const ProduceJobCallback &produce, unique_ptr<ScanReadAheadJob> &job,
 	                                     idx_t local_shard, idx_t estimated_job_memory = 0);
 
-	//! Record an error on the async executor, WakeAfterError() then wakes the parked scans to report it
-	void PushError(ErrorData error);
+	//! Record an error on the async executor, WakeAfterError() then wakes the parked scans to report it.
+	//! When memory runs out while the error is created or recorded, a preallocated error takes its place
+	void PushError(const std::exception &ex);
+	void PushError(const char *message);
 	//! Wake every parked scan; resuming a scan takes the executor lock, so call it without holding scan locks
 	void WakeAfterError();
 
