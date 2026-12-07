@@ -1,0 +1,22 @@
+# name: benchmark/micro/parquet/wide_scan_single_column.benchmark
+# description: One column read from many wide files - no column is looked up by name, so opening a file should not cost an index of its names
+# group: [parquet]
+
+name Wide Scan Single Column
+group micro
+subgroup parquet
+
+require parquet
+
+load
+SET VARIABLE wide_scan_sql = (
+	SELECT 'SELECT k, ' || string_agg(format('(i + {0})::BIGINT AS c{0}', c), ', ' ORDER BY c) || ' FROM range(10) r(i), range(64) f(k)'
+	FROM range(4000) t(c)
+);
+COPY (FROM query(getvariable('wide_scan_sql'))) TO '${BENCHMARK_DIR}/wide_scan_single_column' (FORMAT parquet, PARTITION_BY (k), OVERWRITE_OR_IGNORE);
+
+run
+SELECT sum(c7) FROM read_parquet('${BENCHMARK_DIR}/wide_scan_single_column/*/*.parquet', hive_partitioning=false);
+
+result I
+7360
