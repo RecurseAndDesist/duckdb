@@ -885,6 +885,11 @@
         "id": 113,
         "name": "bound_schema",
         "type": "vector<MultiFileColumnDefinition>"
+      },
+      {
+        "id": 114,
+        "name": "hive_partitioning_root",
+        "type": "string"
       }
     ],
     "pointer_type": "none"

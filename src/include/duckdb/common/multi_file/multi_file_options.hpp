@@ -61,6 +61,10 @@ struct MultiFileOptions {
 	Value column_statistics;
 
 	case_insensitive_map_t<LogicalType> hive_types_schema;
+	//! (Optional) The directory the partitioned files lie below, given by the "hive_partitioning_root" option:
+	//! partitions are parsed only from the part of each path that follows it, see HivePartitioning::Parse.
+	//! Implies hive_partitioning. Empty when not given: partitions are parsed from the whole path
+	string hive_partitioning_root;
 
 	// Default/configurable name of the column containing the file names
 	static constexpr const char *DEFAULT_FILENAME_COLUMN = "filename";
@@ -71,10 +75,11 @@ struct MultiFileOptions {
 	DUCKDB_API void Serialize(Serializer &serializer) const;
 	DUCKDB_API static MultiFileOptions Deserialize(Deserializer &source);
 	DUCKDB_API void AddBatchInfo(BindInfo &bind_info) const;
-	//! Settle the hive partitioning options against each other and against the files: hive_types implies
-	//! hive_partitioning, and the type of a partition key the caller did not give is taken from the values
-	//! in the paths. With detect_partitioning, WHETHER the files are partitioned is taken from the paths
-	//! too; a caller that already knows the scan's schema passes false and asks for partitioning itself
+	//! Settle the hive partitioning options against each other and against the files: hive_types and
+	//! hive_partitioning_root imply hive_partitioning, and the type of a partition key the caller did not give is
+	//! taken from the values in the paths. With detect_partitioning, WHETHER the files are partitioned is taken
+	//! from the paths too; a caller that already knows the scan's schema passes false and asks for partitioning
+	//! itself
 	DUCKDB_API void AutoDetectHivePartitioning(MultiFileList &files, ClientContext &context,
 	                                           bool detect_partitioning = true);
 	DUCKDB_API static bool AutoDetectHivePartitioningInternal(MultiFileList &files, ClientContext &context);

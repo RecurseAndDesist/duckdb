@@ -128,6 +128,7 @@ void MultiFileReader::AddParameters(TableFunction &table_function, MultiFilePara
 			    .Add("union_by_name", LogicalType::BOOLEAN)
 			    .Add("hive_types", LogicalType::ANY)
 			    .Add("hive_types_autocast", LogicalType::BOOLEAN)
+			    .Add("hive_partitioning_root", LogicalType::VARCHAR)
 			    .Add("schema", LogicalTypeId::ANY)
 			    .Add("file_row_number", LogicalType::BOOLEAN)
 			    .Add("column_statistics", LogicalTypeId::ANY);
@@ -538,6 +539,7 @@ bool MultiFileReader::IsOption(const Identifier &key) {
 	                                                     "hive_type_autocast",
 	                                                     "hive_types",
 	                                                     "hive_type",
+	                                                     "hive_partitioning_root",
 	                                                     "bound_schema",
 	                                                     "schema",
 	                                                     "file_row_number"};
@@ -621,6 +623,11 @@ bool MultiFileReader::ParseOption(const Identifier &key, const Value &val, Multi
 			options.hive_types_schema[name] = transformed_type;
 		}
 		D_ASSERT(!options.hive_types_schema.empty());
+	} else if (key == "hive_partitioning_root") {
+		if (val.IsNull()) {
+			throw InvalidInputException("Cannot use NULL as argument for %s", key);
+		}
+		options.hive_partitioning_root = val.GetValue<string>();
 	} else if (key == "bound_schema") {
 		options.SetBoundSchema(val, context);
 	} else if (key == "schema") {
@@ -733,10 +740,10 @@ void MultiFileReader::BindOptions(MultiFileOptions &options, MultiFileList &file
 	// Add generated constant columns from hive partitioning scheme
 	if (options.hive_partitioning) {
 		D_ASSERT(files.GetExpandResult() != FileExpandResult::NO_FILES);
-		auto partitions = HivePartitioning::Parse(files.GetFirstFile().path);
+		auto partitions = HivePartitioning::Parse(files.GetFirstFile().path, options.hive_partitioning_root);
 		// verify that all files have the same hive partitioning scheme
 		for (const auto &file : files.Files()) {
-			auto file_partitions = HivePartitioning::Parse(file.path);
+			auto file_partitions = HivePartitioning::Parse(file.path, options.hive_partitioning_root);
 			for (auto &part_info : partitions) {
 				if (file_partitions.find(part_info.first) == file_partitions.end()) {
 					string error = "Hive partition mismatch between file \"%s\" and \"%s\": key \"%s\" not found";
@@ -837,7 +844,7 @@ static bool TryResolvePreOpenConstant(column_t column_id, const string &file_pat
 		return false;
 	}
 	if (!hive_partitions_parsed) {
-		hive_partitions = HivePartitioning::Parse(file_path);
+		hive_partitions = HivePartitioning::Parse(file_path, file_options.hive_partitioning_root);
 		hive_partitions_parsed = true;
 	}
 	auto entry = hive_partitions.find(hp->value);
@@ -1386,7 +1393,7 @@ void MultiFileOptions::AutoDetectHiveTypesInternal(MultiFileList &files, ClientC
 
 	unordered_map<string, LogicalType> detected_types;
 	for (const auto &file : files.Files()) {
-		auto partitions = HivePartitioning::Parse(file.path);
+		auto partitions = HivePartitioning::Parse(file.path, hive_partitioning_root);
 		if (partitions.empty()) {
 			return;
 		}
@@ -1433,11 +1440,15 @@ void MultiFileOptions::AutoDetectHivePartitioning(MultiFileList &files, ClientCo
 	}
 	const bool hp_explicitly_disabled = !auto_detect_hive_partitioning && !hive_partitioning;
 	const bool ht_enabled = !hive_types_schema.empty();
+	const bool root_given = !hive_partitioning_root.empty();
 	if (hp_explicitly_disabled && ht_enabled) {
 		throw InvalidInputException("cannot disable hive_partitioning when hive_types is enabled");
 	}
-	if (ht_enabled && auto_detect_hive_partitioning && !hive_partitioning) {
-		// hive_types flag implies hive_partitioning
+	if (hp_explicitly_disabled && root_given) {
+		throw InvalidInputException("cannot disable hive_partitioning when hive_partitioning_root is given");
+	}
+	if ((ht_enabled || root_given) && auto_detect_hive_partitioning && !hive_partitioning) {
+		// the hive_types and hive_partitioning_root flags imply hive_partitioning
 		hive_partitioning = true;
 		auto_detect_hive_partitioning = false;
 	}
