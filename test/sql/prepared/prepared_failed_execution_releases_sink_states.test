@@ -1,0 +1,145 @@
+# name: test/sql/prepared/prepared_failed_execution_releases_sink_states.test
+# description: A prepared statement whose execution fails releases what its sinks hold when the execution ends
+# group: [prepared]
+
+require no_alternative_verify
+
+statement ok
+SET threads=1;
+
+statement ok
+SET VARIABLE memory_before = (SELECT sum(memory_usage_bytes) FROM duckdb_memory());
+
+# Each statement fails in the pipeline that reads from a sink that has finished, so the state of that sink holds the
+# whole input when the execution ends. The plan of a prepared statement stays, and it kept that state until the
+# statement ran again or was deallocated: 20 MB and more for each of these.
+
+# the build side of a hash join, failing in the probe
+statement ok
+PREPARE failing_probe AS
+SELECT count(*)
+FROM (SELECT CASE WHEN i >= 0 THEN 'x' ELSE i::VARCHAR END::BIGINT AS j FROM range(3000000) t(i)) probe
+JOIN range(1000000) build(i) ON probe.j = build.i;
+
+statement error
+EXECUTE failing_probe;
+----
+Could not convert string 'x' to INT64
+
+query I
+SELECT sum(memory_usage_bytes) - getvariable('memory_before') < 2000000 FROM duckdb_memory();
+----
+true
+
+# a second execution starts from nothing and ends the same way
+statement error
+EXECUTE failing_probe;
+----
+Could not convert string 'x' to INT64
+
+query I
+SELECT sum(memory_usage_bytes) - getvariable('memory_before') < 2000000 FROM duckdb_memory();
+----
+true
+
+statement ok
+DEALLOCATE failing_probe;
+
+# a hash aggregate, failing in the projection over its groups
+statement ok
+PREPARE failing_groups AS
+SELECT CASE WHEN k >= 0 THEN 'x' ELSE '0' END::BIGINT + s
+FROM (SELECT i AS k, sum(i) AS s FROM range(1000000) t(i) GROUP BY k);
+
+statement error
+EXECUTE failing_groups;
+----
+Could not convert string 'x' to INT64
+
+query I
+SELECT sum(memory_usage_bytes) - getvariable('memory_before') < 2000000 FROM duckdb_memory();
+----
+true
+
+statement ok
+DEALLOCATE failing_groups;
+
+# a window, failing in the projection over its rows
+statement ok
+PREPARE failing_window AS
+SELECT CASE WHEN r >= 0 THEN 'x' ELSE '0' END::BIGINT
+FROM (SELECT row_number() OVER (PARTITION BY i % 10 ORDER BY i) AS r FROM range(1000000) t(i));
+
+statement error
+EXECUTE failing_window;
+----
+Could not convert string 'x' to INT64
+
+query I
+SELECT sum(memory_usage_bytes) - getvariable('memory_before') < 2000000 FROM duckdb_memory();
+----
+true
+
+statement ok
+DEALLOCATE failing_window;
+
+# an execution that succeeds keeps its states for the result, and the next one starts over
+statement ok
+PREPARE counting_groups AS
+SELECT count(*), sum(s) FROM (SELECT i AS k, sum(i) AS s FROM range(100000) t(i) GROUP BY k);
+
+loop i 0 3
+
+query II
+EXECUTE counting_groups;
+----
+100000	4999950000
+
+endloop
+
+statement ok
+DEALLOCATE counting_groups;
+
+# under a memory limit the states go to temporary files, which stayed with the state as well
+statement ok
+SET temp_directory='{TEST_DIR}/failed_execution_temp';
+
+statement ok
+SET memory_limit='40MB';
+
+statement ok
+PREPARE failing_groups AS
+SELECT CASE WHEN k >= 0 THEN 'x' ELSE '0' END::BIGINT + s
+FROM (SELECT i AS k, sum(i) AS s, min(repeat('x', 100)) AS pad FROM range(1500000) t(i) GROUP BY k);
+
+statement error
+EXECUTE failing_groups;
+----
+Could not convert string 'x' to INT64
+
+query I
+SELECT count(*) FROM duckdb_temporary_files();
+----
+0
+
+statement ok
+DEALLOCATE failing_groups;
+
+statement ok
+PREPARE failing_window AS
+SELECT CASE WHEN r >= 0 THEN 'x' ELSE '0' END::BIGINT
+FROM (SELECT row_number() OVER (PARTITION BY i % 10 ORDER BY i) AS r, repeat('x', 100) AS pad
+      FROM range(1500000) t(i));
+
+statement error
+EXECUTE failing_window;
+----
+Could not convert string 'x' to INT64
+
+query I
+SELECT count(*) FROM duckdb_temporary_files();
+----
+0
+
+statement ok
+DEALLOCATE failing_window;
