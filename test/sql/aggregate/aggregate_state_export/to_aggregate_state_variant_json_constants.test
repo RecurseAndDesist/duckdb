@@ -15,6 +15,18 @@ SELECT to_aggregate_state(NULL, 'approx_top_k', [{'type': 'ANY', 'value': '[{"b"
 ----
 the constant of signature argument 1 is an object whose keys are not unique
 
+# nor does a list whose elements are of several types decode into a list type, in an object with an empty key too,
+# which decodes into a MAP
+statement error
+SELECT to_aggregate_state(NULL, 'quantile_cont', [{'type': 'BIGINT', 'value': NULL::VARIANT}, {'type': 'DOUBLE[]', 'value': '[0.5, "0.25"]'::JSON::VARIANT}]);
+----
+the constant of signature argument 2 holds a list whose elements do not decode to one type
+
+statement error
+SELECT to_aggregate_state(NULL, 'approx_top_k', [{'type': 'ANY', 'value': '{"": [1, "a"]}'::JSON::VARIANT}, {'type': 'BIGINT', 'value': 1::BIGINT::VARIANT}]);
+----
+the constant of signature argument 1 holds a list whose elements do not decode to one type
+
 # written by hand under ANY, the VARIANT is the argument as it is given
 statement error
 SELECT to_aggregate_state(NULL, 'approx_top_k', ['ANY', 'BIGINT'], ['{"a":1,"A":2}'::JSON::VARIANT, 1::BIGINT::VARIANT]);

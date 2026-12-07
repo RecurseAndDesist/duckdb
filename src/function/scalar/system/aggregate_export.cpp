@@ -690,6 +690,30 @@ LogicalType ParseSignatureType(ClientContext &context, const Value &arg, const D
 	throw BinderException("to_aggregate_state: the signature must be a list of types");
 }
 
+// whether the decode of a signature constant lost the element type of a list: elements that do not decode to one type
+// stay VARIANTs (see ValueConverter::VisitArray). The elements of an empty list have the type VARIANT as well, and it
+// holds no such value
+bool HoldsUntypedValue(const Value &value) {
+	if (value.IsNull()) {
+		return false;
+	}
+	switch (value.type().id()) {
+	case LogicalTypeId::VARIANT:
+		return true;
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::MAP: {
+		auto &children = ListValue::GetChildren(value);
+		return std::any_of(children.begin(), children.end(), HoldsUntypedValue);
+	}
+	case LogicalTypeId::STRUCT: {
+		auto &children = StructValue::GetChildren(value);
+		return std::any_of(children.begin(), children.end(), HoldsUntypedValue);
+	}
+	default:
+		return false;
+	}
+}
+
 // parses the signature of to_aggregate_state: a list with one entry per argument, in order. It is a list of types (see
 // ParseSignatureType), or a list of (type, value) pairs as a state type holds its parameters (see
 // EncodeStateParameters): the value is the constant the state type holds for the argument, as a VARIANT, or NULL. That
@@ -740,6 +764,14 @@ void ParseSignature(ClientContext &context, const Value &signature, const Decima
 		if (!is_value) {
 			throw BinderException("to_aggregate_state: the constant of signature argument %llu is an object whose "
 			                      "keys are not unique",
+			                      arg_idx + 1);
+		}
+		// and a constant has the type it was recorded with: a list whose elements decode to several types, or to one
+		// type and NULL, comes back as a list of VARIANTs, whatever list it was. The bind callback would be handed
+		// that VARIANT[] in place of the constant
+		if (HoldsUntypedValue(constant)) {
+			throw BinderException("to_aggregate_state: the constant of signature argument %llu holds a list whose "
+			                      "elements do not decode to one type",
 			                      arg_idx + 1);
 		}
 		recorded_parameters.emplace(arg_idx, std::move(constant));
