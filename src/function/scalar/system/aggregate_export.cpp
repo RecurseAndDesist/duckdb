@@ -233,29 +233,26 @@ void AggregateStateCombine(DataChunk &input, ExpressionState &state_p, Vector &r
 	}
 }
 
-// looks up the aggregate function with the given name in the catalog and binds it with the given argument types,
-// within the decimal width of the function binder (the expression that rebinds the aggregate binds within it)
-// constant_parameters holds the values of arguments that must be re-bound with a specific constant
-// (e.g. string_agg's separator), keyed by argument index - all other arguments are bound with a NULL value
-unique_ptr<ExportAggregateBindData> BindExportedAggregate(FunctionBinder &function_binder, const string &function_name,
-                                                          const vector<LogicalType> &argument_types,
-                                                          const map<idx_t, Value> &constant_parameters) {
-	auto &context = function_binder.context;
+// looks up the overloads of the aggregate function with the given name in the catalog
+const AggregateFunctionSet &GetExportedAggregate(ClientContext &context, const string &function_name) {
 	auto &func = Catalog::GetSystemCatalog(context).GetEntry<AggregateFunctionCatalogEntry>(
 	    context, QualifiedName(Catalog::GetSystemCatalog(context).GetName(), Identifier::DefaultSchema(),
 	                           Identifier(function_name)));
 	if (func.type != CatalogType::AGGREGATE_FUNCTION_ENTRY) {
 		throw BinderException("Could not find aggregate %s", function_name);
 	}
-	auto &aggr_entry = func.Cast<AggregateFunctionCatalogEntry>();
+	return func.Cast<AggregateFunctionCatalogEntry>().functions;
+}
 
-	auto best_function = FunctionBinder::SelectFunction(context, aggr_entry.functions, argument_types, false,
-	                                                    function_binder.FixedDecimalWidthLimit());
-	if (!best_function.IsSuccess()) {
-		throw BinderException("Could not re-bind exported aggregate %s: %s", function_name,
-		                      best_function.GetError().Message());
-	}
-	const auto aggr = best_function.GetBinding().GetFunction<AggregateFunction>();
+// binds the overload of an aggregate function that the binding selects, and requires the given argument types of it,
+// within the decimal width of the function binder (the expression that rebinds the aggregate binds within it)
+// constant_parameters holds the values of arguments that must be re-bound with a specific constant
+// (e.g. string_agg's separator), keyed by argument index - all other arguments are bound with a NULL value
+unique_ptr<ExportAggregateBindData> BindExportedAggregate(FunctionBinder &function_binder, const string &function_name,
+                                                          const FunctionBinding &binding,
+                                                          const vector<LogicalType> &argument_types,
+                                                          const map<idx_t, Value> &constant_parameters) {
+	const auto aggr = binding.GetFunction<AggregateFunction>();
 	const auto &signature = aggr->GetSignature();
 	for (idx_t arg_idx = 0; arg_idx < argument_types.size(); arg_idx++) {
 		if (argument_types[arg_idx].id() != LogicalTypeId::ANY) {
@@ -289,8 +286,7 @@ unique_ptr<ExportAggregateBindData> BindExportedAggregate(FunctionBinder &functi
 	// The recorded signature already holds the collations the state was built with
 	function_binder.arguments_collated = true;
 	vector<pair<Identifier, unique_ptr<Expression>>> keyword_args;
-	auto [bound_aggr, bind_info] =
-	    function_binder.ResolveAggregateFunction(best_function.GetBinding(), args, keyword_args);
+	auto [bound_aggr, bind_info] = function_binder.ResolveAggregateFunction(binding, args, keyword_args);
 
 	const auto &bound_args = bound_aggr.GetArguments();
 	bool signature_matches = bound_args.size() == argument_types.size();
@@ -315,6 +311,23 @@ unique_ptr<ExportAggregateBindData> BindExportedAggregate(FunctionBinder &functi
 	}
 	const auto state_size = bound_aggr.GetStateSize(bind_info.get());
 	return make_uniq<ExportAggregateBindData>(bound_aggr, std::move(bind_info), state_size);
+}
+
+// looks up the aggregate function with the given name in the catalog and binds the overload that the given argument
+// types select
+unique_ptr<ExportAggregateBindData> BindExportedAggregate(FunctionBinder &function_binder, const string &function_name,
+                                                          const vector<LogicalType> &argument_types,
+                                                          const map<idx_t, Value> &constant_parameters) {
+	auto &context = function_binder.context;
+	auto best_function =
+	    FunctionBinder::SelectFunction(context, GetExportedAggregate(context, function_name), argument_types, false,
+	                                   function_binder.FixedDecimalWidthLimit());
+	if (!best_function.IsSuccess()) {
+		throw BinderException("Could not re-bind exported aggregate %s: %s", function_name,
+		                      best_function.GetError().Message());
+	}
+	return BindExportedAggregate(function_binder, function_name, best_function.GetBinding(), argument_types,
+	                             constant_parameters);
 }
 
 // parses the "parameters" property of an AGGREGATE_STATE type
