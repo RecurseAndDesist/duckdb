@@ -259,21 +259,26 @@ bool HivePartitioning::IsNull(const string &input) {
 	return StringUtil::CIEquals(input, "NULL") || input == DEFAULT_PARTITION_NAME;
 }
 
+//! Either separator ends a path component, on every platform
+static bool IsPartitionSeparator(char c) {
+	return c == '/' || c == '\\';
+}
+
 // matches hive partitions in file name. For example:
 // 	- s3://bucket/var1=value1/bla/bla/var2=value2
 //  - http(s)://domain(:port)/lala/kasdl/var1=value1/?not-a-var=not-a-value
 //  - folder/folder/folder/../var1=value1/etc/.//var2=value2
-std::map<string, string> HivePartitioning::Parse(const string &filename) {
-	idx_t partition_start = 0;
+static std::map<string, string> ParsePartitions(const string &filename, idx_t start) {
+	idx_t partition_start = start;
 	idx_t equality_sign = 0;
 	bool candidate_partition = true;
 	std::map<string, string> result;
-	for (idx_t c = 0; c < filename.size(); c++) {
+	for (idx_t c = start; c < filename.size(); c++) {
 		if (filename[c] == '?' || filename[c] == '\n') {
 			// get parameter or newline - not a partition
 			candidate_partition = false;
 		}
-		if (filename[c] == '\\' || filename[c] == '/') {
+		if (IsPartitionSeparator(filename[c])) {
 			// separator
 			if (candidate_partition && equality_sign > partition_start) {
 				// we found a partition with an equality sign
@@ -292,6 +297,29 @@ std::map<string, string> HivePartitioning::Parse(const string &filename) {
 		}
 	}
 	return result;
+}
+
+std::map<string, string> HivePartitioning::Parse(const string &filename) {
+	return ParsePartitions(filename, 0);
+}
+
+std::map<string, string> HivePartitioning::Parse(const string &filename, const string &root) {
+	if (root.empty()) {
+		return ParsePartitions(filename, 0);
+	}
+	bool below_root = filename.size() >= root.size();
+	for (idx_t c = 0; below_root && c < root.size(); c++) {
+		// either separator matches the other
+		below_root = filename[c] == root[c] || (IsPartitionSeparator(filename[c]) && IsPartitionSeparator(root[c]));
+	}
+	if (below_root && filename.size() > root.size() && !IsPartitionSeparator(root.back())) {
+		// the root has to be a whole directory name: "data/part" is not the root of "data/part=1/file"
+		below_root = IsPartitionSeparator(filename[root.size()]);
+	}
+	if (!below_root) {
+		throw InvalidInputException("File \"%s\" is not below the hive_partitioning_root \"%s\"", filename, root);
+	}
+	return ParsePartitions(filename, root.size());
 }
 
 Value HivePartitioning::GetValue(ClientContext &context, const string &key, const string &str_val,
