@@ -66,6 +66,8 @@ public:
 	//! Move a file from source path to the target, StorageManager relies on this being an atomic action for ACID
 	//! properties
 	void MoveFile(Context &context, const string &source, const string &target) override;
+	//! Copy a file. On Linux the kernel copies it, and shares the blocks on a file system that can (a reflink)
+	void CopyFile(Context &context, const string &source, const string &target) override;
 	//! Check if a file exists
 	bool FileExists(Context &context, const string &filename) override;
 

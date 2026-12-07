@@ -659,6 +659,49 @@ void BaseFileSystem::MoveFile(Context &context, const string &source, const stri
 	throw NotImplementedException("%s: MoveFile is not implemented!", GetName());
 }
 
+void BaseFileSystem::StreamCopyFile(Context &context, BaseFileSystem &source_fs, const string &source,
+                                    BaseFileSystem &target_fs, const string &target) {
+	static constexpr idx_t COPY_BUFFER_SIZE = 1ULL << 20;
+	if (&source_fs == &target_fs && source == target) {
+		throw IOException("Cannot copy file \"%s\" onto itself", source);
+	}
+	auto source_handle = source_fs.OpenFile(context, source, FileFlags::FILE_FLAGS_READ);
+	auto target_handle =
+	    target_fs.OpenFile(context, target, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
+	try {
+		auto buffer = make_unsafe_uniq_array_uninitialized<data_t>(COPY_BUFFER_SIZE);
+		while (true) {
+			auto bytes_read = source_handle->Read(context, buffer.get(), COPY_BUFFER_SIZE);
+			if (bytes_read <= 0) {
+				break;
+			}
+			target_handle->Write(context, buffer.get(), UnsafeNumericCast<idx_t>(bytes_read));
+		}
+		target_handle->Close();
+	} catch (...) {
+		try {
+			// a write that is published when the file is closed is dropped, and the target stays as it was. The
+			// local file system writes in place and has emptied the target: what was written of it is removed
+			target_handle->AbortWrite();
+			if (target_fs.IsLocalFileSystem()) {
+				target_fs.TryRemoveFile(context, target);
+			}
+		} catch (...) { // NOLINT: the error of the copy is the one to report
+		}
+		throw;
+	}
+}
+
+void BaseFileSystem::CopyFile(Context &context, const string &source, const string &target) {
+	StreamCopyFile(context, *this, source, *this, target);
+}
+
+void BaseFileSystem::CopyFiles(Context &context, const vector<FileCopy> &copies) {
+	for (const auto &copy : copies) {
+		CopyFile(context, copy.source, copy.target);
+	}
+}
+
 bool BaseFileSystem::FileExists(Context &context, const string &filename) {
 	throw NotImplementedException("%s: FileExists is not implemented!", GetName());
 }

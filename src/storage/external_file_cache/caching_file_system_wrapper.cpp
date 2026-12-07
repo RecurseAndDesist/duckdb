@@ -260,6 +260,14 @@ void CachingFileSystemWrapper::MoveFile(Context &context, const string &source, 
 	underlying_file_system.MoveFile(source, target);
 }
 
+void CachingFileSystemWrapper::CopyFile(Context &context, const string &source, const string &target) {
+	underlying_file_system.CopyFile(source, target);
+}
+
+void CachingFileSystemWrapper::CopyFiles(Context &context, const vector<FileCopy> &copies) {
+	underlying_file_system.CopyFiles(copies);
+}
+
 bool CachingFileSystemWrapper::FileExists(Context &context, const string &filename) {
 	return underlying_file_system.FileExists(filename);
 }

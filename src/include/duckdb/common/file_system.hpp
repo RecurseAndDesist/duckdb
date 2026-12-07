@@ -132,6 +132,10 @@ public:
 	DUCKDB_API void RemoveDirectory(const string &directory);
 	DUCKDB_API bool RemoveDirectoryExtended(const string &directory, const RemoveDirectoryOptions &options);
 	DUCKDB_API void MoveFile(const string &source, const string &target);
+	//! Copies a file. Two paths of one file system are copied by it, which an object store does on its own side.
+	//! Across file systems the file is read from one and written to the other
+	DUCKDB_API void CopyFile(const string &source, const string &target);
+	DUCKDB_API void CopyFiles(const vector<FileCopy> &copies);
 	DUCKDB_API bool FileExists(const string &filename);
 	DUCKDB_API optional<FileMetadata> GetStatsIfExists(const OpenFileInfo &file);
 	DUCKDB_API bool IsPipe(const string &filename);
@@ -233,6 +237,7 @@ private:
 	//! The file system whose path conventions apply to the path; does not verify access
 	BaseFileSystem &PathFileSystem(const string &path) const;
 	void VerifyCanAccessFileInternal(const string &path, FileType type);
+	void VerifyCanCopyFile(const string &source, const string &target);
 	unique_ptr<FileHandle> OpenCachedFile(const OpenFileInfo &file, const FileOpenFlags &flags);
 };
 

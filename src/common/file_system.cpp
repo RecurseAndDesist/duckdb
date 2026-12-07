@@ -118,6 +118,52 @@ void FileSystem::MoveFile(const string &source, const string &target) {
 	FindFileSystem(source).MoveFile(GetContext(), source, target);
 }
 
+void FileSystem::VerifyCanCopyFile(const string &source, const string &target) {
+	VerifyCanAccessFile(source);
+	VerifyCanAccessFile(target);
+	if (IsDuckDBExtensionName(target) && !IsDuckDBExtensionName(source)) {
+		throw PermissionException(
+		    "File '%s' cannot be copied to '%s', files ending with '.duckdb_extension' are reserved for DuckDB "
+		    "extensions, and these can only be installed through the INSTALL command, or copied if both are "
+		    "extensions",
+		    source, target);
+	}
+}
+
+void FileSystem::CopyFile(const string &source, const string &target) {
+	VerifyCanCopyFile(source, target);
+	auto &source_fs = FindFileSystem(source);
+	auto &target_fs = FindFileSystem(target);
+	if (&source_fs == &target_fs) {
+		source_fs.CopyFile(GetContext(), source, target);
+	} else {
+		BaseFileSystem::StreamCopyFile(GetContext(), source_fs, source, target_fs, target);
+	}
+}
+
+void FileSystem::CopyFiles(const vector<FileCopy> &copies) {
+	// every path is verified before the first file is copied
+	reference_map_t<BaseFileSystem, vector<FileCopy>> copies_by_fs;
+	vector<reference<const FileCopy>> copies_across_fs;
+	for (const auto &copy : copies) {
+		VerifyCanCopyFile(copy.source, copy.target);
+		auto &source_fs = FindFileSystem(copy.source);
+		if (&source_fs == &FindFileSystem(copy.target)) {
+			copies_by_fs[source_fs].push_back(copy);
+		} else {
+			copies_across_fs.push_back(copy);
+		}
+	}
+	for (auto &entry : copies_by_fs) {
+		entry.first.get().CopyFiles(GetContext(), entry.second);
+	}
+	for (auto &entry : copies_across_fs) {
+		auto &copy = entry.get();
+		BaseFileSystem::StreamCopyFile(GetContext(), FindFileSystem(copy.source), copy.source,
+		                               FindFileSystem(copy.target), copy.target);
+	}
+}
+
 bool FileSystem::FileExists(const string &filename) {
 	VerifyCanAccessFile(filename);
 	return FindFileSystem(filename).FileExists(GetContext(), filename);

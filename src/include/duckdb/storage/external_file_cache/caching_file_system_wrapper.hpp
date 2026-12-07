@@ -87,6 +87,8 @@ public:
 	                          const std::function<void(const string &, bool)> &callback) override;
 
 	DUCKDB_API void MoveFile(Context &context, const string &source, const string &target) override;
+	DUCKDB_API void CopyFile(Context &context, const string &source, const string &target) override;
+	DUCKDB_API void CopyFiles(Context &context, const vector<FileCopy> &copies) override;
 	DUCKDB_API bool FileExists(Context &context, const string &filename) override;
 	DUCKDB_API bool IsPipe(Context &context, const string &filename) override;
 	DUCKDB_API void RemoveFile(Context &context, const string &filename) override;

@@ -56,6 +56,10 @@ extern "C" WINBASEAPI BOOL QueryFullProcessImageNameW(HANDLE, DWORD, LPWSTR, PDW
 #define _GNU_SOURCE /* See feature_test_macros(7) */
 #endif
 #include <fcntl.h>
+// copy_file_range requires glibc 2.27 or up
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 27))
+#define DUCKDB_HAVE_COPY_FILE_RANGE
+#endif
 #elif defined(_WIN32)
 // for giving a better error message on lock conflicts
 #include <restartmanager.h>
@@ -888,6 +892,44 @@ void LocalFileSystem::MoveFile(Context &context, const string &source, const str
 		                  strerror(errno));
 	}
 }
+
+#ifdef DUCKDB_HAVE_COPY_FILE_RANGE
+//! Copies a file inside the kernel. Returns false with nothing copied if the kernel cannot copy between the two
+//! files (across file systems on an older kernel, a file system without support, a file without a size)
+static bool TryCopyFileRange(LocalFileSystem &fs, Context &context, const string &source, const string &target) {
+	static constexpr size_t COPY_RANGE_SIZE = size_t(1) << 30;
+	auto source_handle = fs.OpenFile(context, source, FileFlags::FILE_FLAGS_READ);
+	auto target_handle =
+	    fs.OpenFile(context, target, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
+	int source_fd = source_handle->Cast<UnixFileHandle>().fd;
+	int target_fd = target_handle->Cast<UnixFileHandle>().fd;
+	bool copied_any = false;
+	while (true) {
+		auto bytes_copied = copy_file_range(source_fd, nullptr, target_fd, nullptr, COPY_RANGE_SIZE, 0);
+		if (bytes_copied > 0) {
+			copied_any = true;
+			continue;
+		}
+		if (bytes_copied == 0) {
+			// the end of the source. Nothing at all is also what a file without a size gives: that one is read
+			break;
+		}
+		auto retained_errno = errno;
+		if (retained_errno == EINTR) {
+			continue;
+		}
+		if (!copied_any && (retained_errno == EXDEV || retained_errno == EINVAL || retained_errno == ENOSYS ||
+		                    retained_errno == EOPNOTSUPP)) {
+			return false;
+		}
+		target_handle->Close();
+		fs.TryRemoveFile(context, target);
+		throw IOException({{"errno", std::to_string(retained_errno)}}, "Could not copy file \"%s\" to \"%s\": %s",
+		                  source, target, strerror(retained_errno));
+	}
+	return copied_any;
+}
+#endif
 
 std::string LocalFileSystem::GetLastErrorAsString() {
 	return string();
@@ -2034,6 +2076,25 @@ unique_ptr<MemoryMappedFile> LocalFileSystem::MemoryMapFile(Context &context, co
 }
 
 #endif
+
+void LocalFileSystem::CopyFile(Context &context, const string &source, const string &target) {
+	auto source_stats = GetStatsIfExists(context, OpenFileInfo(source));
+	if (source_stats && source_stats->file_type == FileType::FILE_TYPE_DIR) {
+		throw IOException("Cannot copy \"%s\" to \"%s\": the source is a directory", source, target);
+	}
+	auto target_stats = GetStatsIfExists(context, OpenFileInfo(target));
+	// two names of one file (a link): opening the target for writing would empty the source
+	if (source_stats && target_stats && source_stats->device_id.IsValid() && source_stats->file_id.IsValid() &&
+	    source_stats->device_id == target_stats->device_id && source_stats->file_id == target_stats->file_id) {
+		throw IOException("Cannot copy file \"%s\" to \"%s\": they are the same file", source, target);
+	}
+#ifdef DUCKDB_HAVE_COPY_FILE_RANGE
+	if (TryCopyFileRange(*this, context, source, target)) {
+		return;
+	}
+#endif
+	BaseFileSystem::CopyFile(context, source, target);
+}
 
 void LocalFileSystem::AbortFileWrite(FileHandle &handle) {
 	auto remove_path = handle.GetFlags().ExclusiveCreate();

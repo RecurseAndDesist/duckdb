@@ -68,6 +68,12 @@ struct RemoveDirectoryOptions {
 	RemoveDirectoryMode mode = RemoveDirectoryMode::SINGLE;
 };
 
+//! One copy of a bulk copy: the contents of the file at source are written to target
+struct FileCopy {
+	string source;
+	string target;
+};
+
 enum class FileType {
 	//! Regular file
 	FILE_TYPE_REGULAR,
@@ -257,6 +263,21 @@ public:
 	//! Move a file from source path to the target, StorageManager relies on this being an atomic action for ACID
 	//! properties
 	DUCKDB_API virtual void MoveFile(Context &context, const string &source, const string &target);
+	//! Copy the contents of the file at source to target and leave the source as it is. A file at target is replaced.
+	//! The default reads the source and writes the target through this file system. A file system whose storage can
+	//! copy on its own side (a reflink, the server-side copy of an object store) overrides it, so that the contents
+	//! do not pass through the client. Not atomic: a concurrent reader of target may see no file or an incomplete one
+	//! unless the file system publishes a write as a whole. A failed copy aborts the write of the target
+	//! (AbortFileWrite) and does not leave an incomplete file behind: the target is gone, or still what it was on a
+	//! file system that publishes a write when the file is closed
+	DUCKDB_API virtual void CopyFile(Context &context, const string &source, const string &target);
+	//! Copy multiple files. The default copies them in order and stops at the first copy that fails. A file system
+	//! that overrides it may run the copies side by side: after a failure any subset of the targets was written,
+	//! each of them whole, and no source was changed
+	DUCKDB_API virtual void CopyFiles(Context &context, const vector<FileCopy> &copies);
+	//! Copy a file by reading it from one file system and writing it to another one (or the same)
+	DUCKDB_API static void StreamCopyFile(Context &context, BaseFileSystem &source_fs, const string &source,
+	                                      BaseFileSystem &target_fs, const string &target);
 	//! Check if a file exists
 	DUCKDB_API virtual bool FileExists(Context &context, const string &filename);
 	//! Check if path is a pipe or character device
