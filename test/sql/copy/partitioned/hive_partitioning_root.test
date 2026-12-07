@@ -24,14 +24,6 @@ SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parq
 2	9	2024
 3	9	2024
 
-query III
-SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '') ORDER BY id;
-----
-0	9	2024
-1	9	2024
-2	9	2024
-3	9	2024
-
 query II
 EXPLAIN SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet') WHERE part = 1;
 ----
@@ -289,6 +281,22 @@ statement error
 SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = NULL);
 ----
 Cannot use NULL as argument for "hive_partitioning_root"
+
+# an empty root is refused, like an empty hive_types: it is not a way to parse the whole path
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '');
+----
+'hive_partitioning_root' cannot be empty
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning = false, hive_partitioning_root = '');
+----
+'hive_partitioning_root' cannot be empty
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_types = {});
+----
+'hive_types' must specify the type of at least one column
 
 # the glob of a pattern names its files without ".", repeated separators and "..", so the root is read the same way:
 # a root spelled like the start of the pattern is the root of the pattern's files

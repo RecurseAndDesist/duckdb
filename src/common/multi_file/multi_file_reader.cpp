@@ -628,6 +628,10 @@ bool MultiFileReader::ParseOption(const Identifier &key, const Value &val, Multi
 			throw InvalidInputException("Cannot use NULL as argument for %s", key);
 		}
 		options.hive_partitioning_root = val.GetValue<string>();
+		if (options.hive_partitioning_root.empty()) {
+			// an empty root would be "not given": the whole path is parsed again
+			throw InvalidInputException("'hive_partitioning_root' cannot be empty");
+		}
 	} else if (key == "bound_schema") {
 		options.SetBoundSchema(val, context);
 	} else if (key == "schema") {
