@@ -876,13 +876,18 @@ unique_ptr<FunctionData> BindToAggregateState(INPUT &input) {
 	};
 	auto bind_data = bind_aggregate();
 	if (!recorded_parameters.empty()) {
-		// A signature that holds constants is the parameters of a state type, and is accepted only as such. The
-		// aggregate is bound above as the constant parameters bind it, with every constant cast to the type of its
-		// argument. A call hands the bind callback its constant before that cast, which is how a state type comes to
-		// hold a DECIMAL quantile parameter although the signature says DOUBLE. Only an argument that binding holds a
-		// constant for is bound again with the constant of the signature as it is, the way finalize and combine bind
-		// the constants of a state type. The second binding has to hold that constant again: the signature is then
-		// the parameters of the state type that is returned
+		// A signature that holds constants is the parameters of a state type. A call hands the bind callback its
+		// constant before the cast to the type of the argument, which is how a state type comes to hold a DECIMAL
+		// quantile parameter although the signature says DOUBLE, so the constant of the signature is handed to the
+		// bind callback as it is, the way finalize and combine hand over the constants of a state type. A signature
+		// is written by hand too, and unlike a state type it can hold what no bind has seen. It is accepted for
+		// these state types only, which are not all the state types finalize and combine bind:
+		// 1. The aggregate, bound above as the constant parameters bind it with every constant cast to the type of
+		//    its argument, holds a constant for each argument the signature holds one for.
+		// 2. Each constant has a type the aggregate takes for its argument without an explicit cast, see below. Only
+		//    then is the aggregate bound with the constants as they are.
+		// 3. That binding holds each constant again, under its type. This is a check that the signature is the
+		//    parameters of the state type that is returned, not what keeps a constant from the bind callback.
 		auto layout = bind_data->aggr.GetStateType(bind_data->bind_data.get());
 		auto held_constant = [&](idx_t arg_idx) {
 			auto held_entry = layout.constant_parameters.find(arg_idx);
@@ -895,8 +900,28 @@ unique_ptr<FunctionData> BindToAggregateState(INPUT &input) {
 			// as the state type holds it, see EncodeStateParameters and ParseStateParameters
 			return VariantValue::GetValue(held_entry->second.DefaultCastAs(LogicalType::VARIANT()));
 		};
+		// The bind callback is handed a constant only under a type that the overload takes for the argument without
+		// an explicit cast, as a call with a typed constant hands it over. That a constant casts to the type of its
+		// argument does not make it one: a VARCHAR[] casts to the DOUBLE[] of a list of quantiles, and no call with
+		// a VARCHAR[] binds to that overload. The overload is the declaration the aggregate was bound from, since
+		// the signature holds the argument types a bind callback left: an argument declared ANY takes every
+		// constant. This is narrower than what a call hands over: an untyped string literal reaches the bind
+		// callback as a VARCHAR whatever the type of the argument, and is refused here
+		auto &definition = bind_data->aggr.GetDefinition();
+		AggregateFunctionSet overload(definition->GetName());
+		overload.AddFunction(definition);
 		for (auto &entry : recorded_parameters) {
 			held_constant(entry.first);
+			auto call_types = argument_types;
+			call_types[entry.first] = entry.second.type();
+			if (!FunctionBinder::SelectFunction(context, overload, call_types, false, &decimal_width_limit)) {
+				throw BinderException("to_aggregate_state: signature argument %llu holds a constant of type %s, which "
+				                      "no call of %s binds to its %s argument without a cast",
+				                      entry.first + 1, entry.second.type().ToString(), function_name,
+				                      argument_types[entry.first].ToString());
+			}
+		}
+		for (auto &entry : recorded_parameters) {
 			constant_parameters[entry.first] = entry.second;
 		}
 		bind_data = bind_aggregate();
