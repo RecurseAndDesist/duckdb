@@ -447,13 +447,27 @@ public:
 	//!   statement that the pushdown looks at (RemotePushdownOptimizer::RewritesStatement) while a remote catalog
 	//!   is attached. It includes the questions of a statement nested in this one (PREPARE, EXECUTE), which is
 	//!   planned before the post-bind planner extensions of the outer statement are called.
-	//! - for every optimizer once this binder has bound a LogicalPlanStatement: its plan was planned elsewhere
-	//!   and may depend on any of them. A call before that bind succeeds, and the bind then throws in its place.
-	//!   A planner extension that disables optimizers has to leave such statements alone
+	//! - for every optimizer once this binder has bound a LogicalPlanStatement that does not carry the optimizers
+	//!   of its query. A call before that bind succeeds, and the bind then throws in its place. A planner
+	//!   extension that disables optimizers has to leave such statements alone
 	//!   (StatementType::LOGICAL_PLAN_STATEMENT).
 	//! The set lives as long as the binders of the query, and there is no call to enable an optimizer again. A
 	//! Planner plans one query: a second statement planned by the same Planner continues the record of the first
 	DUCKDB_API void DisableOptimizer(OptimizerType type);
+	//! The optimizers of the query of this binder, to look at. A plan that is handed to another planner takes
+	//! them along through a LogicalPlanStatement or through AdoptQueryOptimizers, which read them from the binder
+	DUCKDB_API const QueryOptimizers &GetQueryOptimizers() const;
+	//! Continues a query that the other binder planned: the optimizers disabled for that query are disabled for
+	//! this binder as well, and the optimizers that query has used count as used. Both sets are unions. An
+	//! Optimizer that runs on a plan needs a binder that planned the plan or that has adopted its optimizers:
+	//! over any other binder the set of the query and the record of what the plan relies on are missing.
+	//! The record is read now. To be called when the plan changes hands: what the other binder is asked
+	//! afterwards is not seen here.
+	//! Only the record is copied. An Optimizer over this binder also needs table indexes above those of the plan,
+	//! which the bind of a LogicalPlanStatement sets and this call does not.
+	//! Throws like DisableOptimizer if one side has disabled an optimizer that the other side has used, in
+	//! either direction, and then changes nothing
+	DUCKDB_API void AdoptQueryOptimizers(const Binder &planner);
 	void AddTableName(string table_name);
 	void AddReplacementScan(const Identifier &table_name, unique_ptr<TableRef> replacement);
 	const unordered_set<string> &GetTableNames();
@@ -545,9 +559,9 @@ private:
 	QueryOptimizers &GetQueryOptimizersMutable();
 	//! Plans the statement of the nested binder (PREPARE, EXECUTE) with the optimizers of the query of this binder
 	void ShareQueryOptimizers(Binder &nested_binder);
-	//! Records every optimizer as used, for a plan that was planned elsewhere (LogicalPlanStatement). Throws like
-	//! DisableOptimizer if an optimizer is disabled for the query of this binder
-	void UseEveryOptimizer();
+	//! Continues the query that the record belongs to. Not public: a record is read from its binder when the plan
+	//! leaves it (LogicalPlanStatement, AdoptQueryOptimizers), so that it cannot be older than the plan
+	void AdoptQueryOptimizers(const QueryOptimizers &planned);
 	//! Determine the depth of the binder
 	idx_t GetBinderDepth() const;
 	//! Increase the depth of the binder

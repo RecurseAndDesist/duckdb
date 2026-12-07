@@ -438,6 +438,10 @@ QueryOptimizers &Binder::GetQueryOptimizersMutable() {
 	return *global_binder_state->optimizers;
 }
 
+const QueryOptimizers &Binder::GetQueryOptimizers() const {
+	return *global_binder_state->optimizers;
+}
+
 void Binder::ShareQueryOptimizers(Binder &nested_binder) {
 	nested_binder.global_binder_state->optimizers = global_binder_state->optimizers;
 }
@@ -469,16 +473,17 @@ bool Binder::AnyOptimizerDisabled(std::initializer_list<OptimizerType> types) {
 
 //! The refusal to disable an optimizer for a query that binds a plan from elsewhere
 static DisableOptimizerException PlanStatementException(idx_t index) {
-	return DisableOptimizerException(
-	    "Optimizer \"%s\" cannot be disabled for this query: it binds a LogicalPlanStatement, "
-	    "whose plan may depend on any optimizer",
-	    OptimizerTypeToString(static_cast<OptimizerType>(index)));
+	return DisableOptimizerException("Optimizer \"%s\" cannot be disabled for this query: its plan was handed on as a "
+	                                 "LogicalPlanStatement that does not carry the optimizers of the query that "
+	                                 "planned it, and may depend on any optimizer",
+	                                 OptimizerTypeToString(static_cast<OptimizerType>(index)));
 }
 
 //! The refusal to disable an optimizer that the plan of the query may depend on
 static DisableOptimizerException OptimizerUsedException(const QueryOptimizers &optimizers, idx_t index) {
 	if (optimizers.used.all()) {
-		// only the plan of a LogicalPlanStatement has used every optimizer
+		// only a plan that was a LogicalPlanStatement without the optimizers of its query has used every optimizer:
+		// the one this binder binds, or one that a planner before it has bound
 		return PlanStatementException(index);
 	}
 	// e.g. the lateral unnest that was planned over its left rows needs the filter pushdown that follows
@@ -499,14 +504,21 @@ void Binder::DisableOptimizer(OptimizerType type) {
 	optimizers.disabled.set(index);
 }
 
-void Binder::UseEveryOptimizer() {
+void Binder::AdoptQueryOptimizers(const Binder &planner) {
+	AdoptQueryOptimizers(planner.GetQueryOptimizers());
+}
+
+void Binder::AdoptQueryOptimizers(const QueryOptimizers &planned) {
 	auto &optimizers = GetQueryOptimizersMutable();
+	// a query has one answer per optimizer: what one side disabled, the other side must not have planned with
+	auto refused = (optimizers.disabled & planned.used) | (planned.disabled & optimizers.used);
 	for (idx_t index = 0; index < QueryOptimizers::CAPACITY; index++) {
-		if (optimizers.disabled[index]) {
-			throw PlanStatementException(index);
+		if (refused.test(index)) {
+			throw OptimizerUsedException(planned, index);
 		}
 	}
-	optimizers.used.set();
+	optimizers.disabled |= planned.disabled;
+	optimizers.used |= planned.used;
 }
 
 void Binder::SetCanContainNulls(bool can_contain_nulls_p) {
