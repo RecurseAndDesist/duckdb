@@ -705,6 +705,13 @@ static unique_ptr<BaseStatistics> ReadStatisticsInternal(const FileMetaData &fil
 	return ReadColumnStatistics(file_meta_data, root_schema.children[file_col_idx], parquet_options);
 }
 
+unique_ptr<BaseStatistics> ParquetReader::ReadStatistics(idx_t file_col_idx) {
+	if (!can_use_metadata_statistics || file_col_idx >= root_schema->children.size()) {
+		return nullptr;
+	}
+	return ReadStatisticsInternal(*GetFileMetadata(), *root_schema, parquet_options, file_col_idx);
+}
+
 unique_ptr<BaseStatistics> ParquetReader::ReadStatistics(const Identifier &name) {
 	if (!can_use_metadata_statistics) {
 		return nullptr;
