@@ -1,15 +1,19 @@
 #include "catch.hpp"
 #include "test_helpers.hpp"
+#include "duckdb/common/atomic.hpp"
 #include "duckdb/common/multi_file/table_function_multi_file.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
+
+#include <thread>
 
 using namespace duckdb;
 
 namespace {
-//! Binds the columns a, B, c and a second b
-unique_ptr<FunctionData> LookupTestBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &return_types,
-                                        vector<Identifier> &names) {
-	for (auto &name : {"a", "B", "c", "b"}) {
+//! Binds the columns a, B, c and a second b - or, for the file "renamed", four columns of other names
+unique_ptr<FunctionData> LookupTestBind(ClientContext &, TableFunctionBindInput &input,
+                                        vector<LogicalType> &return_types, vector<Identifier> &names) {
+	auto renamed = input.inputs[0].GetValue<string>() == "renamed";
+	for (auto &name : renamed ? vector<string> {"c", "x", "y", "a"} : vector<string> {"a", "B", "c", "b"}) {
 		names.emplace_back(name);
 		return_types.push_back(LogicalType::BIGINT);
 	}
@@ -36,30 +40,35 @@ int64_t Position(unique_ptr<BaseStatistics> stats) {
 int64_t Position(optional_idx position) {
 	return position.IsValid() ? NumericCast<int64_t>(position.GetIndex()) : -1;
 }
+
+shared_ptr<TableFunctionFileReader> BindLookupTestReader(ClientContext &context, const string &file) {
+	TableFunction function("lookup_test", {LogicalType::VARCHAR}, LookupTestScan, LookupTestBind);
+	function.statistics = LookupTestStatistics;
+	auto reader = make_shared_ptr<TableFunctionFileReader>(function, OpenFileInfo(file), named_argument_map_t(),
+	                                                       TableFunctionMultiFileSettings());
+	reader->BindFunction(context, TableFunctionFileReaderOptions(), MultiFileOptions(), true);
+	return reader;
+}
 } // namespace
 
-// SQL does not reach this: a scan only asks the readers it bound with schema_only for statistics. A reader that is
-// bound without it, as a caller of this interface outside of the multi-file scan can, has no index of its names
-TEST_CASE("A wrapped file reader finds the statistics of a column by name with and without an index", "[multifile]") {
+// This is a C++ test because SQL reaches none of it. No registered function calls FindColumn on a reader, binds two
+// columns of the same name, binds one reader twice or changes the columns of a reader that was asked. No statement
+// has two threads ask one reader. And no statement can see whether a reader holds an index that nobody asked for
+TEST_CASE("A file reader indexes its names when a column is first looked up by name", "[multifile]") {
 	DuckDB db(nullptr);
 	Connection con(db);
 	con.BeginTransaction();
 	auto &context = *con.context;
-	TableFunction function("lookup_test", {LogicalType::VARCHAR}, LookupTestScan, LookupTestBind);
-	function.statistics = LookupTestStatistics;
-	TableFunctionFileReaderOptions options;
-	MultiFileOptions file_options;
-	auto reader = make_shared_ptr<TableFunctionFileReader>(function, OpenFileInfo("lookup-test"),
-	                                                       named_argument_map_t(), TableFunctionMultiFileSettings());
-
-	auto schema_only = GENERATE(true, false);
-	reader->BindFunction(context, options, file_options, schema_only);
-	REQUIRE((reader->name_index != nullptr) == schema_only);
+	auto reader = BindLookupTestReader(context, "lookup-test");
 	auto union_data = reader->GetUnionData(1);
-	REQUIRE((union_data->Cast<TableFunctionUnionData>().name_index != nullptr) == schema_only);
 
-	// names compare case-insensitively and of two columns with the same name the first is found
-	vector<pair<string, int64_t>> expected {{"a", 0}, {"A", 0}, {"B", 1}, {"b", 1}, {"c", 2}, {"d", -1}, {"", -1}};
+	// binding a file builds no index, also not when the file is bound for the schema of a scan
+	REQUIRE(!reader->name_index.Find(Identifier("a")).IsValid());
+	REQUIRE(!reader->column_name_index.Find(Identifier("a")).IsValid());
+	REQUIRE(!union_data->column_name_index.Find(Identifier("a")).IsValid());
+
+	// of two columns with the same name the first is found
+	vector<pair<string, int64_t>> expected {{"a", 0}, {"b", 1}, {"c", 2}};
 	for (auto &entry : expected) {
 		Identifier name(entry.first);
 		REQUIRE(Position(reader->GetStatistics(context, name)) == entry.second);
@@ -68,28 +77,45 @@ TEST_CASE("A wrapped file reader finds the statistics of a column by name with a
 		REQUIRE(Position(union_data->FindColumn(name)) == entry.second);
 	}
 
-	// union data that is filled in by hand has no index either
-	TableFunctionUnionData manual(OpenFileInfo("lookup-test"));
-	manual.names = {"x", "y"};
-	manual.bind_data = reader->bind_data;
-	manual.statistics = LookupTestStatistics;
-	REQUIRE(Position(manual.GetStatistics(context, Identifier("Y"))) == 1);
-	REQUIRE(Position(manual.GetStatistics(context, Identifier("a"))) == -1);
+	// the lookups were answered by an index
+	REQUIRE(Position(reader->name_index.Find(Identifier("c"))) == 2);
+	REQUIRE(Position(reader->column_name_index.Find(Identifier("c"))) == 2);
+	REQUIRE(Position(union_data->column_name_index.Find(Identifier("c"))) == 2);
+
+	// a column that is added to a reader that was asked is found, as the virtual columns of a scan are
+	reader->columns.emplace_back("d", LogicalType::BIGINT);
+	REQUIRE(Position(reader->FindColumn(Identifier("d"))) == 4);
+
+	// a reader that is bound again answers for the names of that bind
+	reader->file = OpenFileInfo("renamed");
+	reader->BindFunction(context, TableFunctionFileReaderOptions(), MultiFileOptions(), true);
+	REQUIRE(Position(reader->GetStatistics(context, Identifier("a"))) == 3);
+	REQUIRE(Position(reader->FindColumn(Identifier("a"))) == 3);
+	REQUIRE(Position(reader->GetStatistics(context, Identifier("b"))) == -1);
+	REQUIRE(Position(reader->FindColumn(Identifier("b"))) == -1);
 }
 
-TEST_CASE("A wrapped function without statistics gets no index", "[multifile]") {
+TEST_CASE("Several threads look up the columns of one file reader by name", "[multifile]") {
 	DuckDB db(nullptr);
 	Connection con(db);
 	con.BeginTransaction();
 	auto &context = *con.context;
-	TableFunction function("lookup_test", {LogicalType::VARCHAR}, LookupTestScan, LookupTestBind);
-	TableFunctionFileReaderOptions options;
-	MultiFileOptions file_options;
-	auto reader = make_shared_ptr<TableFunctionFileReader>(function, OpenFileInfo("lookup-test"),
-	                                                       named_argument_map_t(), TableFunctionMultiFileSettings());
-	reader->BindFunction(context, options, file_options, true);
-	REQUIRE(!reader->name_index);
-	REQUIRE(!reader->GetStatistics(context, Identifier("a")));
-	REQUIRE(!reader->GetUnionData(1)->GetStatistics(context, Identifier("a")));
-	REQUIRE(Position(reader->FindColumn(Identifier("C"))) == 2);
+	auto reader = BindLookupTestReader(context, "lookup-test");
+	auto union_data = reader->GetUnionData(1);
+
+	atomic<idx_t> correct {0};
+	vector<std::thread> threads;
+	for (idx_t t = 0; t < 8; t++) {
+		threads.emplace_back([&]() {
+			Identifier name("c");
+			if (Position(reader->GetStatistics(context, name)) == 2 && Position(reader->FindColumn(name)) == 2 &&
+			    Position(union_data->GetStatistics(context, name)) == 2) {
+				correct++;
+			}
+		});
+	}
+	for (auto &thread : threads) {
+		thread.join();
+	}
+	REQUIRE(correct == 8);
 }

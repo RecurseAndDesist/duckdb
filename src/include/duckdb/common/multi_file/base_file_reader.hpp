@@ -11,6 +11,8 @@
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/identifier.hpp"
 #include "duckdb/common/insertion_order_preserving_map.hpp"
+#include "duckdb/common/atomic.hpp"
+#include "duckdb/common/mutex.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/column_index.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
@@ -43,18 +45,40 @@ public:
 
 //! The position of every column of a file by name. The optimizer asks for the statistics of each column of a scan
 //! separately and has to find that column in every file it asks, so those files index their names rather than walk
-//! them per request. An index is built by whoever is asked: no reader carries one for the columns it scans.
+//! them per request. A file that is never asked for a column by name never builds its index.
 //! Names compare case-insensitively, as identifiers do, and of two columns with the same name the first wins
 class ColumnNameIndex {
+public:
+	ColumnNameIndex() = default;
+	DUCKDB_API ColumnNameIndex(const ColumnNameIndex &other);
+	DUCKDB_API ColumnNameIndex &operator=(const ColumnNameIndex &other);
+
 public:
 	//! Index the given names - called again whenever the names change
 	DUCKDB_API void Build(const vector<MultiFileColumnDefinition> &columns);
 	DUCKDB_API void Build(const vector<Identifier> &names);
 	DUCKDB_API void Build(const vector<string> &names);
-	//! The position of the column with the given name, or an invalid index when there is none
+	//! The position of the column with the given name among the names that were indexed, or an invalid index when
+	//! there is none
 	DUCKDB_API optional_idx Find(const Identifier &name) const;
+	//! The position of the column with the given name among the given names, or an invalid index when there is none.
+	//! The names are indexed by the first call, and again by a call that finds their number changed. Any number of
+	//! threads can ask while the names do not change
+	DUCKDB_API optional_idx Find(const vector<MultiFileColumnDefinition> &columns, const Identifier &name);
+	DUCKDB_API optional_idx Find(const vector<Identifier> &names, const Identifier &name);
+	DUCKDB_API optional_idx Find(const vector<string> &names, const Identifier &name);
 
 private:
+	template <class T>
+	void BuildInternal(const vector<T> &names);
+	template <class T>
+	optional_idx FindInternal(const vector<T> &names, const Identifier &name);
+
+private:
+	//! Held while the names are indexed
+	mutable mutex lock;
+	//! The number of names that are indexed - set once "positions" holds them, invalid until then
+	atomic<idx_t> indexed_count {DConstants::INVALID_INDEX};
 	identifier_map_t<idx_t> positions;
 };
 
@@ -90,13 +114,14 @@ public:
 	vector<MultiFileGlobalIndex> filter_global_indices;
 	//! Counts the file against the open file budget of read-ahead until the reader closes it
 	shared_ptr<ReadAheadOpenFile> read_ahead_open_file;
+	//! The position of each column by name - FindColumn fills it on its first call, and is how it is asked
+	mutable ColumnNameIndex column_name_index;
 
 public:
 	const vector<MultiFileColumnDefinition> &GetColumns() const {
 		return columns;
 	}
-	//! The position of the first column with the given name in "columns", or an invalid index when there is none.
-	//! This walks the columns - a reader that is asked for many of them keeps a ColumnNameIndex
+	//! The position of the first column with the given name in "columns", or an invalid index when there is none
 	DUCKDB_API optional_idx FindColumn(const Identifier &name) const;
 	const string &GetFileName() const {
 		return file.path;
@@ -185,12 +210,13 @@ public:
 	shared_ptr<BaseFileReader> reader;
 	vector<string> names;
 	vector<LogicalType> types;
+	//! The position of each column by name - FindColumn fills it on its first call, and is how it is asked
+	mutable ColumnNameIndex column_name_index;
 
 	const string &GetFileName() {
 		return file.path;
 	}
-	//! The position of the first column with the given name in "names", or an invalid index when there is none.
-	//! This walks the names
+	//! The position of the first column with the given name in "names", or an invalid index when there is none
 	DUCKDB_API optional_idx FindColumn(const Identifier &name) const;
 
 	virtual optional_idx TryGetCardinalityEstimate() const {

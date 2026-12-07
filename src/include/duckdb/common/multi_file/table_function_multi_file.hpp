@@ -229,8 +229,6 @@ public:
 	}
 
 	optional_idx cardinality;
-	//! The position of each of the names - the index of the reader this union data was taken from, if it has one
-	shared_ptr<const ColumnNameIndex> name_index;
 	//! The bind data of the wrapped function for this file. It is used to combine the schemas of several files, and
 	//! kept afterwards so that the bind that reads the file can reuse what this one read from it
 	shared_ptr<FunctionData> bind_data;
@@ -276,8 +274,7 @@ public:
 	//! Bind the wrapped table function over this file - this sets up the columns of the reader.
 	//! When the schema of the scan is known upfront, the file is bound against that schema
 	//! When schema_only is set the file is bound only to determine the schema of the scan and is not read with the
-	//! resulting bind data - only such a bind indexes the names for GetStatistics.
-	//! file_bind_data is what an earlier bind of this same file produced, if there was one
+	//! resulting bind data. file_bind_data is what an earlier bind of this same file produced, if there was one
 	void BindFunction(ClientContext &context, const TableFunctionFileReaderOptions &options,
 	                  const MultiFileOptions &file_options, bool schema_only = false,
 	                  optional_ptr<const FunctionData> file_bind_data = nullptr);
@@ -298,10 +295,8 @@ public:
 	//! The names/types the wrapped function bound to for this file
 	vector<Identifier> names;
 	vector<LogicalType> types;
-	//! The position of each of the names, for the statistics of a column. BindFunction builds it for a schema_only
-	//! bind, whose reader and union data a scan asks for statistics, and leaves it unset for a bind that scans
-	//! the file - GetStatistics then walks the names
-	shared_ptr<const ColumnNameIndex> name_index;
+	//! The position of each of the names, for the statistics of a column - GetStatistics fills it on its first call
+	ColumnNameIndex name_index;
 	//! The cardinality estimate of the wrapped function for this file (if it has one)
 	optional_idx cardinality;
 	//! The virtual columns that are read, as a map of the index they are projected in to their virtual column id
