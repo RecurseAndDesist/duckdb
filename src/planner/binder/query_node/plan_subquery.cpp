@@ -34,7 +34,6 @@
 #include "duckdb/function/scalar/generic_functions.hpp"
 #include "duckdb/function/scalar/struct_functions.hpp"
 #include "duckdb/main/settings.hpp"
-#include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression/bound_unnest_expression.hpp"
 
@@ -863,14 +862,7 @@ static BindingReplacementGraph PlanLateralUnnest(Binder &binder, unique_ptr<Logi
 		return replacements;
 	}
 	auto &join = op->Cast<LogicalDependentJoin>();
-	if (join.join_type != JoinType::INNER || join.any_join ||
-	    Optimizer::OptimizerDisabled(binder.context, OptimizerType::UNNEST_REWRITER)) {
-		return replacements;
-	}
-	if (Optimizer::OptimizerDisabled(binder.context, OptimizerType::FILTER_PUSHDOWN) ||
-	    Settings::Get<DebugDisableOptimizerSetting>(binder.context)) {
-		// a filter on the left columns above the join guards the list: the join does not unnest the rows that the
-		// filter removes. Above an UNNEST that takes the filter pushdown
+	if (join.join_type != JoinType::INNER || join.any_join) {
 		return replacements;
 	}
 	const auto original_bindings = join.children[0]->GetColumnBindings();
@@ -934,6 +926,14 @@ static BindingReplacementGraph PlanLateralUnnest(Binder &binder, unique_ptr<Logi
 		// the ON condition becomes a filter over the joined rows. The join does not evaluate its condition once for
 		// every one of them, so only a condition that gives the same result however often and on whichever of these
 		// rows it is evaluated can move there
+		return replacements;
+	}
+	// the optimizers are asked about last and together, for a join that is rewritten if both are enabled: the query
+	// depends on both then, and on neither otherwise (Binder::AnyOptimizerDisabled)
+	if (Settings::Get<DebugDisableOptimizerSetting>(binder.context) ||
+	    binder.AnyOptimizerDisabled({OptimizerType::UNNEST_REWRITER, OptimizerType::FILTER_PUSHDOWN})) {
+		// the filter pushdown: a filter on the left columns above the join guards the list, the join does not unnest
+		// the rows that the filter removes. Above an UNNEST that takes the filter pushdown
 		return replacements;
 	}
 

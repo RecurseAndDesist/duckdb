@@ -89,6 +89,12 @@ public:
 	explicit RemotePushdownOptimizer(optional_ptr<RemotePushdownOptimizer> parent);
 
 	void Rewrite(unique_ptr<SQLStatement> &statement);
+	//! Whether Rewrite looks at the statement at all: a SELECT, INSERT, DELETE, UPDATE or MERGE INTO, a CREATE or
+	//! DROP of a table, view, schema, index, sequence, type, macro or table macro, an ALTER of the types
+	//! ALTER_TABLE, ALTER_VIEW, ALTER_SEQUENCE, CHANGE_OWNERSHIP, SET_COMMENT and SET_COLUMN_COMMENT, and the
+	//! EXPLAIN of one of those. Not an ALTER_SCHEMA, ALTER_MACRO or ALTER_DATABASE. Rewrite returns at once for
+	//! every other statement, and the Optimizer does not ask about the pushdown for them
+	static bool RewritesStatement(const SQLStatement &statement);
 
 	//! Drop the given catalog qualifier from every name in the tree. A two-part name (e.g. "db1.t") parses as
 	//! schema.name, so the catalog can sit in either slot

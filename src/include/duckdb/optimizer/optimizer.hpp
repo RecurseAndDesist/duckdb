@@ -31,8 +31,10 @@ public:
 	unique_ptr<LogicalOperator> LowerMandatoryAggregateRewrites(unique_ptr<LogicalOperator> plan);
 	//! Return a reference to the client context of this optimizer
 	ClientContext &GetContext();
-	//! Whether the specific optimizer is disabled
+	//! Whether the specific optimizer is disabled for the query of this Optimizer's binder. Asks the binder, which
+	//! records an answer of "enabled": Binder::DisableOptimizer refuses that optimizer from then on
 	bool OptimizerDisabled(OptimizerType type);
+	//! Whether the specific optimizer is disabled by the settings. For code that asks without a Binder
 	static bool OptimizerDisabled(ClientContext &context, OptimizerType type);
 
 	//! Pre-binder statement-level optimization pass

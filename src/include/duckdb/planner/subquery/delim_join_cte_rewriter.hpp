@@ -29,10 +29,12 @@ private:
 	BindingReplacementGraph MaterializeDelimJoinAsCTE(unique_ptr<LogicalOperator> &plan, LogicalOperator &rewrite_root,
 	                                                  bool null_rejecting_filter_above, bool preserve_evidence_side,
 	                                                  bool preserve_nested_evidence_side);
+	//! Whether the generated domains are eliminated. Asked where the answer is used: when a delim join is rewritten,
+	//! and for the generated domains when there is one
+	bool CTEDeliminatorEnabled();
 
 private:
 	Binder &binder;
-	bool cte_deliminator_enabled;
 	vector<TableIndex> generated_dedup_cte_indexes;
 	set<TableIndex> marker_indexes;
 	set<TableIndex> preserve_marker_indexes;
