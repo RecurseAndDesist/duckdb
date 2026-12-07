@@ -545,6 +545,7 @@ void HTTPParams::Initialize(Context &context) {
 	// a session's own value wins over the database's
 	retry_quota_throttled = Settings::Get<HTTPRetryQuotaThrottledSetting>(context);
 	retry_throttled_wait_ms = Settings::Get<HTTPRetryThrottledWaitMsSetting>(context);
+	retry_deadline_ms = context.GetRetryDeadline();
 }
 
 unique_ptr<HTTPParams> HTTPUtil::InitializeParameters(DatabaseInstance &db, const string &url) {

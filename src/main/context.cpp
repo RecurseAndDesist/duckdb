@@ -2,6 +2,7 @@
 
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/time_point.hpp"
 #include "duckdb/logging/log_manager.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_config.hpp"
@@ -292,6 +293,30 @@ bool Context::IsClient() const {
 
 bool Context::IsInterrupted() const {
 	return context && context->IsInterrupted();
+}
+
+optional_idx Context::GetRetryDeadline() const {
+	const auto deadline = retry_deadline.load();
+	return deadline == DConstants::INVALID_INDEX ? optional_idx() : optional_idx(deadline);
+}
+
+void Context::SetRetryDeadline(optional_idx deadline) {
+	retry_deadline = deadline.IsValid() ? deadline.GetIndex() : DConstants::INVALID_INDEX;
+}
+
+RetryDeadlineScope::RetryDeadlineScope(Context &context_p, idx_t retry_ms)
+    : context(context_p), previous(context_p.GetRetryDeadline()),
+      deadline(MinValue<idx_t>(NumericCast<idx_t>(TimePoint::GetTickMs()) + retry_ms,
+                               previous.IsValid() ? previous.GetIndex() : NumericLimits<idx_t>::Maximum())) {
+	context.SetRetryDeadline(deadline);
+}
+
+RetryDeadlineScope::~RetryDeadlineScope() {
+	context.SetRetryDeadline(previous);
+}
+
+bool RetryDeadlineScope::Passed() const {
+	return NumericCast<idx_t>(TimePoint::GetTickMs()) >= deadline;
 }
 
 CatalogTransaction Context::GetSystemCatalogTransaction() {

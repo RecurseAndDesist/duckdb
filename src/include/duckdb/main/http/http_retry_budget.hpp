@@ -10,6 +10,7 @@
 
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/mutex.hpp"
+#include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/time_point.hpp"
 #include <functional>
@@ -209,6 +210,9 @@ private:
 	const bool retry_quota_throttled;
 	//! Smallest base wait of throttled retries.
 	const uint64_t retry_throttled_wait_ms;
+	//! The time after which no retry is admitted, if any. A retry is not admitted either when its back-off would
+	//! end after it.
+	const optional_idx retry_deadline_ms;
 	//! Who settles the outcome with the quota.
 	const HTTPRetryOutcomeOwner owner;
 
