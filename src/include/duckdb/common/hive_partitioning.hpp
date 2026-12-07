@@ -24,6 +24,8 @@ struct HivePartitioningFilterInfo {
 	Identifier filename_column;
 	bool hive_enabled;
 	bool filename_enabled;
+	//! The directory below which partitions are parsed (empty: the whole path), see HivePartitioning::Parse
+	string hive_partitioning_root;
 };
 
 class HivePartitioning {
