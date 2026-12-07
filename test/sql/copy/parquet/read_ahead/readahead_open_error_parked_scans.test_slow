@@ -1,0 +1,48 @@
+# name: test/sql/copy/parquet/read_ahead/readahead_open_error_parked_scans.test_slow
+# description: A failed async file open wakes the parked scans without holding the lock of the scan
+# group: [read_ahead]
+
+require parquet
+
+# Scans park on the read-ahead only under the affinity policy, which a machine that reports at most four cores
+# selects only when parallelism is verified. Such a machine also starts too few async threads by default for the
+# deadlock this test guards against, so both thread counts are pinned
+statement ok
+SET threads=16
+
+statement ok
+SET async_threads=256
+
+statement ok
+PRAGMA verify_parallelism
+
+# 64 files with the columns (a, c)
+loop i 0 64
+
+statement ok
+COPY (SELECT range::INT a, range::INT c FROM range(20000)) TO '{TEST_DIR}/open_error_{i}.parquet' (FORMAT PARQUET);
+
+endloop
+
+# one file without the column c. It sorts 57th of the 65 files, so most of the others are open when it fails
+statement ok
+COPY (SELECT 88::INT b, 84::INT a) TO '{TEST_DIR}/open_error_5x.parquet' (FORMAT PARQUET);
+
+# The scan fails when it opens that file, while other files are being read and scan tasks are parked on them.
+# The test runner reads the progress of every query, which takes the scan's lock while it holds the executor's lock.
+# Waking the parked scans takes the executor's lock, so a wake under the scan's lock deadlocks the two threads.
+# No thread is left to see an interrupt then: such a regression ends with the timeout of the test runner
+loop i 0 300
+
+statement error
+SELECT sum(c) FROM '{TEST_DIR}/open_error_*.parquet'
+----
+schema mismatch in glob: column "c" was read from the original file
+
+endloop
+
+# a column that every file has is read
+query II
+SELECT count(*), sum(a) FROM '{TEST_DIR}/open_error_*.parquet'
+----
+1280001	12799360084
