@@ -44,7 +44,10 @@ struct QuantileValue {
 	hugeint_t scaling;
 
 	inline bool operator==(const QuantileValue &other) const {
-		return val == other.val;
+		//	A DECIMAL fraction selects its element with integer arithmetic and a DOUBLE fraction with floating point
+		//	arithmetic, so two fractions of one value and two types can select two elements.
+		//	Values of two types compare after a cast to a common type, which would make them one fraction.
+		return val.type() == other.val.type() && val == other.val;
 	}
 };
 
