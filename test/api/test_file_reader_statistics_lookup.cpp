@@ -67,6 +67,14 @@ TEST_CASE("A wrapped file reader finds the statistics of a column by name with a
 		REQUIRE(Position(reader->FindColumn(name)) == entry.second);
 		REQUIRE(Position(union_data->FindColumn(name)) == entry.second);
 	}
+
+	// union data that is filled in by hand has no index either
+	TableFunctionUnionData manual(OpenFileInfo("lookup-test"));
+	manual.names = {"x", "y"};
+	manual.bind_data = reader->bind_data;
+	manual.statistics = LookupTestStatistics;
+	REQUIRE(Position(manual.GetStatistics(context, Identifier("Y"))) == 1);
+	REQUIRE(Position(manual.GetStatistics(context, Identifier("a"))) == -1);
 }
 
 TEST_CASE("A wrapped function without statistics gets no index", "[multifile]") {

@@ -38,11 +38,12 @@ unique_ptr<BaseStatistics> BaseFileReader::GetStatistics(ClientContext &context,
 }
 
 optional_idx BaseFileReader::FindColumn(const Identifier &name) const {
-	auto position = column_name_index.Find(name);
-	// a stale index would point at another column
-	D_ASSERT(!position.IsValid() ||
-	         (position.GetIndex() < columns.size() && columns[position.GetIndex()].name == name));
-	return position;
+	for (idx_t i = 0; i < columns.size(); i++) {
+		if (columns[i].name == name) {
+			return i;
+		}
+	}
+	return optional_idx();
 }
 
 unique_ptr<BaseStatistics> BaseFileReader::GetVirtualColumnStatistics(ClientContext &context,
@@ -83,9 +84,12 @@ unique_ptr<BaseStatistics> BaseUnionData::GetStatistics(ClientContext &context, 
 }
 
 optional_idx BaseUnionData::FindColumn(const Identifier &name) const {
-	auto position = column_name_index.Find(name);
-	D_ASSERT(!position.IsValid() || (position.GetIndex() < names.size() && names[position.GetIndex()] == name));
-	return position;
+	for (idx_t i = 0; i < names.size(); i++) {
+		if (names[i] == name) {
+			return i;
+		}
+	}
+	return optional_idx();
 }
 
 } // namespace duckdb
