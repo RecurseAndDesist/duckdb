@@ -35,7 +35,8 @@
     {
       "reason": "Checks the plan of an executed query through the profiler output.",
       "paths": [
-        "test/optimizer/partial_aggregate_pushdown_serialized_plan.test"
+        "test/optimizer/partial_aggregate_pushdown_serialized_plan.test",
+        "test/sql/aggregate/aggregates/quantile_fraction_types_serialized_plan.test"
       ]
     },
     {
