@@ -201,6 +201,9 @@ public:
 
 	//! Push an error onto the async executor
 	void PushError(ErrorData error);
+	//! Wake every scan that waits for progress, so that it finds the pushed error. Resuming a parked scan reschedules
+	//! its task, which takes the executor's lock: not to be called under a lock that a progress read takes
+	void SignalError();
 
 	//! Schedule a file-open closure on the async pool, opening files ahead of decoding
 	//! cancel_fn runs instead when the open is retired without running, and must settle whatever a scan waits on

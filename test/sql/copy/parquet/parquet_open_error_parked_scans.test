@@ -1,0 +1,34 @@
+# name: test/sql/copy/parquet/parquet_open_error_parked_scans.test
+# description: A file fails to open while other tasks of the scan are parked on the read-ahead
+# group: [parquet]
+
+require parquet
+
+# 64 files with the columns (a, c)
+loop i 0 64
+
+statement ok
+COPY (SELECT range::INT a, range::INT c FROM range(20000)) TO '{TEST_DIR}/open_error_{i}.parquet' (FORMAT PARQUET);
+
+endloop
+
+# one file in the middle of the glob order has no column c
+statement ok
+COPY (SELECT 88::INT b, 84::INT a) TO '{TEST_DIR}/open_error_5x.parquet' (FORMAT PARQUET);
+
+# the scan fails when it opens that file, while other files are being read and scan tasks wait for them.
+# The test runner reads the progress of every query, which takes the lock of the scan
+loop i 0 100
+
+statement error
+SELECT sum(c) FROM '{TEST_DIR}/open_error_*.parquet'
+----
+schema mismatch in glob: column "c" was read from the original file
+
+endloop
+
+# a column that every file has is read
+query II
+SELECT count(*), sum(a) FROM '{TEST_DIR}/open_error_*.parquet'
+----
+1280001	12799360084
