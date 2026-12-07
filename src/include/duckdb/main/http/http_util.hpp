@@ -49,6 +49,8 @@ struct HTTPParams {
 	bool retry_quota_throttled = true;
 	//! Smallest base wait of the back-off between throttled retries (http_retry_throttled_wait_ms)
 	uint64_t retry_throttled_wait_ms = 0;
+	//! The time (TimePoint::GetTickMs) after which a request is not retried, if the operation has a deadline
+	optional_idx retry_deadline_ms;
 	bool keep_alive = DEFAULT_KEEP_ALIVE;
 	bool follow_location = true;
 	bool override_verify_ssl = false;

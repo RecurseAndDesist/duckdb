@@ -1002,3 +1002,105 @@ TEST_CASE("HTTP params take the throttled retry settings of the session", "[http
 	Connection third(db);
 	REQUIRE_FALSE(params(third)->retry_quota_throttled);
 }
+
+TEST_CASE("HTTP retries are not admitted past the retry deadline of the operation", "[http]") {
+	HTTPUtil http_util;
+	HTTPParams params(http_util);
+	params.retries = 3;
+	params.retry_wait_ms = 0;
+	auto run = [&](const HTTPRetryDecision &decision) {
+		HTTPRetryBudget budget(params);
+		idx_t attempts = 0;
+		budget.Run([&]() {
+			attempts++;
+			return decision;
+		});
+		return attempts;
+	};
+	const auto now = NumericCast<idx_t>(TimePoint::GetTickMs());
+	// a deadline that has passed admits no retry, of any kind: the first attempt is the only one
+	params.retry_deadline_ms = now - 1;
+	REQUIRE(run(HTTPRetryDecision::Throttled()) == 1);
+	REQUIRE(run(HTTPRetryDecision::Retry()) == 1);
+	REQUIRE(run(HTTPRetryDecision::Transient()) == 1);
+	// a corrected re-send is not a retry: it waits for nothing and is sent whatever the deadline
+	REQUIRE(run(HTTPRetryDecision::Correction()) == 1 + HTTPRetryBudget::MAX_CORRECTIONS);
+
+#ifndef DUCKDB_NO_THREADS
+	// without a deadline, and with one that is far away, every retry is admitted
+	const auto all_attempts = 1 + 3 + HTTPRetryBudget::THROTTLE_EXTRA_RETRIES;
+	params.retry_deadline_ms = optional_idx();
+	REQUIRE(run(HTTPRetryDecision::Throttled()) == all_attempts);
+	params.retry_deadline_ms = now + 60000;
+	REQUIRE(run(HTTPRetryDecision::Throttled()) == all_attempts);
+	// a retry whose back-off ends after the deadline is not admitted either, and is not waited for
+	params.retry_wait_ms = 2000;
+	params.retry_deadline_ms = NumericCast<idx_t>(TimePoint::GetTickMs()) + 500;
+	const auto start = std::chrono::steady_clock::now();
+	REQUIRE(run(HTTPRetryDecision::Throttled()) == 1);
+	REQUIRE(std::chrono::steady_clock::now() - start < std::chrono::milliseconds(500));
+	// the Retry-After of the server counts for it
+	params.retry_wait_ms = 0;
+	params.retry_deadline_ms = NumericCast<idx_t>(TimePoint::GetTickMs()) + 500;
+	HTTPRetryBudget budget(params);
+	idx_t attempts = 0;
+	budget.Run([&]() {
+		attempts++;
+		return HTTPRetryDecision::Throttled("5");
+	});
+	REQUIRE(attempts == 1);
+#endif
+}
+
+TEST_CASE("HTTP params take the retry deadline of their context", "[http]") {
+	DuckDB db(nullptr);
+	auto params = [](Connection &con) {
+		// a provider that replaces the built-in one reads secrets while it initializes the parameters
+		con.BeginTransaction();
+		auto result = HTTPUtil::Get(*con.context->db).InitializeParameters(*con.context, "http://localhost/");
+		con.Commit();
+		return result;
+	};
+	Connection con(db);
+	REQUIRE(!params(con)->retry_deadline_ms.IsValid());
+	con.context->GetContext().SetRetryDeadline(12345);
+	REQUIRE(params(con)->retry_deadline_ms.GetIndex() == 12345);
+	// the deadline belongs to the client: the parameters of another connection have none
+	Connection other(db);
+	REQUIRE(!params(other)->retry_deadline_ms.IsValid());
+	con.context->GetContext().SetRetryDeadline(optional_idx());
+	REQUIRE(!params(con)->retry_deadline_ms.IsValid());
+}
+
+TEST_CASE("A nested retry deadline scope only tightens, and a scope judges its own deadline", "[http]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &services = con.context->GetContext();
+	const idx_t hour_ms = 3600000;
+	{
+		RetryDeadlineScope outer(services, hour_ms);
+		const auto outer_deadline = services.GetRetryDeadline().GetIndex();
+		REQUIRE(!outer.Passed());
+		{
+			// a nested scope that ends earlier tightens the deadline
+			RetryDeadlineScope inner(services, 0);
+			const auto inner_deadline = services.GetRetryDeadline().GetIndex();
+			REQUIRE(inner_deadline < outer_deadline);
+			REQUIRE(inner.Passed());
+			// the outer scope is not over because the context holds a deadline that is
+			REQUIRE(!outer.Passed());
+			{
+				// one that would end later keeps the deadline that is in place, and ends with it
+				RetryDeadlineScope later(services, hour_ms);
+				REQUIRE(services.GetRetryDeadline().GetIndex() == inner_deadline);
+				REQUIRE(later.Passed());
+			}
+			REQUIRE(services.GetRetryDeadline().GetIndex() == inner_deadline);
+			// another operation on the client that takes the deadline away does not give the scope more time
+			services.SetRetryDeadline(optional_idx());
+			REQUIRE(inner.Passed());
+		}
+		REQUIRE(services.GetRetryDeadline().GetIndex() == outer_deadline);
+	}
+	REQUIRE(!services.GetRetryDeadline().IsValid());
+}

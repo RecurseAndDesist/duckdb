@@ -1,7 +1,9 @@
 #include "duckdb/execution/operator/persistent/copy_output_lifecycle.hpp"
 
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/filename_pattern.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/context.hpp"
 
 #include <algorithm>
 
@@ -17,10 +19,15 @@ CopyOutputLifecycle::~CopyOutputLifecycle() {
 	}
 }
 
-CopyOutputOwnership CopyOutputLifecycle::GetOwnership(const string &path) const {
+CopyOutputOwnership CopyOutputLifecycle::GetOwnership(const string &path, FileNameOrigin origin) const {
 	auto &fs = FileSystem::GetFileSystem(context);
-	// checking a remote path costs a request for every output file, so a remote output is kept like an existing one
-	if (fs.IsRemoteFile(path) || fs.FileExists(path) || fs.DirectoryExists(path) || fs.IsPipe(path)) {
+	if (fs.IsRemoteFile(path)) {
+		// checking a remote path costs a request for every output file. A drawn name is taken to be new without a
+		// check, which rests on the UUID being unique: the file is not created exclusively. Under a stated name a
+		// remote output is kept like an existing one.
+		return origin == FileNameOrigin::DRAWN ? CopyOutputOwnership::REMOVE_ON_FAILURE : CopyOutputOwnership::PRESERVE;
+	}
+	if (fs.FileExists(path) || fs.DirectoryExists(path) || fs.IsPipe(path)) {
 		return CopyOutputOwnership::PRESERVE;
 	}
 	return CopyOutputOwnership::REMOVE_ON_FAILURE;
@@ -44,10 +51,15 @@ void CopyOutputLifecycle::Cleanup() {
 
 	auto &fs = FileSystem::GetFileSystem(context);
 	if (!files_to_remove.empty()) {
+		// the error of the query waits for the removal, so a store that keeps failing is not retried for long
+		RetryDeadlineScope retry_deadline(context.GetContext(), CLEANUP_RETRY_MS);
 		try {
 			fs.RemoveFiles(files_to_remove);
 		} catch (...) { // NOLINT
 			for (auto &file : files_to_remove) {
+				if (retry_deadline.Passed()) {
+					break;
+				}
 				try {
 					fs.TryRemoveFile(file);
 				} catch (...) { // NOLINT
@@ -72,8 +84,8 @@ void CopyOutputLifecycle::Cleanup() {
 	}
 }
 
-void CopyOutputLifecycle::RegisterFile(string path) {
-	auto ownership = GetOwnership(path);
+void CopyOutputLifecycle::RegisterFile(string path, FileNameOrigin origin) {
+	auto ownership = GetOwnership(path, origin);
 	annotated_lock_guard<annotated_mutex> guard(lock);
 	files.push_back({std::move(path), ownership});
 }

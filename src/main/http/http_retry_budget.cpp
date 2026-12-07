@@ -89,7 +89,7 @@ int64_t HTTPRetryQuota::IdleMs(int64_t now_ms) const {
 HTTPRetryBudget::HTTPRetryBudget(const HTTPParams &params, HTTPRetryOutcomeOwner owner_p)
     : retries(params.retries), retry_wait_ms(params.retry_wait_ms), retry_backoff(params.retry_backoff),
       retry_quota_throttled(params.retry_quota_throttled), retry_throttled_wait_ms(params.retry_throttled_wait_ms),
-      owner(owner_p) {
+      retry_deadline_ms(params.retry_deadline_ms), owner(owner_p) {
 #ifdef DUCKDB_NO_THREADS
 	// Without threads there is no back-off sleep, so the schedule settings go unused.
 	(void)retry_wait_ms;
@@ -346,6 +346,23 @@ bool HTTPRetryBudget::ConsumeAndWait(const HTTPRetryDecision &decision) {
 		ForgetLastRetry();
 		return false;
 	}
+	uint64_t sleep_ms = 0;
+#ifndef DUCKDB_NO_THREADS
+	uint64_t floor_ms = 0;
+	if (throttled && !decision.retry_after.empty()) {
+		TryParseRetryAfterMs(decision.retry_after, floor_ms);
+	}
+	// Throttled retries back off from at least http_retry_throttled_wait_ms.
+	const auto wait_ms = throttled ? MaxValue<uint64_t>(retry_wait_ms, retry_throttled_wait_ms) : retry_wait_ms;
+	RandomEngine random;
+	sleep_ms = BackoffMs(wait_ms, retry_backoff, retries_used + 1, floor_ms, random.NextRandomInteger64(), throttled);
+#endif
+	if (retry_deadline_ms.IsValid() &&
+	    NumericCast<uint64_t>(TimePoint::GetTickMs()) + sleep_ms > retry_deadline_ms.GetIndex()) {
+		// The operation is out of time: the retry would be sent after its deadline.
+		ForgetLastRetry();
+		return false;
+	}
 	const auto cost = decision.type == HTTPRetryDecision::Type::TRANSIENT ? HTTPRetryQuota::TRANSIENT_RETRY_COST
 	                                                                      : HTTPRetryQuota::RETRY_COST;
 	auto charged = cost;
@@ -371,15 +388,6 @@ bool HTTPRetryBudget::ConsumeAndWait(const HTTPRetryDecision &decision) {
 		throttled_retries++;
 	}
 #ifndef DUCKDB_NO_THREADS
-	uint64_t floor_ms = 0;
-	if (throttled && !decision.retry_after.empty()) {
-		TryParseRetryAfterMs(decision.retry_after, floor_ms);
-	}
-	// Throttled retries back off from at least http_retry_throttled_wait_ms.
-	const auto wait_ms = throttled ? MaxValue<uint64_t>(retry_wait_ms, retry_throttled_wait_ms) : retry_wait_ms;
-	RandomEngine random;
-	const auto sleep_ms =
-	    BackoffMs(wait_ms, retry_backoff, retries_used, floor_ms, random.NextRandomInteger64(), throttled);
 	if (sleep_ms > 0) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
 	}

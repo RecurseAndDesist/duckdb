@@ -8,7 +8,9 @@
 
 #pragma once
 
+#include "duckdb/common/atomic.hpp"
 #include "duckdb/common/helper.hpp"
+#include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/unique_ptr.hpp"
@@ -64,6 +66,10 @@ public:
 	DUCKDB_API bool IsClient() const;
 	//! Whether the query of the client was interrupted (always false for database-wide services)
 	DUCKDB_API bool IsInterrupted() const;
+	//! The time (TimePoint::GetTickMs) after which a request made with these services is not retried, if there is
+	//! one. HTTPParams::Initialize hands it to the requests that are set up while it is in place.
+	DUCKDB_API optional_idx GetRetryDeadline() const;
+	DUCKDB_API void SetRetryDeadline(optional_idx deadline);
 	//! A catalog transaction on the system catalog: the client's own for client services, otherwise a system one
 	DUCKDB_API CatalogTransaction GetSystemCatalogTransaction();
 
@@ -117,6 +123,24 @@ private:
 	unique_ptr<FileSystem> client_file_system;
 	//! The buffer manager wrapper of the services
 	unique_ptr<BufferManager> buffer_manager;
+	//! The retry deadline, or DConstants::INVALID_INDEX
+	atomic<idx_t> retry_deadline {DConstants::INVALID_INDEX};
+};
+
+//! Gives the requests that are made with a Context a retry deadline for as long as the scope lives, and puts back
+//! what was in place before. A deadline that is in place and ends earlier stays: a nested scope only tightens.
+class RetryDeadlineScope {
+public:
+	DUCKDB_API RetryDeadlineScope(Context &context, idx_t retry_ms);
+	DUCKDB_API ~RetryDeadlineScope();
+
+	//! Whether the deadline of this scope has passed, whatever the Context holds by now
+	DUCKDB_API bool Passed() const;
+
+private:
+	Context &context;
+	const optional_idx previous;
+	const idx_t deadline;
 };
 
 } // namespace duckdb
