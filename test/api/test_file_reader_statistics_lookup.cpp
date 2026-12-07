@@ -82,17 +82,17 @@ TEST_CASE("A file reader indexes its names when a column is first looked up by n
 	REQUIRE(Position(reader->column_name_index.Find(Identifier("c"))) == 2);
 	REQUIRE(Position(union_data->column_name_index.Find(Identifier("c"))) == 2);
 
-	// a column that is added to a reader that was asked is found, as the virtual columns of a scan are
-	reader->columns.emplace_back("d", LogicalType::BIGINT);
-	REQUIRE(Position(reader->FindColumn(Identifier("d"))) == 4);
-
-	// a reader that is bound again answers for the names of that bind
+	// a reader that is bound again answers for the names of that bind, which are as many as those of the first
 	reader->file = OpenFileInfo("renamed");
 	reader->BindFunction(context, TableFunctionFileReaderOptions(), MultiFileOptions(), true);
 	REQUIRE(Position(reader->GetStatistics(context, Identifier("a"))) == 3);
 	REQUIRE(Position(reader->FindColumn(Identifier("a"))) == 3);
 	REQUIRE(Position(reader->GetStatistics(context, Identifier("b"))) == -1);
 	REQUIRE(Position(reader->FindColumn(Identifier("b"))) == -1);
+
+	// a column that is added to a reader that was asked is found, as the virtual columns of a scan are
+	reader->columns.emplace_back("d", LogicalType::BIGINT);
+	REQUIRE(Position(reader->FindColumn(Identifier("d"))) == 4);
 }
 
 TEST_CASE("Several threads look up the columns of one file reader by name", "[multifile]") {
