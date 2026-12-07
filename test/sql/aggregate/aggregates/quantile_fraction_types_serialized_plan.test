@@ -1,0 +1,101 @@
+# name: test/sql/aggregate/aggregates/quantile_fraction_types_serialized_plan.test
+# description: Quantiles that are one aggregate stay one aggregate after a plan round trip
+# group: [aggregates]
+
+statement ok
+CREATE TABLE numbers AS SELECT i FROM range(0, 40, 5) t(i);
+
+# EXPLAIN bypasses the plan serialization, so the profiler output shows the plan of the deserialized query.
+# A pair shows what its deserialize callback restored only if it is still two calls when the plan is serialized:
+# the binder keeps one aggregate for two calls whose children are equal expressions, and the optimizer shares the
+# rest after the round trip, once the children are folded to one constant.
+statement ok
+SET debug_verify_serializer = true
+
+statement ok
+SET enable_profiling = 'json'
+
+# both fractions are the same cast of one DECIMAL constant: the binder keeps one aggregate, and the round trip has
+# no pair to compare
+statement ok
+SET profiling_output = '{TEST_DIR}/quantile_cont_types.json'
+
+query II
+SELECT quantile_cont(i, 0.5000000000000001), quantile_cont(i, 0.5000000000000001::DOUBLE) FROM numbers;
+----
+17.500000000000004	17.500000000000004
+
+# 0.5 and 0.50 are two casts until they are folded: two aggregates are deserialized by
+# ContinuousQuantileFunction::Deserialize and compared after it
+statement ok
+SET profiling_output = '{TEST_DIR}/quantile_cont_folded_types.json'
+
+query II
+SELECT quantile_cont(i, 0.5), quantile_cont(i, 0.50::DOUBLE) FROM numbers;
+----
+17.5	17.5
+
+# two lists of fractions: ContinuousQuantileListFunction::Deserialize
+statement ok
+SET profiling_output = '{TEST_DIR}/quantile_cont_list_types.json'
+
+query II
+SELECT quantile_cont(i, [0.5, 0.25]), quantile_cont(i, [0.50, 0.250]::DOUBLE[]) FROM numbers;
+----
+[17.5, 8.75]	[17.5, 8.75]
+
+# window expressions are not shared before the physical plan: ContinuousQuantileFunction::Deserialize
+statement ok
+SET profiling_output = '{TEST_DIR}/quantile_cont_window_types.json'
+
+query II
+SELECT sum(a), sum(b)
+FROM (
+    SELECT quantile_cont(i, 0.5000000000000001) OVER w AS a, quantile_cont(i, 0.5000000000000001::DOUBLE) OVER w AS b
+    FROM numbers
+    WINDOW w AS (ORDER BY i ROWS BETWEEN 3 PRECEDING AND 4 FOLLOWING));
+----
+150.00000000000003	150.00000000000003
+
+# DiscreteQuantileFunction::Deserialize, which leaves the fractions those of a discrete quantile
+statement ok
+SET profiling_output = '{TEST_DIR}/quantile_disc_decimals.json'
+
+query II
+SELECT quantile_disc(i, 0.5), quantile_disc(i, 0.50) FROM numbers;
+----
+15	15
+
+statement ok
+PRAGMA disable_profiling
+
+statement ok
+RESET debug_verify_serializer
+
+# a continuous quantile computes its rank from the DOUBLE of the fraction, whatever its type: one aggregate
+query I
+SELECT len(regexp_extract_all(content, 'quantile_cont\(#')) FROM read_text('{TEST_DIR}/quantile_cont_types.json')
+----
+1
+
+query I
+SELECT len(regexp_extract_all(content, 'quantile_cont\(#')) FROM read_text('{TEST_DIR}/quantile_cont_folded_types.json')
+----
+1
+
+query I
+SELECT len(regexp_extract_all(content, 'quantile_cont\(#')) FROM read_text('{TEST_DIR}/quantile_cont_list_types.json')
+----
+1
+
+# and one window expression: the statement names its window, the plan writes it out
+query I
+SELECT len(regexp_extract_all(content, 'quantile_cont\([^)]*\) OVER \(')) FROM read_text('{TEST_DIR}/quantile_cont_window_types.json')
+----
+1
+
+# two DECIMAL fractions of one value select the same element: one aggregate
+query I
+SELECT len(regexp_extract_all(content, 'quantile_disc\(#')) FROM read_text('{TEST_DIR}/quantile_disc_decimals.json')
+----
+1

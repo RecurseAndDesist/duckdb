@@ -1,0 +1,556 @@
+# name: test/sql/aggregate/aggregates/quantile_fraction_types.test
+# description: Two quantiles are one aggregate only if their fractions give the same result for every input
+# group: [aggregates]
+
+statement ok
+SET profiling_renderer_settings = MAP {'operator_casing': 'upper'};
+
+statement ok
+CREATE TABLE numbers AS SELECT i FROM range(0, 40, 5) t(i);
+
+statement ok
+CREATE TABLE groups AS SELECT i, i % 2 AS g FROM range(0, 80, 5) t(i);
+
+# a DECIMAL fraction selects with integer arithmetic: ceil(8 * 0.5000000000000001) is the fifth element
+query I
+SELECT quantile_disc(i, 0.5000000000000001) FROM numbers;
+----
+20
+
+# as a DOUBLE the fraction is within the tolerance of 0.5: the fourth element
+query I
+SELECT quantile_disc(i, 0.5000000000000001::DOUBLE) FROM numbers;
+----
+15
+
+# both in one statement, in both orders
+query II
+SELECT quantile_disc(i, 0.5000000000000001), quantile_disc(i, 0.5000000000000001::DOUBLE) FROM numbers;
+----
+20	15
+
+query II
+SELECT quantile_disc(i, 0.5000000000000001::DOUBLE), quantile_disc(i, 0.5000000000000001) FROM numbers;
+----
+15	20
+
+query II
+SELECT quantile(i, 0.5000000000000001), quantile(i, 0.5000000000000001::DOUBLE) FROM numbers;
+----
+20	15
+
+query II
+SELECT quantile(i, 0.5000000000000001::DOUBLE), quantile(i, 0.5000000000000001) FROM numbers;
+----
+15	20
+
+# descending
+query II
+SELECT quantile_disc(i, -0.5000000000000001), quantile_disc(i, -0.5000000000000001::DOUBLE) FROM numbers;
+----
+15	20
+
+query II
+SELECT quantile_disc(i, -0.5000000000000001::DOUBLE), quantile_disc(i, -0.5000000000000001) FROM numbers;
+----
+20	15
+
+# lists of fractions
+query II
+SELECT quantile_disc(i, [0.5000000000000001, 0.25]), quantile_disc(i, [0.5000000000000001, 0.25]::DOUBLE[]) FROM numbers;
+----
+[20, 5]	[15, 5]
+
+query II
+SELECT quantile_disc(i, [0.5000000000000001, 0.25]::DOUBLE[]), quantile_disc(i, [0.5000000000000001, 0.25]) FROM numbers;
+----
+[15, 5]	[20, 5]
+
+# every entry of a list counts, not only the first
+query II
+SELECT quantile_disc(i, [0.25, 0.5000000000000001]), quantile_disc(i, [0.25, 0.5000000000000001]::DOUBLE[]) FROM numbers;
+----
+[5, 20]	[5, 15]
+
+query II
+SELECT quantile_disc(i, [0.25, 0.50000000000000000000]), quantile_disc(i, [0.25, 0.50000000000000000001]) FROM numbers;
+----
+[5, 15]	[5, 20]
+
+# ordered-set syntax
+query II
+SELECT percentile_disc(0.5000000000000001) WITHIN GROUP (ORDER BY i), percentile_disc(0.5000000000000001::DOUBLE) WITHIN GROUP (ORDER BY i) FROM numbers;
+----
+20	15
+
+query II
+SELECT percentile_disc(0.5000000000000001::DOUBLE) WITHIN GROUP (ORDER BY i DESC), percentile_disc(0.5000000000000001) WITHIN GROUP (ORDER BY i DESC) FROM numbers;
+----
+20	15
+
+# an ARRAY of fractions
+query II
+SELECT quantile_disc(i, [0.5000000000000001, 0.25]::DECIMAL(17,16)[2]), quantile_disc(i, [0.5000000000000001, 0.25]::DOUBLE[2]) FROM numbers;
+----
+[20, 5]	[15, 5]
+
+query II
+SELECT quantile_disc(i, [0.5000000000000001, 0.25]::DOUBLE[2]), quantile_disc(i, [0.5000000000000001, 0.25]::DECIMAL(17,16)[2]) FROM numbers;
+----
+[15, 5]	[20, 5]
+
+# one call in the select list and the other in HAVING
+query I
+SELECT quantile_disc(i, 0.5000000000000001::DOUBLE) FROM numbers HAVING quantile_disc(i, 0.5000000000000001) > 15;
+----
+15
+
+# a DECIMAL fraction of more than 38 digits is bound as a DOUBLE
+query II
+SELECT quantile_disc(i, 0.5000000000000001::DECIMAL(40,16)), quantile_disc(i, 0.5000000000000001::DECIMAL(38,16)) FROM numbers;
+----
+15	20
+
+# grouped
+query III
+SELECT g, quantile_disc(i, 0.5000000000000001), quantile_disc(i, 0.5000000000000001::DOUBLE) FROM groups GROUP BY g ORDER BY g;
+----
+0	40	30
+1	45	35
+
+query III
+SELECT g, quantile_disc(i, 0.5000000000000001::DOUBLE), quantile_disc(i, 0.5000000000000001) FROM groups GROUP BY g ORDER BY g;
+----
+0	30	40
+1	35	45
+
+# grouping sets
+query III
+SELECT g, quantile_disc(i, 0.5000000000000001), quantile_disc(i, 0.5000000000000001::DOUBLE) FROM groups GROUP BY ROLLUP (g) ORDER BY g NULLS LAST;
+----
+0	40	30
+1	45	35
+NULL	40	35
+
+# DISTINCT and FILTER
+query II
+SELECT quantile_disc(DISTINCT i, 0.5000000000000001), quantile_disc(DISTINCT i, 0.5000000000000001::DOUBLE) FROM numbers;
+----
+20	15
+
+query II
+SELECT quantile_disc(i, 0.5000000000000001::DOUBLE) FILTER (WHERE g = 0), quantile_disc(i, 0.5000000000000001) FILTER (WHERE g = 0) FROM groups;
+----
+30	40
+
+# windows
+query II
+SELECT DISTINCT quantile_disc(i, 0.5000000000000001) OVER (), quantile_disc(i, 0.5000000000000001::DOUBLE) OVER () FROM numbers;
+----
+20	15
+
+query II
+SELECT DISTINCT quantile_disc(i, 0.5000000000000001::DOUBLE) OVER (), quantile_disc(i, 0.5000000000000001) OVER () FROM numbers;
+----
+15	20
+
+query III
+SELECT i, quantile_disc(i, 0.5000000000000001) OVER w, quantile_disc(i, 0.5000000000000001::DOUBLE) OVER w
+FROM numbers
+WINDOW w AS (ORDER BY i ROWS BETWEEN 3 PRECEDING AND 4 FOLLOWING)
+ORDER BY i;
+----
+0	10	10
+5	15	10
+10	15	15
+15	20	15
+20	20	20
+25	25	20
+30	25	25
+35	30	25
+
+# exported states
+query II
+SELECT finalize(quantile_disc(i, 0.5000000000000001) EXPORT_STATE), finalize(quantile_disc(i, 0.5000000000000001::DOUBLE) EXPORT_STATE) FROM numbers;
+----
+20	15
+
+query II
+SELECT finalize(quantile_disc(i, 0.5000000000000001::DOUBLE) EXPORT_STATE), finalize(quantile_disc(i, 0.5000000000000001) EXPORT_STATE) FROM numbers;
+----
+15	20
+
+# the aggregate of a list
+query II
+SELECT list_aggregate(xs, 'quantile_disc', 0.5000000000000001), list_aggregate(xs, 'quantile_disc', 0.5000000000000001::DOUBLE)
+FROM (SELECT list(i) AS xs FROM numbers);
+----
+20	15
+
+query II
+SELECT list_aggr(xs, 'quantile_disc', 0.5000000000000001::DOUBLE), list_aggr(xs, 'quantile_disc', 0.5000000000000001)
+FROM (SELECT list(i) AS xs FROM numbers);
+----
+15	20
+
+query II
+SELECT array_aggregate(xs, 'quantile_disc', 0.5000000000000001), array_aggr(xs, 'quantile_disc', 0.5000000000000001::DOUBLE)
+FROM (SELECT list(i) AS xs FROM numbers);
+----
+20	15
+
+query II
+SELECT aggregate(xs, 'quantile_disc', 0.5000000000000001), aggregate(xs, 'quantile_disc', 0.5000000000000001::DOUBLE)
+FROM (SELECT list(i) AS xs FROM numbers);
+----
+20	15
+
+# the plan of the pair survives serialization
+statement ok
+SET debug_verify_serializer=true;
+
+query II
+SELECT quantile_disc(i, 0.5000000000000001), quantile_disc(i, 0.5000000000000001::DOUBLE) FROM numbers;
+----
+20	15
+
+query II
+SELECT quantile_disc(i, [0.5000000000000001, 0.25]::DOUBLE[]), quantile_disc(i, [0.5000000000000001, 0.25]) FROM numbers;
+----
+[15, 5]	[20, 5]
+
+query III
+SELECT i, quantile_disc(i, 0.5000000000000001) OVER w, quantile_disc(i, 0.5000000000000001::DOUBLE) OVER w
+FROM numbers
+WINDOW w AS (ORDER BY i ROWS BETWEEN 3 PRECEDING AND 4 FOLLOWING)
+ORDER BY i;
+----
+0	10	10
+5	15	10
+10	15	15
+15	20	15
+20	20	20
+25	25	20
+30	25	25
+35	30	25
+
+statement ok
+SET debug_verify_serializer=false;
+
+# two DECIMAL fractions of one value that differ in scale: the rank arithmetic multiplies the row count by
+# 10^scale, which overflows for 40 rows at scale 37 and not at scale 36
+statement ok
+CREATE TABLE wide AS SELECT i FROM range(40) t(i);
+
+query I
+SELECT quantile_disc(i, 0.5::DECIMAL(38,36)) FROM wide;
+----
+19
+
+statement error
+SELECT quantile_disc(i, 0.5::DECIMAL(38,37)) FROM wide;
+----
+Overflow in multiplication of DECIMAL(38) (40 * 5000000000000000000000000000000000000)
+
+statement error
+SELECT quantile_disc(i, 0.5::DECIMAL(38,36)), quantile_disc(i, 0.5::DECIMAL(38,37)) FROM wide;
+----
+Overflow in multiplication of DECIMAL(38) (40 * 5000000000000000000000000000000000000)
+
+statement error
+SELECT quantile_disc(i, 0.5::DECIMAL(38,37)), quantile_disc(i, 0.5::DECIMAL(38,36)) FROM wide;
+----
+Overflow in multiplication of DECIMAL(38) (40 * 5000000000000000000000000000000000000)
+
+# two fractions of one type and two values stay two aggregates
+query III
+SELECT quantile_disc(i, 0.25), quantile_disc(i, 0.75), quantile_disc(i, 0.25::DOUBLE) FROM numbers;
+----
+5	25	5
+
+# also where both are one DOUBLE, which is the argument that stays in the plan
+query II
+SELECT quantile_disc(i, 0.50000000000000000000), quantile_disc(i, 0.50000000000000000001) FROM numbers;
+----
+15	20
+
+query II
+SELECT quantile_disc(i, 0.50000000000000000001), quantile_disc(i, 0.50000000000000000000) FROM numbers;
+----
+20	15
+
+# two fractions are one aggregate only if they give the same result for every input. Each of the two calls is
+# then an expression the other determines: a DISTINCT aggregate may be ordered by one and take the other as its
+# argument.
+# A continuous quantile computes its rank from the DOUBLE of the fraction, whatever its type
+query II
+SELECT quantile_cont(i, 0.5000000000000001), quantile_cont(i, 0.5000000000000001::DOUBLE) FROM numbers;
+----
+17.500000000000004	17.500000000000004
+
+query I
+SELECT list(DISTINCT list_aggregate(xs, 'quantile_cont', 0.5) ORDER BY list_aggregate(xs, 'quantile_cont', 0.5::DOUBLE))
+FROM (VALUES ([1, 2, 3]), ([4, 5, 6])) t(xs);
+----
+[2.0, 5.0]
+
+# the width of a DECIMAL fraction is not read by the rank arithmetic
+query I
+SELECT list(DISTINCT list_aggregate(xs, 'quantile_disc', 0.5::DECIMAL(2,1)) ORDER BY list_aggregate(xs, 'quantile_disc', 0.5::DECIMAL(3,1)))
+FROM (VALUES ([1, 2, 3]), ([4, 5, 6])) t(xs);
+----
+[2, 5]
+
+# and its scale only where the arithmetic can overflow, which is above scale 18
+query I
+SELECT list(DISTINCT list_aggregate(xs, 'quantile_disc', 0.5) ORDER BY list_aggregate(xs, 'quantile_disc', 0.50))
+FROM (VALUES ([1, 2, 3]), ([4, 5, 6])) t(xs);
+----
+[2, 5]
+
+query III
+SELECT quantile_disc(i, 0.5), quantile_disc(i, 0.50), quantile_disc(i, 0.5::DECIMAL(3,1)) FROM numbers;
+----
+15	15	15
+
+# one scale in the four physical types of a DECIMAL
+query IIII
+SELECT quantile_disc(i, 0.5::DECIMAL(4,2)), quantile_disc(i, 0.5::DECIMAL(9,2)), quantile_disc(i, 0.5::DECIMAL(18,2)), quantile_disc(i, 0.5::DECIMAL(38,2)) FROM numbers;
+----
+15	15	15	15
+
+# two discrete quantiles of a DECIMAL and a DOUBLE fraction are two expressions
+statement error
+SELECT list(DISTINCT list_aggregate(xs, 'quantile_disc', 0.5) ORDER BY list_aggregate(xs, 'quantile_disc', 0.5::DOUBLE))
+FROM (VALUES ([1, 2, 3]), ([4, 5, 6])) t(xs);
+----
+In a DISTINCT aggregate, ORDER BY expressions must appear in the argument list
+
+statement error
+SELECT list(DISTINCT list_aggregate(xs, 'quantile_disc', 0.5::DECIMAL(38,36)) ORDER BY list_aggregate(xs, 'quantile_disc', 0.5::DECIMAL(38,37)))
+FROM (VALUES ([1, 2, 3]), ([4, 5, 6])) t(xs);
+----
+In a DISTINCT aggregate, ORDER BY expressions must appear in the argument list
+
+# the rule is sufficient, not exact: a zero fraction selects the first element on both paths for every row count,
+# and the two calls are two expressions all the same
+statement error
+SELECT list(DISTINCT list_aggregate(xs, 'quantile_disc', 0.0) ORDER BY list_aggregate(xs, 'quantile_disc', 0.0::DOUBLE))
+FROM (VALUES ([1, 2, 3]), ([4, 5, 6])) t(xs);
+----
+In a DISTINCT aggregate, ORDER BY expressions must appear in the argument list
+
+# an ordered aggregate keeps one column for an ORDER BY expression that equals its argument and a second column
+# otherwise, so the states of the two orderings below have two layouts and do not combine
+statement error
+WITH states AS (
+    SELECT list(list_aggregate(xs, 'quantile_disc', 0.5) ORDER BY list_aggregate(xs, 'quantile_disc', 0.5)) EXPORT_STATE AS a,
+           list(list_aggregate(xs, 'quantile_disc', 0.5) ORDER BY list_aggregate(xs, 'quantile_disc', 0.5::DOUBLE)) EXPORT_STATE AS b
+    FROM (VALUES ([1, 2, 3]), ([4, 5, 6])) t(xs))
+SELECT finalize(combine(a, b)) FROM states;
+----
+Cannot COMBINE aggregate states of "list" that were created with different parameters
+
+# with two fractions that are one expression the states have one layout
+query I
+WITH states AS (
+    SELECT list(list_aggregate(xs, 'quantile_disc', 0.5) ORDER BY list_aggregate(xs, 'quantile_disc', 0.5)) EXPORT_STATE AS a,
+           list(list_aggregate(xs, 'quantile_disc', 0.5) ORDER BY list_aggregate(xs, 'quantile_disc', 0.50)) EXPORT_STATE AS b
+    FROM (VALUES ([1, 2, 3]), ([4, 5, 6])) t(xs))
+SELECT finalize(combine(a, b)) FROM states;
+----
+[2, 2, 5, 5]
+
+statement ok
+SET explain_output = 'OPTIMIZED_ONLY';
+
+# the two calls of two types are two aggregates of the plan
+query II
+EXPLAIN SELECT quantile_disc(i, 0.5000000000000001), quantile_disc(i, 0.5000000000000001::DOUBLE) FROM numbers;
+----
+logical_opt	<REGEX>:.*AGGREGATE.*quantile_disc.*quantile_disc.*
+
+query II
+EXPLAIN SELECT list_aggregate(xs, 'quantile_disc', 0.5000000000000001), list_aggregate(xs, 'quantile_disc', 0.5000000000000001::DOUBLE)
+FROM (SELECT list(i) AS xs FROM numbers);
+----
+logical_opt	<REGEX>:.*list_aggregate.*list_aggregate.*
+
+query II
+EXPLAIN SELECT percentile_disc(0.5000000000000001) WITHIN GROUP (ORDER BY i), percentile_disc(0.5000000000000001::DOUBLE) WITHIN GROUP (ORDER BY i) FROM numbers;
+----
+logical_opt	<REGEX>:.*AGGREGATE.*quantile_disc.*quantile_disc.*
+
+# two DECIMAL fractions of one value that differ in scale are two aggregates where one scale is above 18
+query II
+EXPLAIN SELECT quantile_disc(i, 0.5::DECIMAL(20,19)), quantile_disc(i, 0.5::DECIMAL(21,20)) FROM numbers;
+----
+logical_opt	<REGEX>:.*AGGREGATE.*quantile_disc.*quantile_disc.*
+
+query II
+EXPLAIN SELECT quantile_disc(i, 0.5::DECIMAL(19,18)), quantile_disc(i, 0.5::DECIMAL(20,19)) FROM numbers;
+----
+logical_opt	<REGEX>:.*AGGREGATE.*quantile_disc.*quantile_disc.*
+
+query II
+EXPLAIN SELECT quantile_disc(i, 0.5::DECIMAL(38,36)), quantile_disc(i, 0.5::DECIMAL(38,37)) FROM numbers;
+----
+logical_opt	<REGEX>:.*AGGREGATE.*quantile_disc.*quantile_disc.*
+
+# two calls with one fraction of one type are still one aggregate
+query II
+EXPLAIN SELECT quantile_disc(i, 0.5000000000000001), quantile_disc(i, 0.5000000000000001) FROM numbers;
+----
+logical_opt	<!REGEX>:.*AGGREGATE.*quantile_disc.*quantile_disc.*
+
+query II
+SELECT quantile_disc(i, 0.5000000000000001), quantile_disc(i, 0.5000000000000001) FROM numbers;
+----
+20	20
+
+query II
+EXPLAIN SELECT quantile_disc(i, 0.5000000000000001::DOUBLE), quantile_disc(i, 0.5000000000000001::DOUBLE) FROM numbers;
+----
+logical_opt	<!REGEX>:.*AGGREGATE.*quantile_disc.*quantile_disc.*
+
+query II
+SELECT quantile_disc(i, 0.5000000000000001::DOUBLE), quantile_disc(i, 0.5000000000000001::DOUBLE) FROM numbers;
+----
+15	15
+
+# a DECIMAL fraction in two widths is one aggregate, also above scale 18
+query II
+EXPLAIN SELECT quantile_disc(i, 0.5::DECIMAL(2,1)), quantile_disc(i, 0.5::DECIMAL(3,1)) FROM numbers;
+----
+logical_opt	<!REGEX>:.*AGGREGATE.*quantile_disc.*quantile_disc.*
+
+query II
+EXPLAIN SELECT quantile_disc(i, 0.5::DECIMAL(37,37)), quantile_disc(i, 0.5::DECIMAL(38,37)) FROM numbers;
+----
+logical_opt	<!REGEX>:.*AGGREGATE.*quantile_disc.*quantile_disc.*
+
+# also across the four physical types of a DECIMAL
+query II
+EXPLAIN SELECT quantile_disc(i, 0.5::DECIMAL(4,2)), quantile_disc(i, 0.5::DECIMAL(9,2)), quantile_disc(i, 0.5::DECIMAL(18,2)), quantile_disc(i, 0.5::DECIMAL(38,2)) FROM numbers;
+----
+logical_opt	<!REGEX>:.*AGGREGATE.*quantile_disc.*quantile_disc.*
+
+# a DECIMAL fraction with two values of the scale up to 18 is one aggregate
+query II
+EXPLAIN SELECT quantile_disc(i, 0.5), quantile_disc(i, 0.50) FROM numbers;
+----
+logical_opt	<!REGEX>:.*AGGREGATE.*quantile_disc.*quantile_disc.*
+
+query II
+EXPLAIN SELECT quantile_disc(i, 0.5::DECIMAL(18,17)), quantile_disc(i, 0.5::DECIMAL(19,18)) FROM numbers;
+----
+logical_opt	<!REGEX>:.*AGGREGATE.*quantile_disc.*quantile_disc.*
+
+query II
+EXPLAIN SELECT quantile_disc(i, [0.5, 0.25]), quantile_disc(i, [0.50, 0.250]) FROM numbers;
+----
+logical_opt	<!REGEX>:.*AGGREGATE.*quantile_disc.*quantile_disc.*
+
+# a continuous quantile of a DECIMAL and of a DOUBLE fraction is one aggregate
+query II
+EXPLAIN SELECT quantile_cont(i, 0.5000000000000001), quantile_cont(i, 0.5000000000000001::DOUBLE) FROM numbers;
+----
+logical_opt	<!REGEX>:.*AGGREGATE.*quantile_cont.*quantile_cont.*
+
+query II
+EXPLAIN SELECT quantile_cont(i, [0.5000000000000001, 0.25]), quantile_cont(i, [0.5000000000000001, 0.25]::DOUBLE[]) FROM numbers;
+----
+logical_opt	<!REGEX>:.*AGGREGATE.*quantile_cont.*quantile_cont.*
+
+query II
+EXPLAIN SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY i), percentile_cont(0.5::DOUBLE) WITHIN GROUP (ORDER BY i) FROM numbers;
+----
+logical_opt	<!REGEX>:.*AGGREGATE.*quantile_cont.*quantile_cont.*
+
+# two DECIMAL fractions that are one DOUBLE give one result and stay two aggregates: the values are compared, not
+# their DOUBLEs
+query II
+SELECT quantile_cont(i, 0.50000000000000000000), quantile_cont(i, 0.50000000000000000001) FROM numbers;
+----
+17.5	17.5
+
+query II
+EXPLAIN SELECT quantile_cont(i, 0.50000000000000000000), quantile_cont(i, 0.50000000000000000001) FROM numbers;
+----
+logical_opt	<REGEX>:.*AGGREGATE.*quantile_cont.*quantile_cont.*
+
+# also where the window planner turns the pair into aggregates over copies of the bind data
+query II
+EXPLAIN SELECT quantile_cont(i, 0.5000000000000001) OVER (), quantile_cont(i, 0.5000000000000001::DOUBLE) OVER () FROM numbers;
+----
+logical_opt	<!REGEX>:.*AGGREGATE.*quantile_cont.*quantile_cont.*
+
+query II
+EXPLAIN SELECT quantile_disc(i, 0.5000000000000001) OVER (), quantile_disc(i, 0.5000000000000001::DOUBLE) OVER () FROM numbers;
+----
+logical_opt	<REGEX>:.*AGGREGATE.*quantile_disc.*quantile_disc.*
+
+# a FLOAT and an integer fraction are bound as a DOUBLE
+query II
+EXPLAIN SELECT quantile_disc(i, 0.5::FLOAT), quantile_disc(i, 0.5::DOUBLE), quantile_disc(i, 1), quantile_disc(i, 1::DOUBLE) FROM numbers;
+----
+logical_opt	<!REGEX>:.*AGGREGATE.*quantile_disc.*quantile_disc.*quantile_disc.*
+
+# as is a DECIMAL fraction of more than 38 digits
+query II
+EXPLAIN SELECT quantile_disc(i, 0.5000000000000001::DECIMAL(40,16)), quantile_disc(i, 0.5000000000000001::DOUBLE) FROM numbers;
+----
+logical_opt	<!REGEX>:.*AGGREGATE.*quantile_disc.*quantile_disc.*
+
+query II
+EXPLAIN SELECT quantile_disc(i, [0.25, 0.75]), quantile_disc(i, [0.25, 0.75]) FROM numbers;
+----
+logical_opt	<!REGEX>:.*AGGREGATE.*quantile_disc.*quantile_disc.*
+
+query II
+EXPLAIN SELECT quantile_cont(i, 0.25), quantile_cont(i, 0.25) FROM numbers;
+----
+logical_opt	<!REGEX>:.*AGGREGATE.*quantile_cont.*quantile_cont.*
+
+query II
+EXPLAIN SELECT median(i), median(i) FROM numbers;
+----
+logical_opt	<!REGEX>:.*AGGREGATE.*median.*median.*
+
+query II
+EXPLAIN SELECT list_aggregate(xs, 'quantile_disc', 0.5000000000000001), list_aggregate(xs, 'quantile_disc', 0.5000000000000001)
+FROM (SELECT list(i) AS xs FROM numbers);
+----
+logical_opt	<!REGEX>:.*list_aggregate.*list_aggregate.*
+
+# equal windows are shared by the physical plan
+statement ok
+SET explain_output = 'PHYSICAL_ONLY';
+
+query II
+EXPLAIN SELECT quantile_disc(i, 0.5000000000000001) OVER w, quantile_disc(i, 0.5000000000000001::DOUBLE) OVER w
+FROM numbers
+WINDOW w AS (ORDER BY i ROWS BETWEEN 3 PRECEDING AND 4 FOLLOWING);
+----
+physical_plan	<REGEX>:.*WINDOW.*quantile_disc.*quantile_disc.*
+
+query II
+EXPLAIN SELECT quantile_disc(i, 0.5000000000000001) OVER w, quantile_disc(i, 0.5000000000000001) OVER w
+FROM numbers
+WINDOW w AS (ORDER BY i ROWS BETWEEN 3 PRECEDING AND 4 FOLLOWING);
+----
+physical_plan	<!REGEX>:.*WINDOW.*quantile_disc.*quantile_disc.*
+
+query II
+EXPLAIN SELECT quantile_cont(i, 0.5000000000000001) OVER w, quantile_cont(i, 0.5000000000000001::DOUBLE) OVER w
+FROM numbers
+WINDOW w AS (ORDER BY i ROWS BETWEEN 3 PRECEDING AND 4 FOLLOWING);
+----
+physical_plan	<!REGEX>:.*WINDOW.*quantile_cont.*quantile_cont.*
+
+query II
+EXPLAIN SELECT quantile_disc(i, 0.5) OVER w, quantile_disc(i, 0.50) OVER w
+FROM numbers
+WINDOW w AS (ORDER BY i ROWS BETWEEN 3 PRECEDING AND 4 FOLLOWING);
+----
+physical_plan	<!REGEX>:.*WINDOW.*quantile_disc.*quantile_disc.*

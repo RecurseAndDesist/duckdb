@@ -144,9 +144,10 @@
       ]
     },
     {
-      "reason": "FIXME: the exact DECIMAL quantile parameter lives in the bind data while the bound child is a DOUBLE cast, so the rendered SQL rebinds a non-throwing DOUBLE-rank quantile",
+      "reason": "FIXME: the exact DECIMAL quantile parameter lives in the bind data while the bound child is a DOUBLE cast, so the rendered SQL rebinds a DOUBLE-rank quantile, which can select another element and does not throw",
       "paths": [
-        "test/sql/aggregate/aggregates/quantile_fallible_decimal_param.test"
+        "test/sql/aggregate/aggregates/quantile_fallible_decimal_param.test",
+        "test/sql/aggregate/aggregates/quantile_fraction_types.test"
       ]
     },
     {

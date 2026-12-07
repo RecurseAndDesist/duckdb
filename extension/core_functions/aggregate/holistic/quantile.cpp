@@ -111,7 +111,7 @@ QuantileBindData::QuantileBindData(const vector<Value> &quantiles_p) {
 }
 
 QuantileBindData::QuantileBindData(const QuantileBindData &other)
-    : FunctionData(other), order(other.order), desc(other.desc) {
+    : FunctionData(other), order(other.order), desc(other.desc), continuous(other.continuous) {
 	for (const auto &q : other.quantiles) {
 		quantiles.emplace_back(q);
 	}
@@ -123,7 +123,16 @@ unique_ptr<FunctionData> QuantileBindData::Copy() const {
 
 bool QuantileBindData::Equals(const FunctionData &other_p) const {
 	auto &other = other_p.Cast<QuantileBindData>();
-	return desc == other.desc && quantiles == other.quantiles && order == other.order;
+	if (desc != other.desc || continuous != other.continuous || order != other.order ||
+	    quantiles.size() != other.quantiles.size()) {
+		return false;
+	}
+	for (idx_t i = 0; i < quantiles.size(); ++i) {
+		if (!quantiles[i].Equals(other.quantiles[i], continuous)) {
+			return false;
+		}
+	}
+	return true;
 }
 
 void QuantileBindData::Serialize(Serializer &serializer, const optional_ptr<const FunctionData> bind_data_p,
@@ -718,7 +727,8 @@ static Value CheckQuantile(const Value &quantile_val) {
 static bool HasExtremeDecimalQuantile(const QuantileBindData &bind_data) {
 	for (auto &quantile : bind_data.quantiles) {
 		const auto &quantile_type = quantile.val.type();
-		if (quantile_type.id() == LogicalTypeId::DECIMAL && DecimalType::GetScale(quantile_type) > 18) {
+		if (quantile_type.id() == LogicalTypeId::DECIMAL &&
+		    DecimalType::GetScale(quantile_type) > QuantileValue::MAX_INFALLIBLE_SCALE) {
 			return true;
 		}
 	}
@@ -900,6 +910,12 @@ struct DiscreteQuantileFunction {
 	}
 };
 
+//! Continuous quantiles compute their rank from the DOUBLE of a fraction, whatever its type
+static unique_ptr<FunctionData> ContinuousQuantileBindData(unique_ptr<FunctionData> bind_data) {
+	bind_data->Cast<QuantileBindData>().continuous = true;
+	return bind_data;
+}
+
 struct ContinuousQuantileFunction {
 	static AggregateFunction GetAggregate(const LogicalType &type) {
 		auto fun = GetContinuousQuantile(type);
@@ -919,7 +935,7 @@ struct ContinuousQuantileFunction {
 
 		auto &input_type = function.GetArguments()[0];
 		function.ReplaceImplementation(GetAggregate(input_type));
-		return bind_data;
+		return ContinuousQuantileBindData(std::move(bind_data));
 	}
 
 	static unique_ptr<FunctionData> Bind(BindAggregateFunctionInput &input) {
@@ -929,7 +945,7 @@ struct ContinuousQuantileFunction {
 		    GetAggregate(function.GetArguments()[0].id() == LogicalTypeId::DECIMAL ? arguments[0]->GetReturnType()
 		                                                                           : function.GetArguments()[0]);
 		function.ReplaceImplementation(impl);
-		return BindQuantile(input);
+		return ContinuousQuantileBindData(BindQuantile(input));
 	}
 };
 
@@ -953,7 +969,7 @@ struct ContinuousQuantileListFunction {
 
 		auto &input_type = function.GetArguments()[0];
 		function.ReplaceImplementation(GetAggregate(input_type));
-		return bind_data;
+		return ContinuousQuantileBindData(std::move(bind_data));
 	}
 
 	static unique_ptr<FunctionData> Bind(BindAggregateFunctionInput &input) {
@@ -963,7 +979,7 @@ struct ContinuousQuantileListFunction {
 		    GetAggregate(function.GetArguments()[0].id() == LogicalTypeId::DECIMAL ? arguments[0]->GetReturnType()
 		                                                                           : function.GetArguments()[0]);
 		function.ReplaceImplementation(impl);
-		return BindQuantile(input);
+		return ContinuousQuantileBindData(BindQuantile(input));
 	}
 };
 
