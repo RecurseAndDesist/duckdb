@@ -832,25 +832,47 @@ void MapKeyCheck(value_set_t &unique_keys, const Value &key) {
 }
 
 Value Value::MAP(const LogicalType &child_type, vector<Value> values) { // NOLINT
-	vector<Value> map_keys;
-	vector<Value> map_values;
 	value_set_t unique_keys;
-
 	for (auto &val : values) {
 		D_ASSERT(val.type().InternalType() == PhysicalType::STRUCT);
 		auto &children = StructValue::GetChildren(val);
 		D_ASSERT(children.size() == 2);
-
-		auto &key = children[0];
-		MapKeyCheck(unique_keys, key);
-
-		map_keys.push_back(key);
-		map_values.push_back(children[1]);
+		MapKeyCheck(unique_keys, children[0]);
 	}
 
 	auto &key_type = StructType::GetChildType(child_type, 0);
 	auto &value_type = StructType::GetChildType(child_type, 1);
-	return Value::MAP(key_type, value_type, std::move(map_keys), std::move(map_values));
+	bool entries_have_child_type = true;
+	for (auto &val : values) {
+		if (val.type() != child_type) {
+			entries_have_child_type = false;
+			break;
+		}
+	}
+	if (!entries_have_child_type) {
+		// An entry of another type: the keys and the values are cast, and the cast keys are checked.
+		vector<Value> map_keys;
+		vector<Value> map_values;
+		for (auto &val : values) {
+			auto &children = StructValue::GetChildren(val);
+			map_keys.push_back(children[0]);
+			map_values.push_back(children[1]);
+		}
+		return Value::MAP(key_type, value_type, std::move(map_keys), std::move(map_values));
+	}
+
+	// Every entry has the child type, as the entries read out of a MAP vector do. Nothing is cast, so the keys
+	// checked above are the keys of the MAP, and the entries are kept instead of being built again.
+	Value result;
+	result.type_ = LogicalType::MAP(key_type, value_type);
+	result.is_null = false;
+	auto &entry_type = ListType::GetChildType(result.type_);
+	for (auto &val : values) {
+		// The type an entry built from its key and its value has: fields "key" and "value", no alias.
+		val.type_ = entry_type;
+	}
+	result.value_info_ = make_shared_ptr<NestedValueInfo>(std::move(values));
+	return result;
 }
 
 Value Value::MAP(const LogicalType &key_type, const LogicalType &value_type, vector<Value> keys, vector<Value> values) {
