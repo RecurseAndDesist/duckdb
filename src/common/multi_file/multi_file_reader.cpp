@@ -6,7 +6,9 @@
 #include "duckdb/storage/statistics/list_stats.hpp"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/common/hive_partitioning.hpp"
+#include "duckdb/common/path.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/function/function_set.hpp"
@@ -627,10 +629,22 @@ bool MultiFileReader::ParseOption(const Identifier &key, const Value &val, Multi
 		if (val.IsNull()) {
 			throw InvalidInputException("Cannot use NULL as argument for %s", key);
 		}
-		options.hive_partitioning_root = val.GetValue<string>();
-		if (options.hive_partitioning_root.empty()) {
+		// the root is read like a file name: the file system expands "~" and a file URI before it names a file
+		auto root = FileSystem::ExpandPath(context, val.GetValue<string>());
+		if (root.empty()) {
 			// an empty root would be "not given": the whole path is parsed again
 			throw InvalidInputException("'hive_partitioning_root' cannot be empty");
+		}
+		options.hive_partitioning_roots = {root};
+		if (!Path::FromString(root).IsAbsolute()) {
+			// the files of a relative pattern are found below the directories of file_search_path
+			Value search_path;
+			if (context.TryGetCurrentSetting("file_search_path", search_path)) {
+				for (auto &directory : StringUtil::Split(search_path.ToString(), ',')) {
+					options.hive_partitioning_roots.push_back(
+					    FileSystem::GetFileSystem(context).JoinPath(directory, root));
+				}
+			}
 		}
 	} else if (key == "bound_schema") {
 		options.SetBoundSchema(val, context);
@@ -744,10 +758,10 @@ void MultiFileReader::BindOptions(MultiFileOptions &options, MultiFileList &file
 	// Add generated constant columns from hive partitioning scheme
 	if (options.hive_partitioning) {
 		D_ASSERT(files.GetExpandResult() != FileExpandResult::NO_FILES);
-		auto partitions = HivePartitioning::Parse(files.GetFirstFile().path, options.hive_partitioning_root);
+		auto partitions = HivePartitioning::Parse(files.GetFirstFile().path, options.hive_partitioning_roots);
 		// verify that all files have the same hive partitioning scheme
 		for (const auto &file : files.Files()) {
-			auto file_partitions = HivePartitioning::Parse(file.path, options.hive_partitioning_root);
+			auto file_partitions = HivePartitioning::Parse(file.path, options.hive_partitioning_roots);
 			for (auto &part_info : partitions) {
 				if (file_partitions.find(part_info.first) == file_partitions.end()) {
 					string error = "Hive partition mismatch between file \"%s\" and \"%s\": key \"%s\" not found";
@@ -848,7 +862,7 @@ static bool TryResolvePreOpenConstant(column_t column_id, const string &file_pat
 		return false;
 	}
 	if (!hive_partitions_parsed) {
-		hive_partitions = HivePartitioning::Parse(file_path, file_options.hive_partitioning_root);
+		hive_partitions = HivePartitioning::Parse(file_path, file_options.hive_partitioning_roots);
 		hive_partitions_parsed = true;
 	}
 	auto entry = hive_partitions.find(hp->value);
@@ -1397,7 +1411,7 @@ void MultiFileOptions::AutoDetectHiveTypesInternal(MultiFileList &files, ClientC
 
 	unordered_map<string, LogicalType> detected_types;
 	for (const auto &file : files.Files()) {
-		auto partitions = HivePartitioning::Parse(file.path, hive_partitioning_root);
+		auto partitions = HivePartitioning::Parse(file.path, hive_partitioning_roots);
 		if (partitions.empty()) {
 			return;
 		}
@@ -1444,7 +1458,7 @@ void MultiFileOptions::AutoDetectHivePartitioning(MultiFileList &files, ClientCo
 	}
 	const bool hp_explicitly_disabled = !auto_detect_hive_partitioning && !hive_partitioning;
 	const bool ht_enabled = !hive_types_schema.empty();
-	const bool root_given = !hive_partitioning_root.empty();
+	const bool root_given = !hive_partitioning_roots.empty();
 	if (hp_explicitly_disabled && ht_enabled) {
 		throw InvalidInputException("cannot disable hive_partitioning when hive_types is enabled");
 	}

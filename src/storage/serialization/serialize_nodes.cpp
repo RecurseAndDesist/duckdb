@@ -525,7 +525,7 @@ void MultiFileOptions::Serialize(Serializer &serializer) const {
 	serializer.WritePropertyWithDefault<bool>(111, "file_row_number", file_row_number);
 	serializer.WriteProperty<Value>(112, "column_statistics", column_statistics);
 	serializer.WritePropertyWithDefault<vector<MultiFileColumnDefinition>>(113, "bound_schema", bound_schema);
-	serializer.WritePropertyWithDefault<string>(114, "hive_partitioning_root", hive_partitioning_root);
+	serializer.WritePropertyWithDefault<vector<string>>(114, "hive_partitioning_roots", hive_partitioning_roots);
 }
 
 MultiFileOptions MultiFileOptions::Deserialize(Deserializer &deserializer) {
@@ -544,7 +544,7 @@ MultiFileOptions MultiFileOptions::Deserialize(Deserializer &deserializer) {
 	deserializer.ReadPropertyWithDefault<bool>(111, "file_row_number", result.file_row_number);
 	deserializer.ReadProperty<Value>(112, "column_statistics", result.column_statistics);
 	deserializer.ReadPropertyWithDefault<vector<MultiFileColumnDefinition>>(113, "bound_schema", result.bound_schema);
-	deserializer.ReadPropertyWithDefault<string>(114, "hive_partitioning_root", result.hive_partitioning_root);
+	deserializer.ReadPropertyWithDefault<vector<string>>(114, "hive_partitioning_roots", result.hive_partitioning_roots);
 	return result;
 }
 

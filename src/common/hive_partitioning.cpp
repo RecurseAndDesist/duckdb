@@ -41,7 +41,7 @@ GetKnownColumnValues(const string &filename, const HivePartitioningFilterInfo &f
 	}
 
 	if (filter_info.hive_enabled) {
-		auto partitions = HivePartitioning::Parse(filename, filter_info.hive_partitioning_root);
+		auto partitions = HivePartitioning::Parse(filename, filter_info.hive_partitioning_roots);
 		for (auto &partition : partitions) {
 			auto lookup_column_id = column_map.find(Identifier(partition.first));
 			if (lookup_column_id != column_map.end()) {
@@ -295,29 +295,34 @@ std::map<string, string> HivePartitioning::Parse(const string &filename) {
 	return result;
 }
 
-std::map<string, string> HivePartitioning::ParseBelowRoot(const string &filename, const string &root) {
+std::map<string, string> HivePartitioning::ParseBelowRoots(const string &filename, const vector<string> &roots) {
 	// compared by path components, in the form the local file system's glob gives the files of a pattern
 	auto file = Path::FromString(filename);
-	auto directory = Path::FromString(root);
 	auto &components = file.GetPathSegments();
-	auto &root_components = directory.GetPathSegments();
-	bool below_root = file.GetScheme() == directory.GetScheme() && file.GetAuthority() == directory.GetAuthority() &&
-	                  file.IsAbsolute() == directory.IsAbsolute() && file.GetDriveChar() == directory.GetDriveChar();
-	// the root is a directory that holds the file: its components are the leading ones of the file's directory
-	below_root = below_root && root_components.size() < components.size() &&
-	             std::equal(root_components.begin(), root_components.end(), components.begin());
-	if (!below_root) {
-		throw InvalidInputException("File \"%s\" is not below the hive_partitioning_root \"%s\"", filename, root);
-	}
-	// the scan of a whole path, over the components below the root
-	string below;
-	for (idx_t i = root_components.size(); i < components.size(); i++) {
-		if (!below.empty()) {
-			below += '/';
+	for (auto &root : roots) {
+		auto directory = Path::FromString(root);
+		auto &root_components = directory.GetPathSegments();
+		if (file.GetScheme() != directory.GetScheme() || file.GetAuthority() != directory.GetAuthority() ||
+		    file.IsAbsolute() != directory.IsAbsolute() || file.GetDriveChar() != directory.GetDriveChar()) {
+			continue;
 		}
-		below += components[i];
+		// the root is a directory that holds the file: its components are the leading ones of the file's directory
+		if (root_components.size() >= components.size() ||
+		    !std::equal(root_components.begin(), root_components.end(), components.begin())) {
+			continue;
+		}
+		// the scan of a whole path, over the components below the root
+		string below;
+		for (idx_t i = root_components.size(); i < components.size(); i++) {
+			if (!below.empty()) {
+				below += '/';
+			}
+			below += components[i];
+		}
+		return Parse(below);
 	}
-	return Parse(below);
+	throw InvalidInputException("File \"%s\" is not below the hive_partitioning_root \"%s\"", filename,
+	                            StringUtil::Join(roots, "\" or \""));
 }
 
 Value HivePartitioning::GetValue(ClientContext &context, const string &key, const string &str_val,

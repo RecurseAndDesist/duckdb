@@ -888,8 +888,8 @@
       },
       {
         "id": 114,
-        "name": "hive_partitioning_root",
-        "type": "string"
+        "name": "hive_partitioning_roots",
+        "type": "vector<string>"
       }
     ],
     "pointer_type": "none"

@@ -62,9 +62,11 @@ struct MultiFileOptions {
 
 	case_insensitive_map_t<LogicalType> hive_types_schema;
 	//! (Optional) The directory the partitioned files lie below, given by the "hive_partitioning_root" option:
-	//! partitions are parsed only from the part of each path that follows it, see HivePartitioning::Parse.
-	//! Implies hive_partitioning. Empty when not given: partitions are parsed from the whole path
-	string hive_partitioning_root;
+	//! partitions are parsed only from the path components that follow it, see HivePartitioning::Parse. Held the
+	//! way the file system names the files of a pattern: expanded like a path, and for a relative root once more
+	//! below each directory of file_search_path. Implies hive_partitioning. Empty when not given: partitions are
+	//! parsed from the whole path
+	vector<string> hive_partitioning_roots;
 
 	// Default/configurable name of the column containing the file names
 	static constexpr const char *DEFAULT_FILENAME_COLUMN = "filename";

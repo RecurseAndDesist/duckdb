@@ -175,7 +175,7 @@ public:
 			// their own skip this
 			if (!result->file_options.schema.empty() &&
 			    (result->file_options.hive_partitioning || !result->file_options.hive_types_schema.empty() ||
-			     !result->file_options.hive_partitioning_root.empty())) {
+			     !result->file_options.hive_partitioning_roots.empty())) {
 				result->file_options.AutoDetectHivePartitioning(*result->file_list, context,
 				                                                /* detect_partitioning = */ false);
 			}

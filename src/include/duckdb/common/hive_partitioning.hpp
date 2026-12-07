@@ -24,8 +24,8 @@ struct HivePartitioningFilterInfo {
 	Identifier filename_column;
 	bool hive_enabled;
 	bool filename_enabled;
-	//! The directory below which partitions are parsed (empty: the whole path), see HivePartitioning::Parse
-	string hive_partitioning_root;
+	//! The directories below which partitions are parsed (none: the whole path), see HivePartitioning::Parse
+	vector<string> hive_partitioning_roots;
 };
 
 class HivePartitioning {
@@ -36,18 +36,18 @@ public:
 public:
 	//! Parse a filename that follows the hive partitioning scheme
 	DUCKDB_API static std::map<string, string> Parse(const string &filename);
-	//! Parse only the path components of the filename below the root directory, so that a "key=value" component of
-	//! the root is not a partition. Both are split into components as Path does: "." and repeated separators are
-	//! dropped, ".." is resolved, either separator ends a component. The file lies below the root if scheme,
-	//! authority, drive and absoluteness are the same and the components of the root are the leading components of
-	//! the file's directory. Nothing is asked of the file system. Throws if the file is not below the root. An
-	//! empty root parses the whole filename
-	static std::map<string, string> Parse(const string &filename, const string &root) {
+	//! Parse only the path components of the filename below a root directory, so that a "key=value" component of
+	//! the root is not a partition. The file has to lie below one of the roots. Both are split into components as
+	//! Path does: "." and repeated separators are dropped, ".." is resolved, either separator ends a component. The
+	//! file lies below a root if scheme, authority, drive and absoluteness are the same and the components of the
+	//! root are the leading components of the file's directory. Nothing is asked of the file system. Throws if the
+	//! file is below none of the roots. Without roots the whole filename is parsed
+	static std::map<string, string> Parse(const string &filename, const vector<string> &roots) {
 		// tested here, at the caller: a scan without a root calls the same function as before
-		if (root.empty()) {
+		if (roots.empty()) {
 			return Parse(filename);
 		}
-		return ParseBelowRoot(filename, root);
+		return ParseBelowRoots(filename, roots);
 	}
 	//! Prunes a list of filenames based on a set of filters, can be used by TableFunctions in the
 	//! pushdown_complex_filter function to skip files with filename-based filters. Also removes the filters that always
@@ -69,8 +69,8 @@ public:
 	DUCKDB_API static bool IsNull(const string &input);
 
 private:
-	//! Parse(filename, root) with a root
-	DUCKDB_API static std::map<string, string> ParseBelowRoot(const string &filename, const string &root);
+	//! Parse(filename, roots) with a root
+	DUCKDB_API static std::map<string, string> ParseBelowRoots(const string &filename, const vector<string> &roots);
 };
 
 struct HivePartitionKey {
