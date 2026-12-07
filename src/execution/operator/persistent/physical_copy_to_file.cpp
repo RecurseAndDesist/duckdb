@@ -1509,7 +1509,7 @@ public:
 	                                                           PartitionedCopyCollection data, bool force = false);
 	optional<DelayedPartitionFlush> TakeNextDelayedPartition();
 	optional<DelayedPartitionFlush> CompleteDelayedPartition(const vector<Value> &values, bool take_ready);
-	bool DrainDelayedPartitions(ExecutionContext &execution_context, InterruptState &interrupt_state);
+	void DrainDelayedPartitions(ExecutionContext &execution_context, InterruptState &interrupt_state);
 	unique_ptr<ColumnDataCollection> SortPartitionCollection(ExecutionContext &execution_context,
 	                                                         InterruptState &interrupt_state,
 	                                                         unique_ptr<ColumnDataCollection> collection);
@@ -1586,6 +1586,8 @@ public:
 	atomic<idx_t> locals;
 	//! Whether Finalize has been called
 	atomic<bool> finalized;
+	//! Whether a finalize task has left while other tasks were writing delayed partitions
+	atomic<bool> finalize_task_left;
 
 	//! Current sink and combine states
 	shared_ptr<PartitionedCopyState> sinking_state DUCKDB_GUARDED_BY(lock);
@@ -3717,7 +3719,7 @@ vector<vector<Value>> PartitionedCopyState::FinishTask(const PartitionedCopyTask
 PartitionedCopy::PartitionedCopy(const PhysicalCopyToFile &op_p, ClientContext &context_p,
                                  CopyToFileGlobalState &copy_gstate_p)
     : op(op_p), context(context_p), copy_gstate(copy_gstate_p), partition_writes(op_p, context_p),
-      input(ConstructInput()), flushing(false), locals(0), finalized(false) {
+      input(ConstructInput()), flushing(false), locals(0), finalized(false), finalize_task_left(false) {
 	unordered_set<idx_t> part_col_set(op.partition_columns.begin(), op.partition_columns.end());
 	for (idx_t col_idx = 0; col_idx < op.expected_types.size(); col_idx++) {
 		raw_columns.push_back(col_idx);
@@ -3949,15 +3951,19 @@ public:
 		ExecutionContext execution_context(event->GetClientContext(), *thread_context,
 		                                   event->Cast<BasePipelineEvent>().pipeline);
 		InterruptState interrupt_state(shared_from_this());
-		while (partitioned_copy.flushing.load(std::memory_order_relaxed) || partitioned_copy.HasDelayedPartitions()) {
+		while (partitioned_copy.flushing.load(std::memory_order_relaxed)) {
 			event->GetClientContext().FastInterruptCheck();
-			if (partitioned_copy.flushing.load(std::memory_order_relaxed)) {
-				partitioned_copy.Flush(execution_context, interrupt_state);
-			} else {
-				if (!partitioned_copy.DrainDelayedPartitions(execution_context, interrupt_state)) {
-					TaskScheduler::YieldThread();
-				}
-			}
+			partitioned_copy.Flush(execution_context, interrupt_state);
+		}
+		// Only a flush buffers rows into a delayed partition, and none starts before this event has finished: every
+		// partition that this drain does not take is being written by another task, which looks for the next itself
+		partitioned_copy.DrainDelayedPartitions(execution_context, interrupt_state);
+		if (partitioned_copy.HasDelayedPartitions()) {
+			partitioned_copy.finalize_task_left = true;
+		} else if (partitioned_copy.finalize_task_left) {
+			// The tasks that left did not stay to watch the deadline, and the throttled check above reads the clock
+			// too rarely for a task that writes: the tasks that leave last look at the deadline once
+			event->GetClientContext().InterruptCheck();
 		}
 		event->FinishTask();
 		return TaskExecutionResult::TASK_FINISHED;
@@ -4002,6 +4008,10 @@ public:
 	}
 
 	void FinishEvent() override {
+		if (partitioned_copy.HasDelayedPartitions()) {
+			// A task ends once it finds no delayed partition to take. That loses rows if one can be taken later
+			throw InternalException("Partitioned COPY finalize event ended with delayed partitions left");
+		}
 		bool done;
 		{
 			annotated_lock_guard<annotated_mutex> global_guard(partitioned_copy.lock);
@@ -4132,13 +4142,10 @@ optional<DelayedPartitionFlush> PartitionedCopy::CompleteDelayedPartition(const 
 	return delayed_partition_buffers.Complete(values, flush_threshold, take_ready);
 }
 
-bool PartitionedCopy::DrainDelayedPartitions(ExecutionContext &execution_context, InterruptState &interrupt_state) {
-	bool drained = false;
+void PartitionedCopy::DrainDelayedPartitions(ExecutionContext &execution_context, InterruptState &interrupt_state) {
 	while (auto partition = TakeNextDelayedPartition()) {
-		drained = true;
 		FlushPartitionCollection(execution_context, interrupt_state, std::move(*partition));
 	}
-	return drained;
 }
 
 //===--------------------------------------------------------------------===//

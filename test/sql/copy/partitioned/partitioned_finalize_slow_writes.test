@@ -1,0 +1,254 @@
+# name: test/sql/copy/partitioned/partitioned_finalize_slow_writes.test
+# description: finalize tasks of a partitioned COPY leave the partitions that other tasks write to them
+# group: [partitioned]
+
+# debugfs:// paths delay every open and write, so that a finalize task finds the remaining partitions taken
+require debug_fs
+
+require parquet
+
+# no statement may hang
+set query_timeout 120
+
+statement ok
+SET threads=8;
+
+# small row groups: every thread sinks rows and gets a finalize task
+statement ok
+COPY (SELECT i::INTEGER AS i, (i % 3)::INTEGER AS p, 'v' || i AS s FROM range(0, 65536) t(i))
+TO '{TEST_DIR}/slow_source.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 2048);
+
+statement ok
+CREATE VIEW src AS FROM read_parquet('{TEST_DIR}/slow_source.parquet');
+
+statement ok
+CREATE MACRO written(dir) AS TABLE
+SELECT i, p, s FROM read_parquet(dir || '/**/*.parquet', hive_partitioning = true);
+
+statement ok
+SET GLOBAL debug_fs_delay_mean_ms=2.0;
+
+# fewer partitions than threads: most finalize tasks have nothing to take
+statement ok
+COPY src TO 'debugfs://{TEST_DIR}/slow_few' (FORMAT PARQUET, PARTITION_BY (p));
+
+query III
+SELECT count(*), sum(i), count(DISTINCT p) FROM written('{TEST_DIR}/slow_few');
+----
+65536	2147450880	3
+
+query I
+SELECT count(*) FROM (FROM src EXCEPT ALL FROM written('{TEST_DIR}/slow_few'));
+----
+0
+
+# one file per partition, named as without the delay
+query I
+SELECT replace(file, '{TEST_DIR}', '') FROM glob('{TEST_DIR}/slow_few/**/*.parquet') ORDER BY ALL;
+----
+/slow_few/p=0/data_0.parquet
+/slow_few/p=1/data_0.parquet
+/slow_few/p=2/data_0.parquet
+
+# a single partition: every finalize task but the one that writes has nothing to take
+statement ok
+COPY (SELECT i, 7 AS p, s FROM src) TO 'debugfs://{TEST_DIR}/slow_one' (FORMAT PARQUET, PARTITION_BY (p));
+
+query III
+SELECT count(*), sum(i), min(p) FROM written('{TEST_DIR}/slow_one');
+----
+65536	2147450880	7
+
+query I
+SELECT replace(file, '{TEST_DIR}', '') FROM glob('{TEST_DIR}/slow_one/**/*.parquet') ORDER BY ALL;
+----
+/slow_one/p=7/data_0.parquet
+
+# more partitions than threads, with a NULL key
+statement ok
+COPY (SELECT i, CASE WHEN i % 50 = 49 THEN NULL ELSE i % 50 END AS p, s FROM src)
+TO 'debugfs://{TEST_DIR}/slow_many' (FORMAT PARQUET, PARTITION_BY (p));
+
+query IIII
+SELECT count(*), sum(i), count(DISTINCT p), count(*) FILTER (WHERE p IS NULL) FROM written('{TEST_DIR}/slow_many');
+----
+65536	2147450880	49	1310
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/slow_many/**/*.parquet');
+----
+50
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/slow_many/p=__HIVE_DEFAULT_PARTITION__/*.parquet');
+----
+1
+
+# more partitions than files that stay open
+statement ok
+COPY (SELECT i, i % 300 AS p, s FROM src) TO 'debugfs://{TEST_DIR}/slow_wide' (FORMAT PARQUET, PARTITION_BY (p));
+
+query III
+SELECT count(*), sum(i), count(DISTINCT p) FROM written('{TEST_DIR}/slow_wide');
+----
+65536	2147450880	300
+
+# RETURN_STATS and RETURN_FILES name every file once
+query IIIIIII rowsort
+COPY src TO 'debugfs://{TEST_DIR}/slow_stats' (FORMAT PARQUET, PARTITION_BY (p), RETURN_STATS);
+----
+<REGEX>:debugfs://.*slow_stats/p=0/data_0.parquet	21846	<REGEX>:\d+	<REGEX>:\d+	<REGEX>:.*'"i"'={.*max=65535,.*min=0,.*	{p=0}	<REGEX>:.*
+<REGEX>:debugfs://.*slow_stats/p=1/data_0.parquet	21845	<REGEX>:\d+	<REGEX>:\d+	<REGEX>:.*'"i"'={.*max=65533,.*min=1,.*	{p=1}	<REGEX>:.*
+<REGEX>:debugfs://.*slow_stats/p=2/data_0.parquet	21845	<REGEX>:\d+	<REGEX>:\d+	<REGEX>:.*'"i"'={.*max=65534,.*min=2,.*	{p=2}	<REGEX>:.*
+
+# the returned list has the two files, in either order
+query II
+COPY (FROM src WHERE p < 2) TO 'debugfs://{TEST_DIR}/slow_files' (FORMAT PARQUET, PARTITION_BY (p), RETURN_FILES);
+----
+43691	<REGEX>:\['[^,]*slow_files/p=0/data_0\.parquet', '[^,]*slow_files/p=1/data_0\.parquet'\]|\['[^,]*slow_files/p=1/data_0\.parquet', '[^,]*slow_files/p=0/data_0\.parquet'\]
+
+# OVERWRITE replaces the files, APPEND adds to them
+statement ok
+COPY (FROM src WHERE p = 0) TO 'debugfs://{TEST_DIR}/slow_few' (FORMAT PARQUET, PARTITION_BY (p), OVERWRITE);
+
+query II
+SELECT count(*), count(DISTINCT p) FROM written('{TEST_DIR}/slow_few');
+----
+21846	1
+
+statement ok
+COPY src TO 'debugfs://{TEST_DIR}/slow_few' (FORMAT PARQUET, PARTITION_BY (p), APPEND);
+
+query III
+SELECT p, count(*), count(DISTINCT filename)
+FROM read_parquet('{TEST_DIR}/slow_few/**/*.parquet', hive_partitioning = true, filename = true)
+GROUP BY p ORDER BY p;
+----
+0	43692	2
+1	21845	1
+2	21845	1
+
+# files rotate inside a partition
+statement ok
+COPY src TO 'debugfs://{TEST_DIR}/slow_rotate'
+(FORMAT PARQUET, PARTITION_BY (p), ROW_GROUP_SIZE 4096, ROW_GROUPS_PER_FILE 2);
+
+query IIII
+SELECT count(*), sum(i), count(DISTINCT p), count(DISTINCT filename) > 3
+FROM read_parquet('{TEST_DIR}/slow_rotate/**/*.parquet', hive_partitioning = true, filename = true);
+----
+65536	2147450880	3	true
+
+statement ok
+COPY src TO 'debugfs://{TEST_DIR}/slow_bytes' (FORMAT PARQUET, PARTITION_BY (p), ROW_GROUP_SIZE 4096, FILE_SIZE_BYTES '16KB');
+
+query IIII
+SELECT count(*), sum(i), count(DISTINCT p), count(DISTINCT filename) > 3
+FROM read_parquet('{TEST_DIR}/slow_bytes/**/*.parquet', hive_partitioning = true, filename = true);
+----
+65536	2147450880	3	true
+
+# an ordered COPY goes through the same finalize tasks, with and without partitions
+statement ok
+COPY src TO 'debugfs://{TEST_DIR}/slow_ordered' (FORMAT PARQUET, PARTITION_BY (p), ORDER_BY (i DESC));
+
+query II
+SELECT p, list(i)[1:3]
+FROM (SELECT p, i FROM read_parquet('{TEST_DIR}/slow_ordered/p=*/*.parquet', hive_partitioning = true))
+GROUP BY p ORDER BY p;
+----
+0	[65535, 65532, 65529]
+1	[65533, 65530, 65527]
+2	[65534, 65531, 65528]
+
+statement ok
+COPY src TO 'debugfs://{TEST_DIR}/slow_ordered.parquet' (FORMAT PARQUET, ORDER_BY (i DESC));
+
+query I
+SELECT list(i)[1:3] FROM read_parquet('{TEST_DIR}/slow_ordered.parquet');
+----
+[65535, 65534, 65533]
+
+# no rows
+statement ok
+COPY (FROM src WHERE i < 0) TO 'debugfs://{TEST_DIR}/slow_empty' (FORMAT PARQUET, PARTITION_BY (p));
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/slow_empty/**/*.parquet');
+----
+0
+
+# CSV
+statement ok
+COPY src TO 'debugfs://{TEST_DIR}/slow_csv' (FORMAT CSV, PARTITION_BY (p));
+
+query III
+SELECT count(*), sum(i), count(DISTINCT p) FROM read_csv('{TEST_DIR}/slow_csv/**/*.csv', hive_partitioning = true);
+----
+65536	2147450880	3
+
+# a write that fails in one partition: p=1 exists as a file
+statement ok
+COPY (FROM src WHERE p = 0) TO '{TEST_DIR}/slow_fail' (FORMAT PARQUET, PARTITION_BY (p));
+
+statement ok
+COPY (SELECT 1 AS x) TO '{TEST_DIR}/slow_fail/p=1' (FORMAT CSV);
+
+statement error
+COPY src TO 'debugfs://{TEST_DIR}/slow_fail' (FORMAT PARQUET, PARTITION_BY (p), OVERWRITE_OR_IGNORE);
+----
+p=1
+
+# the connection is usable afterwards
+statement ok
+COPY src TO 'debugfs://{TEST_DIR}/slow_after_fail' (FORMAT PARQUET, PARTITION_BY (p));
+
+query I
+SELECT count(*) FROM written('{TEST_DIR}/slow_after_fail');
+----
+65536
+
+# a deadline that passes while the last partitions are written. Every open and write takes longer than the deadline.
+# Without the asynchronous pool no thread waits for an open, so only the finalize tasks are left to read the clock:
+# the tasks without a partition leave before the deadline, and a task that wrote one notices it when it leaves
+statement ok
+SET async_threads=0;
+
+statement ok
+SET GLOBAL debug_fs_delay_mean_ms=250.0;
+
+statement ok
+SET max_execution_time=100;
+
+# fewer partitions than threads
+statement error
+COPY src TO 'debugfs://{TEST_DIR}/slow_deadline_few' (FORMAT PARQUET, PARTITION_BY (p));
+----
+Query exceeded maximum execution time
+
+# one partition: the task that writes it is the last to leave
+statement error
+COPY (SELECT i, 7 AS p, s FROM src) TO 'debugfs://{TEST_DIR}/slow_deadline_one' (FORMAT PARQUET, PARTITION_BY (p));
+----
+Query exceeded maximum execution time
+
+# the next statement runs
+statement ok
+SET max_execution_time=0;
+
+statement ok
+RESET async_threads;
+
+statement ok
+SET GLOBAL debug_fs_delay_mean_ms=2.0;
+
+statement ok
+COPY src TO 'debugfs://{TEST_DIR}/slow_after_interrupt' (FORMAT PARQUET, PARTITION_BY (p));
+
+query II
+SELECT count(*), sum(i) FROM written('{TEST_DIR}/slow_after_interrupt');
+----
+65536	2147450880
+
+statement ok
+SET GLOBAL debug_fs_delay_mean_ms=0.0;
