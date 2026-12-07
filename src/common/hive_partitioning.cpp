@@ -1,5 +1,6 @@
 #include "duckdb/common/hive_partitioning.hpp"
 
+#include "duckdb/common/path.hpp"
 #include "duckdb/common/uhugeint.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/table_function.hpp"
@@ -294,26 +295,29 @@ std::map<string, string> HivePartitioning::Parse(const string &filename) {
 	return result;
 }
 
-//! Either separator ends a path component, on every platform
-static bool IsPartitionSeparator(char c) {
-	return c == '/' || c == '\\';
-}
-
 std::map<string, string> HivePartitioning::ParseBelowRoot(const string &filename, const string &root) {
-	bool below_root = filename.size() >= root.size();
-	for (idx_t c = 0; below_root && c < root.size(); c++) {
-		// either separator matches the other
-		below_root = filename[c] == root[c] || (IsPartitionSeparator(filename[c]) && IsPartitionSeparator(root[c]));
-	}
-	if (below_root && filename.size() > root.size() && !IsPartitionSeparator(root.back())) {
-		// the root has to be a whole directory name: "data/part" is not the root of "data/part=1/file"
-		below_root = IsPartitionSeparator(filename[root.size()]);
-	}
+	// compared by path components, in the form the local file system's glob gives the files of a pattern
+	auto file = Path::FromString(filename);
+	auto directory = Path::FromString(root);
+	auto &components = file.GetPathSegments();
+	auto &root_components = directory.GetPathSegments();
+	bool below_root = file.GetScheme() == directory.GetScheme() && file.GetAuthority() == directory.GetAuthority() &&
+	                  file.IsAbsolute() == directory.IsAbsolute() && file.GetDriveChar() == directory.GetDriveChar();
+	// the root is a directory that holds the file: its components are the leading ones of the file's directory
+	below_root = below_root && root_components.size() < components.size() &&
+	             std::equal(root_components.begin(), root_components.end(), components.begin());
 	if (!below_root) {
 		throw InvalidInputException("File \"%s\" is not below the hive_partitioning_root \"%s\"", filename, root);
 	}
-	// the scan of a whole path, over the part below the root
-	return Parse(filename.substr(root.size()));
+	// the scan of a whole path, over the components below the root
+	string below;
+	for (idx_t i = root_components.size(); i < components.size(); i++) {
+		if (!below.empty()) {
+			below += '/';
+		}
+		below += components[i];
+	}
+	return Parse(below);
 }
 
 Value HivePartitioning::GetValue(ClientContext &context, const string &key, const string &str_val,

@@ -206,12 +206,11 @@ SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/part=1/*
 1
 3
 
-# a root that names the file itself leaves nothing below it either
-query I
+# the root is a directory: a file is not below itself
+statement error
 SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/part=1/data_0.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales/part=1/data_0.parquet') ORDER BY id;
 ----
-1
-3
+is not below the hive_partitioning_root
 
 # the root asks for hive partitioning, as hive_types does
 statement error
@@ -255,7 +254,7 @@ SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parq
 2	0
 3	1
 
-# every file has to lie below the root, which is compared as text and ends where a directory name ends
+# every file has to lie below the root, which is compared by whole path components
 statement error
 SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/elsewhere');
 ----
@@ -282,7 +281,7 @@ SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parq
 is not below the hive_partitioning_root
 
 statement error
-SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = './{TEST_DIR}/hive_root/year=2024/part=9/sales');
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/Sales');
 ----
 is not below the hive_partitioning_root
 
@@ -290,6 +289,101 @@ statement error
 SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = NULL);
 ----
 Cannot use NULL as argument for "hive_partitioning_root"
+
+# the glob of a pattern names its files without ".", repeated separators and "..", so the root is read the same way:
+# a root spelled like the start of the pattern is the root of the pattern's files
+query II
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/./year=2024//part=9/other/../sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/./year=2024//part=9/other/../sales') ORDER BY id;
+----
+0	0
+1	1
+2	0
+3	1
+
+query II
+EXPLAIN SELECT * FROM read_parquet('{TEST_DIR}/hive_root/./year=2024//part=9/other/../sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/./year=2024//part=9/other/../sales') WHERE part = 1;
+----
+physical_plan	<REGEX>:.*File Filters:.*part = 1.*Scanning Files:.*1\/2.*
+
+# a directory given without a glob is searched like a pattern
+query II
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/./year=2024/part=9/sales', hive_partitioning_root = '{TEST_DIR}/hive_root/./year=2024/part=9/sales') ORDER BY id;
+----
+0	0
+1	1
+2	0
+3	1
+
+# a file given by its name keeps its spelling, and is compared by its components as well
+query II
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/./year=2024//part=9/sales/part=1/data_0.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/./year=2024//part=9/sales') ORDER BY id;
+----
+1	1
+3	1
+
+query II
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/./year=2024//part=9/sales/part=1/data_0.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales') ORDER BY id;
+----
+1	1
+3	1
+
+# so one root serves a list that holds a file name and a pattern, however each of them is spelled
+query II
+SELECT * FROM read_parquet(['{TEST_DIR}/hive_root/./year=2024/part=9/sales/part=0/data_0.parquet', '{TEST_DIR}/hive_root/./year=2024/part=9/sales/part=1/*.parquet'], hive_partitioning_root = '{TEST_DIR}/hive_root/./year=2024/part=9/sales') ORDER BY id;
+----
+0	0
+1	1
+2	0
+3	1
+
+query II
+SELECT * FROM read_parquet(['{TEST_DIR}/hive_root/./year=2024/part=9/sales/part=0/data_0.parquet', '{TEST_DIR}/hive_root/./year=2024/part=9/sales/part=1/*.parquet'], hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales') ORDER BY id;
+----
+0	0
+1	1
+2	0
+3	1
+
+# relative names: the working directory of the tests holds "data"
+query III
+SELECT id, date, typeof(date) FROM read_parquet('./data/parquet-testing/hive-partitioning/simple/part=a/*/test.parquet', hive_partitioning_root = './data/parquet-testing/hive-partitioning/simple/part=a') ORDER BY id;
+----
+1	2012-01-01	DATE
+
+query III
+SELECT id, part, date FROM read_parquet(['./data/parquet-testing/hive-partitioning/simple/part=a/date=2012-01-01/test.parquet', './data/parquet-testing/hive-partitioning/simple/part=b/*/test.parquet'], hive_partitioning_root = './data/parquet-testing/hive-partitioning/simple') ORDER BY id;
+----
+1	a	2012-01-01
+2	b	2013-01-01
+
+query III
+SELECT id, part, date FROM read_parquet(['./data/parquet-testing/hive-partitioning/simple/part=a/date=2012-01-01/test.parquet', './data/parquet-testing/hive-partitioning/simple/part=b/*/test.parquet'], hive_partitioning_root = 'data/parquet-testing/hive-partitioning/simple') ORDER BY id;
+----
+1	a	2012-01-01
+2	b	2013-01-01
+
+# nothing is asked of the file system: a relative root is not the root of an absolute name, nor the reverse
+statement error
+SELECT * FROM read_parquet('{WORKING_DIR}/data/parquet-testing/hive-partitioning/simple/*/*/test.parquet', hive_partitioning_root = 'data/parquet-testing/hive-partitioning/simple');
+----
+is not below the hive_partitioning_root
+
+statement error
+SELECT * FROM read_parquet('data/parquet-testing/hive-partitioning/simple/*/*/test.parquet', hive_partitioning_root = '{WORKING_DIR}/data/parquet-testing/hive-partitioning/simple');
+----
+is not below the hive_partitioning_root
+
+# the comparison is one of directories, not of text: ".." leaves the root
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/part=0/../part=1/data_0.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales/part=0');
+----
+is not below the hive_partitioning_root
+
+query II
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/part=0/../part=1/data_0.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales') ORDER BY id;
+----
+1	1
+3	1
 
 # nothing is detected with a root: two tables with different partitions, below directories that name both, are
 # partitioned alike without the root and are a mismatch with it

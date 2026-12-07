@@ -36,9 +36,12 @@ public:
 public:
 	//! Parse a filename that follows the hive partitioning scheme
 	DUCKDB_API static std::map<string, string> Parse(const string &filename);
-	//! Parse only the part of the filename below the root directory, so that a "key=value" component of the root is
-	//! not a partition. The root is compared as text and has to end at a path separator of the filename. An empty
-	//! root parses the whole filename. Throws if the filename does not start with the root
+	//! Parse only the path components of the filename below the root directory, so that a "key=value" component of
+	//! the root is not a partition. Both are split into components as Path does: "." and repeated separators are
+	//! dropped, ".." is resolved, either separator ends a component. The file lies below the root if scheme,
+	//! authority, drive and absoluteness are the same and the components of the root are the leading components of
+	//! the file's directory. Nothing is asked of the file system. Throws if the file is not below the root. An
+	//! empty root parses the whole filename
 	static std::map<string, string> Parse(const string &filename, const string &root) {
 		// tested here, at the caller: a scan without a root calls the same function as before
 		if (root.empty()) {
