@@ -528,6 +528,85 @@ TEST_CASE("Partitioned COPY bounds overlapping input and wakes combined producer
 	pending->Complete();
 	REQUIRE_NO_FAIL(*pending);
 }
+
+TEST_CASE("Partitioned COPY finalize tasks do not wait for a partition that another task writes", "[api][copy]") {
+	DuckDB db(nullptr);
+	Connection connection(db);
+	// One worker thread beside this one: it takes the first finalize task, the second one is left for this thread
+	REQUIRE_NO_FAIL(connection.Query("SET threads=2"));
+	REQUIRE_NO_FAIL(connection.Query("SET async_threads=0"));
+	auto info = make_shared_ptr<BackpressureCopyInfo>();
+	{
+		ExtensionInfo extension_info {};
+		ExtensionActiveLoad load_info {*db.instance, extension_info, "copy_output_lifecycle_test", ""};
+		ExtensionLoader loader {load_info};
+		auto function = CreateLifecycleCopyFunction("copy_stalled_write", info);
+		function.prepare_batch = BackpressurePrepare;
+		function.flush_batch = BackpressureFlush;
+		loader.RegisterFunction(function);
+	}
+	// Two pipelines sink into the COPY, so two finalize tasks are scheduled. Either each of them has a partition to
+	// write, or the worker's task holds the only partition and the task on this thread starts with nothing to take
+	const auto own_partition = GENERATE(false, true);
+	const idx_t own_rows = own_partition ? 10 : 0;
+	REQUIRE_NO_FAIL(connection.Query("CREATE TABLE first_input AS SELECT 0 AS p, i FROM range(0, 10) t(i)"));
+	REQUIRE_NO_FAIL(connection.Query(StringUtil::Format(
+	    "CREATE TABLE second_input AS SELECT %d AS p, i FROM range(10, 20) t(i)", own_partition ? 1 : 0)));
+
+	// Declared in the order that ends the stall on every way out: the guard releases the held write, then the timer
+	// is joined, then the query is destroyed, which waits for the worker
+	unique_ptr<QueryResult> pending;
+	std::future<void> release;
+	BackpressureFlushGuard release_on_exit(*info, {});
+	// Ends the stall after ten seconds: a finalize task that waits on this thread would never return to it. Started
+	// before the query, so that a submission that does not return while the worker is held is released as well
+	release = std::async(std::launch::async, [&]() {
+		unique_lock<mutex> guard(info->lock);
+		info->cv.wait_for(guard, std::chrono::seconds(10), [&]() { return info->flush_released; });
+		info->flush_released = true;
+		info->cv.notify_all();
+	});
+	pending = connection.Submit("COPY (FROM first_input UNION ALL FROM second_input) TO '" +
+	                            TestCreatePath(own_partition ? "copy_finalize_ends_own" : "copy_finalize_ends_none") +
+	                            "' (FORMAT copy_stalled_write, PARTITION_BY (p))");
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+	const auto in_time = [&]() {
+		return std::chrono::steady_clock::now() < deadline;
+	};
+
+	// The worker's finalize task has taken a partition and is held in its write
+	REQUIRE(info->WaitForFlush());
+	// The other finalize task runs on this thread. It writes its own partition if it has one, finds nothing more to
+	// take and ends, which leaves the query without a task to run while the first write is still held
+	auto state = QueryResultState::NOT_READY;
+	while (state != QueryResultState::NO_TASKS_AVAILABLE && !IsObservable(state) && in_time()) {
+		state = pending->ExecuteTask();
+		if (state == QueryResultState::BLOCKED) {
+			pending->WaitForTask();
+		}
+	}
+	REQUIRE(state == QueryResultState::NO_TASKS_AVAILABLE);
+	{
+		lock_guard<mutex> guard(info->lock);
+		REQUIRE(!info->flush_released);
+		REQUIRE(info->rows.size() == own_rows);
+	}
+
+	info->ReleaseFlush();
+	while (!IsObservable(state = pending->ExecuteTask())) {
+		REQUIRE(in_time());
+		if (state == QueryResultState::BLOCKED || state == QueryResultState::NO_TASKS_AVAILABLE) {
+			pending->WaitForTask();
+		}
+	}
+	pending->Complete();
+	REQUIRE_NO_FAIL(*pending);
+	std::sort(info->rows.begin(), info->rows.end());
+	REQUIRE(info->rows.size() == 20);
+	for (idx_t i = 0; i < info->rows.size(); i++) {
+		REQUIRE(info->rows[i] == NumericCast<int64_t>(i));
+	}
+}
 #endif
 
 TEST_CASE("Partitioned COPY to remote storage does not require the local filesystem", "[api][copy]") {

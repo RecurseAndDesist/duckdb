@@ -1586,6 +1586,8 @@ public:
 	atomic<idx_t> locals;
 	//! Whether Finalize has been called
 	atomic<bool> finalized;
+	//! Whether a finalize task has left while other tasks were writing delayed partitions
+	atomic<bool> finalize_task_left;
 
 	//! Current sink and combine states
 	shared_ptr<PartitionedCopyState> sinking_state DUCKDB_GUARDED_BY(lock);
@@ -3717,7 +3719,7 @@ vector<vector<Value>> PartitionedCopyState::FinishTask(const PartitionedCopyTask
 PartitionedCopy::PartitionedCopy(const PhysicalCopyToFile &op_p, ClientContext &context_p,
                                  CopyToFileGlobalState &copy_gstate_p)
     : op(op_p), context(context_p), copy_gstate(copy_gstate_p), partition_writes(op_p, context_p),
-      input(ConstructInput()), flushing(false), locals(0), finalized(false) {
+      input(ConstructInput()), flushing(false), locals(0), finalized(false), finalize_task_left(false) {
 	unordered_set<idx_t> part_col_set(op.partition_columns.begin(), op.partition_columns.end());
 	for (idx_t col_idx = 0; col_idx < op.expected_types.size(); col_idx++) {
 		raw_columns.push_back(col_idx);
@@ -3949,14 +3951,23 @@ public:
 		ExecutionContext execution_context(event->GetClientContext(), *thread_context,
 		                                   event->Cast<BasePipelineEvent>().pipeline);
 		InterruptState interrupt_state(shared_from_this());
+		idx_t polls = 0;
 		while (partitioned_copy.flushing.load(std::memory_order_relaxed) || partitioned_copy.HasDelayedPartitions()) {
 			event->GetClientContext().FastInterruptCheck();
 			if (partitioned_copy.flushing.load(std::memory_order_relaxed)) {
 				partitioned_copy.Flush(execution_context, interrupt_state);
-			} else {
-				if (!partitioned_copy.DrainDelayedPartitions(execution_context, interrupt_state)) {
-					TaskScheduler::YieldThread();
+			} else if (!partitioned_copy.DrainDelayedPartitions(execution_context, interrupt_state)) {
+				// Only a flush buffers rows into a delayed partition, and none starts before this event has finished:
+				// every partition that is left is being written by another task, which looks for the next itself
+				if (++polls == MAX_POLLS) {
+					// This task no longer watches the deadline while the other tasks write. From here on they look
+					// at it whenever they complete a partition. The check after the store covers a last partition
+					// that was completed before the flag was set
+					partitioned_copy.finalize_task_left = true;
+					event->GetClientContext().InterruptCheck();
+					break;
 				}
+				TaskScheduler::YieldThread();
 			}
 		}
 		event->FinishTask();
@@ -3968,6 +3979,10 @@ public:
 	}
 
 private:
+	//! How often a task looks for a delayed partition to take before it leaves. FastInterruptCheck reads the clock
+	//! once in that many calls: a task that leaves has looked at the deadline, a task that waits for less need not
+	static constexpr idx_t MAX_POLLS = 256;
+
 	PartitionedCopy &partitioned_copy;
 };
 
@@ -4002,6 +4017,11 @@ public:
 	}
 
 	void FinishEvent() override {
+		if (partitioned_copy.HasDelayedPartitions()) {
+			// A task leaves the delayed partitions that other tasks write to them. That loses rows if one of them
+			// can be taken later
+			throw InternalException("Partitioned COPY finalize event ended with delayed partitions left");
+		}
 		bool done;
 		{
 			annotated_lock_guard<annotated_mutex> global_guard(partitioned_copy.lock);
@@ -4370,6 +4390,11 @@ void PartitionedCopy::FlushPartitionCollection(ExecutionContext &execution_conte
 
 		auto next = delayed_guard.Complete();
 		if (!next) {
+			if (finalize_task_left) {
+				// A finalize task that left no longer polls the deadline: the tasks that write look at it here, the
+				// last of them before it finalizes the file of the last delayed partition
+				context.InterruptCheck();
+			}
 			TryFinalizePartitionWrite(flush.values);
 			return;
 		}
