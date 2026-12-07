@@ -24,6 +24,7 @@ add_library_unity(
   test_deflate.cpp
   test_gzip_file_system.cpp
   test_geometry_extent.cpp
+  test_hive_partitioning_root.cpp
   test_hashed_sort.cpp
   test_caching_file_system_wrapper.cpp
   test_external_file_cache.cpp
