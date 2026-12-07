@@ -110,7 +110,14 @@ void TableFunctionFileReader::BindFunction(ClientContext &context, const TableFu
 	names.clear();
 	types.clear();
 	bind_data = function.bind(context, bind_input, types, names);
-	name_index.Build(names);
+	// a scan asks the files it bound for its schema for statistics, not the files it opens to read them - a reader
+	// without an index walks its names when it is asked
+	name_index = nullptr;
+	if (schema_only && function.statistics) {
+		auto index = make_shared_ptr<ColumnNameIndex>();
+		index->Build(names);
+		name_index = std::move(index);
+	}
 	// a function can describe what it bound in more detail than its names and types - e.g. with the field ids of its
 	// columns, and options that describe the file, which are exposed as the metadata of the reader of the file
 	optional<BindInfo> bind_info;
@@ -165,10 +172,11 @@ unique_ptr<BaseStatistics> TableFunctionUnionData::GetStatistics(ClientContext &
 	if (!statistics || !bind_data) {
 		return nullptr;
 	}
-	auto col_idx = FindColumn(name);
+	auto col_idx = name_index ? name_index->Find(name) : FindColumn(name);
 	if (!col_idx.IsValid()) {
 		return nullptr;
 	}
+	D_ASSERT(names[col_idx.GetIndex()] == name);
 	return statistics(context, bind_data.get(), col_idx.GetIndex());
 }
 
@@ -177,6 +185,7 @@ shared_ptr<BaseUnionData> TableFunctionFileReader::GetUnionData(idx_t file_idx) 
 	result->names = IdentifiersToStrings(names);
 	result->types = types;
 	result->column_name_index.Build(result->names);
+	result->name_index = name_index;
 	result->cardinality = cardinality;
 	result->bind_data = bind_data;
 	result->statistics = function.statistics;
@@ -191,7 +200,17 @@ unique_ptr<BaseStatistics> TableFunctionFileReader::GetStatistics(ClientContext 
 	if (!function.statistics || !bind_data) {
 		return nullptr;
 	}
-	auto col_idx = name_index.Find(name);
+	optional_idx col_idx;
+	if (name_index) {
+		col_idx = name_index->Find(name);
+	} else {
+		for (idx_t i = 0; i < names.size(); i++) {
+			if (names[i] == name) {
+				col_idx = i;
+				break;
+			}
+		}
+	}
 	if (!col_idx.IsValid()) {
 		return nullptr;
 	}
