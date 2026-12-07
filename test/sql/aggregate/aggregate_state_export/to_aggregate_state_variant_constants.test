@@ -184,8 +184,8 @@ SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', '
 3	[23, 8]
 4	[24, 9]
 
-# a string and a list of VARIANTs of two types are no fractions a state type holds. Written by hand, they are cast to
-# the fractions
+# a string and a list of VARIANTs of two types are no fractions a state type holds. Written by hand in the fourth
+# argument, they are cast to the fractions
 query II
 SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, '0.5000000000000001'::VARIANT])) FROM states ORDER BY g;
 ----
@@ -203,6 +203,60 @@ SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE[]'
 2	[17, 7]
 3	[18, 8]
 4	[19, 9]
+
+# A signature does not hold them. The elements of a list that are not of one type decode into VARIANTs, and a VARIANT
+# casts to every type without an explicit cast: such a list is no constant with a type, and it is refused before the
+# aggregate is looked up
+statement error
+SELECT to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE[]', 'value': [0.5000000000000001::VARIANT, 0.25::VARIANT]::VARIANT}]) FROM list_states;
+----
+Binder Error: to_aggregate_state: the constant of signature argument 2 holds a list whose elements are not of one type
+
+statement error
+SELECT to_aggregate_state(NULL, 'quantile_cont', [{'type': 'BIGINT', 'value': NULL::VARIANT}, {'type': 'DOUBLE[]', 'value': [0.5::VARIANT, 1::VARIANT]::VARIANT}]);
+----
+Binder Error: to_aggregate_state: the constant of signature argument 2 holds a list whose elements are not of one type
+
+statement error
+SELECT to_aggregate_state(NULL, 'approx_quantile', [{'type': 'BIGINT', 'value': NULL::VARIANT}, {'type': 'FLOAT[]', 'value': [0.5::VARIANT, '0.25'::VARIANT]::VARIANT}]);
+----
+Binder Error: to_aggregate_state: the constant of signature argument 2 holds a list whose elements are not of one type
+
+statement error
+SELECT to_aggregate_state(NULL, 'no_such_aggregate', [{'type': 'DOUBLE[][]', 'value': [[0.5::VARIANT, 1::VARIANT]]::VARIANT}]);
+----
+Binder Error: to_aggregate_state: the constant of signature argument 1 holds a list whose elements are not of one type
+
+statement error
+SELECT to_aggregate_state(NULL, 'no_such_aggregate', [{'type': 'DOUBLE', 'value': NULL::VARIANT}, {'type': 'DOUBLE', 'value': {'a': [0.5::VARIANT, 1::VARIANT]}::VARIANT}]);
+----
+Binder Error: to_aggregate_state: the constant of signature argument 2 holds a list whose elements are not of one type
+
+# a NULL beside a value is another type too
+statement error
+SELECT to_aggregate_state(NULL, 'quantile_cont', [{'type': 'BIGINT', 'value': NULL::VARIANT}, {'type': 'DOUBLE[]', 'value': [0.5, NULL]::VARIANT}]);
+----
+Binder Error: to_aggregate_state: the constant of signature argument 2 holds a list whose elements are not of one type
+
+# a list of NULLs alone has a type, and is the error of the quantile
+statement error
+SELECT to_aggregate_state(NULL, 'quantile_cont', [{'type': 'BIGINT', 'value': NULL::VARIANT}, {'type': 'DOUBLE[]', 'value': [NULL]::VARIANT}]);
+----
+Binder Error: QUANTILE parameter cannot be NULL
+
+# in a call a list of VARIANTs binds to the list of quantiles, and is the error of the bind callback
+statement error
+SELECT quantile_cont(i, [0.5::VARIANT, 1::VARIANT]) FROM numbers;
+----
+Not implemented Error: Unimplemented type "VARIANT" for GetValue()
+
+# an empty list holds no element without a type. A state type holds it, and so does a signature
+query II
+SELECT finalize(to_aggregate_state(quantile_cont(i, []) EXPORT_STATE, 'quantile_cont', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE[]', 'value': []::VARIANT}])),
+       finalize(to_aggregate_state(approx_quantile(i, []) EXPORT_STATE, 'approx_quantile', [{'type': 'BIGINT', 'value': NULL}, {'type': 'FLOAT[]', 'value': []::VARIANT}]))
+FROM numbers;
+----
+[]	[]
 
 # a signature of pairs is the parameters of a state type, and is accepted only as such. The aggregate is first bound
 # with the constant cast to the type of its argument, as the fourth argument binds it. A constant for an argument that

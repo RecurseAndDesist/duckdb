@@ -698,6 +698,30 @@ LogicalType ParseSignatureType(ClientContext &context, const Value &arg, const D
 	throw BinderException("to_aggregate_state: the signature must be a list of types");
 }
 
+// whether the decoded constant of a signature holds a value that the decode has no type for: the elements of a list
+// that are not of one type stay VARIANTs (see ValueConverter::VisitArray). The elements of an empty list have the type
+// VARIANT as well, and it holds no such value
+bool HoldsUntypedValue(const Value &value) {
+	if (value.IsNull()) {
+		return false;
+	}
+	switch (value.type().id()) {
+	case LogicalTypeId::VARIANT:
+		return true;
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::MAP: {
+		auto &children = ListValue::GetChildren(value);
+		return std::any_of(children.begin(), children.end(), HoldsUntypedValue);
+	}
+	case LogicalTypeId::STRUCT: {
+		auto &children = StructValue::GetChildren(value);
+		return std::any_of(children.begin(), children.end(), HoldsUntypedValue);
+	}
+	default:
+		return false;
+	}
+}
+
 // parses the signature of to_aggregate_state: a list with one entry per argument, in order. It is a list of types (see
 // ParseSignatureType), or a list of (type, value) pairs as a state type holds its parameters (see
 // EncodeStateParameters): the value is the constant the state type holds for the argument, as a VARIANT, or NULL. That
@@ -748,6 +772,14 @@ void ParseSignature(ClientContext &context, const Value &signature, const Decima
 		if (!is_value) {
 			throw BinderException("to_aggregate_state: the constant of signature argument %llu is an object whose "
 			                      "keys are not unique",
+			                      arg_idx + 1);
+		}
+		// and a constant has a type: a list whose elements are of several types, or of one type and NULL, decodes
+		// into a list of VARIANTs. A VARIANT casts to every type without an explicit cast, so such a list would be
+		// handed to the bind callback of every aggregate that takes a list
+		if (HoldsUntypedValue(constant)) {
+			throw BinderException("to_aggregate_state: the constant of signature argument %llu holds a list whose "
+			                      "elements are not of one type",
 			                      arg_idx + 1);
 		}
 		recorded_parameters.emplace(arg_idx, std::move(constant));
