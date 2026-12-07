@@ -37,6 +37,7 @@ blacklist = [
     "MatchRecognizeScope",
     "RemoveDirectoryMode",
     "CopyOutputOwnership",
+    "FileNameOrigin",
     "CopyOutputPublicationState",
     "PendingTaskCountMode",
     "PartitionKeyTrackerState",
