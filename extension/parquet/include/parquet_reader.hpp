@@ -446,6 +446,8 @@ public:
 	uint32_t ReadDataEncrypted(duckdb_apache::thrift::protocol::TProtocol &iprot, const data_ptr_t buffer,
 	                           const uint32_t buffer_size, CryptoMetaData &aad_crypto_metadata) const;
 
+	//! The statistics of the column at the given position in "columns", read from the metadata of the file
+	unique_ptr<BaseStatistics> ReadStatistics(idx_t file_col_idx);
 	unique_ptr<BaseStatistics> ReadStatistics(const Identifier &name);
 
 	CachingFileHandle &GetHandle() {
