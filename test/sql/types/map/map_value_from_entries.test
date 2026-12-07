@@ -1,0 +1,86 @@
+# name: test/sql/types/map/map_value_from_entries.test
+# description: MAP values built from their entries: the VARIANT to MAP cast, test_all_types and test_vector_types
+# group: [map]
+
+# the VARIANT to MAP cast builds the MAP value from entries whose keys nothing has checked
+query II
+SELECT m, typeof(m) FROM (SELECT CAST([{'key': 1, 'value': 'a'}, {'key': 2, 'value': NULL}]::VARIANT AS MAP(INTEGER, VARCHAR)) AS m)
+----
+{1=a, 2=NULL}	MAP(INTEGER, VARCHAR)
+
+query II
+SELECT m, typeof(m) FROM (SELECT CAST(MAP {'k': MAP {'a': 1, 'b': 2}, 'l': MAP {}}::VARIANT AS MAP(VARCHAR, MAP(VARCHAR, INT))) AS m)
+----
+{k={a=1, b=2}, l={}}	MAP(VARCHAR, MAP(VARCHAR, INTEGER))
+
+query II
+SELECT m, typeof(m) FROM (SELECT CAST(MAP {[1, 2]: {'a': 1}}::VARIANT AS MAP(INTEGER[], STRUCT(a INTEGER))) AS m)
+----
+{[1, 2]={'a': 1}}	MAP(INTEGER[], STRUCT(a INTEGER))
+
+query II
+SELECT m, typeof(m) FROM (SELECT CAST([]::VARIANT AS MAP(INTEGER, VARCHAR)) AS m)
+----
+{}	MAP(INTEGER, VARCHAR)
+
+# the first key that is NULL or a duplicate decides the error
+statement error
+SELECT CAST([{'key': 'a', 'value': 1}, {'key': 'a', 'value': 3}, {'key': NULL, 'value': 2}]::VARIANT AS MAP(VARCHAR, INT))
+----
+Map keys must be unique
+
+statement error
+SELECT CAST([{'key': 'a', 'value': 1}, {'key': NULL, 'value': 2}, {'key': 'a', 'value': 3}]::VARIANT AS MAP(VARCHAR, INT))
+----
+Map keys can not be NULL
+
+# a duplicate key in a nested MAP
+statement error
+SELECT CAST([{'key': 'k', 'value': [{'key': 'a', 'value': 1}, {'key': 'a', 'value': 2}]}]::VARIANT AS MAP(VARCHAR, MAP(VARCHAR, INT)))
+----
+Map keys must be unique
+
+# the first row of a vector that is not a MAP decides the error of the cast
+statement error
+SELECT CAST(x AS MAP(VARCHAR, INT)) FROM (VALUES ([{'key': 'a', 'value': 1}, {'key': 'a', 'value': 2}]::VARIANT), ([NULL]::VARIANT)) t(x)
+----
+Map keys must be unique
+
+statement error
+SELECT CAST(x AS MAP(VARCHAR, INT)) FROM (VALUES ([NULL]::VARIANT), ([{'key': 'a', 'value': 1}, {'key': 'a', 'value': 2}]::VARIANT)) t(x)
+----
+Map keys can not be NULL
+
+query I
+SELECT TRY_CAST(x AS MAP(VARCHAR, INT)) FROM (VALUES ([{'key': 'a', 'value': 1}, {'key': 'a', 'value': 2}]::VARIANT), ([NULL]::VARIANT), (MAP {'b': 2}::VARIANT)) t(x)
+----
+NULL
+NULL
+{b=2}
+
+# test_all_types and test_vector_types build their MAP values from entries
+query IIII
+SELECT map, typeof(map), cardinality(map), map['key2'] FROM test_all_types()
+----
+{}	MAP(VARCHAR, VARCHAR)	0	NULL
+{key1=🦆🦆🦆🦆🦆🦆, key2=goose}	MAP(VARCHAR, VARCHAR)	2	goose
+NULL	MAP(VARCHAR, VARCHAR)	NULL	NULL
+
+query II
+SELECT test_vector, count(*) FROM test_vector_types(NULL::MAP(VARCHAR, INTEGER)) GROUP BY ALL ORDER BY ALL
+----
+{goo\0se=2147483647}	2
+{🦆🦆🦆🦆🦆🦆=-2147483648}	4
+NULL	2
+
+query II
+SELECT test_vector, count(*) FROM test_vector_types(NULL::MAP(INTEGER, MAP(VARCHAR, INTEGER[]))) GROUP BY ALL ORDER BY ALL
+----
+{-2147483648={🦆🦆🦆🦆🦆🦆=[-2147483648, 2147483647]}}	4
+{2147483647=NULL}	2
+NULL	2
+
+query I
+SELECT DISTINCT typeof(test_vector) FROM test_vector_types(NULL::MAP(INTEGER, MAP(VARCHAR, INTEGER[])))
+----
+MAP(INTEGER, MAP(VARCHAR, INTEGER[]))
