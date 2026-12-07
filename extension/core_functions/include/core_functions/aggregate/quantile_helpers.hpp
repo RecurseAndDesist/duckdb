@@ -47,7 +47,8 @@ struct QuantileValue {
 	//! overflow check. Up to this scale no row count reaches the overflow, which takes 10^(38 - scale) rows.
 	static constexpr uint8_t MAX_INFALLIBLE_SCALE = 18;
 
-	//! Whether both fractions give the same result, or raise the same error, for every input
+	//! True only if both fractions give the same result, or raise the same error, for every input. The rule is
+	//! sufficient, not exact: two fractions that compare unequal can still agree (0.0 and 0.0::DOUBLE do)
 	inline bool Equals(const QuantileValue &other, const bool continuous) const {
 		if (!continuous) {
 			//	A discrete quantile selects its element with integer arithmetic for a DECIMAL fraction and with
@@ -90,7 +91,8 @@ struct QuantileBindData : public FunctionData {
 	vector<QuantileValue> quantiles;
 	vector<idx_t> order;
 	bool desc;
-	//! Whether the fractions are those of a continuous quantile, which decides when two of them are equal
+	//! Set by quantile_cont, whose fractions compare by value alone. Every other function leaves it unset and
+	//! compares as a discrete quantile: median and mad interpolate as well, but bind one fixed fraction
 	bool continuous = false;
 };
 
