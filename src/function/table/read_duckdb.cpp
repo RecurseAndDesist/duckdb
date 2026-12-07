@@ -241,7 +241,6 @@ DuckDBReader::DuckDBReader(ClientContext &context_p, OpenFileInfo file_p, const 
 		// create the child column definitions as well, so that STRUCT children are mapped by name
 		columns.push_back(MultiFileColumnDefinition::CreateFromNameAndType(col.Name(), col.Type()));
 	}
-	column_name_index.Build(columns);
 	column_count = columns.size();
 	schema_name = table.ParentSchema().name;
 	table_name = table.name;
