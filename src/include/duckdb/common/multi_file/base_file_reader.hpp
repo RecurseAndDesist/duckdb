@@ -9,7 +9,6 @@
 #pragma once
 
 #include "duckdb/common/common.hpp"
-#include "duckdb/common/identifier.hpp"
 #include "duckdb/common/insertion_order_preserving_map.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/column_index.hpp"
@@ -39,21 +38,6 @@ public:
 	unique_ptr<Expression> expression;
 	//! The column index(es) referenced by the expression
 	vector<ColumnIndex> column_indexes;
-};
-
-//! The position of every column of a file by name. The optimizer asks for the statistics of each column of a scan
-//! separately and has to find that column in every file, so the names are indexed rather than scanned per request.
-//! Names compare case-insensitively, as identifiers do, and of two columns with the same name the first wins
-class ColumnNameIndex {
-public:
-	//! Index the given names - called again whenever the names change
-	DUCKDB_API void Build(const vector<Identifier> &names);
-	DUCKDB_API void Build(const vector<string> &names);
-	//! The position of the column with the given name, or an invalid index when there is none
-	DUCKDB_API optional_idx Find(const Identifier &name) const;
-
-private:
-	identifier_map_t<idx_t> positions;
 };
 
 //! Parent class of single-file readers - this must be inherited from for readers implementing the MultiFileReader
@@ -178,17 +162,12 @@ public:
 
 	OpenFileInfo file;
 	shared_ptr<BaseFileReader> reader;
-	//! The names of the columns of the file - follow any change with column_name_index.Build(names)
 	vector<string> names;
 	vector<LogicalType> types;
-	//! The position of each column by name - built by GetUnionData once the names are filled
-	ColumnNameIndex column_name_index;
 
 	const string &GetFileName() {
 		return file.path;
 	}
-	//! The position of the column with the given name in "names", or an invalid index when there is none
-	DUCKDB_API optional_idx FindColumn(const Identifier &name) const;
 
 	virtual optional_idx TryGetCardinalityEstimate() const {
 		return optional_idx();

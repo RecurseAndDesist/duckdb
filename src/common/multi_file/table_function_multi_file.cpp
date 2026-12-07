@@ -52,6 +52,20 @@ public:
 //===--------------------------------------------------------------------===//
 // Reader
 //===--------------------------------------------------------------------===//
+ColumnNameIndex::ColumnNameIndex(const vector<Identifier> &names) {
+	for (idx_t i = 0; i < names.size(); i++) {
+		positions.emplace(names[i], i);
+	}
+}
+
+optional_idx ColumnNameIndex::Find(const Identifier &name) const {
+	auto entry = positions.find(name);
+	if (entry == positions.end()) {
+		return optional_idx();
+	}
+	return entry->second;
+}
+
 TableFunctionFileReader::TableFunctionFileReader(TableFunction function_p, OpenFileInfo file_p,
                                                  named_argument_map_t named_parameters_p,
                                                  TableFunctionMultiFileSettings settings_p)
@@ -110,7 +124,9 @@ void TableFunctionFileReader::BindFunction(ClientContext &context, const TableFu
 	names.clear();
 	types.clear();
 	bind_data = function.bind(context, bind_input, types, names);
-	name_index.Build(names);
+	// statistics are only asked of a file that is bound for the schema of the scan - a file that is bound to be
+	// scanned, which is every file a scan opens, does not pay for an index of its names
+	name_index = schema_only && function.statistics ? make_shared_ptr<ColumnNameIndex>(names) : nullptr;
 	// a function can describe what it bound in more detail than its names and types - e.g. with the field ids of its
 	// columns, and options that describe the file, which are exposed as the metadata of the reader of the file
 	optional<BindInfo> bind_info;
@@ -161,13 +177,14 @@ void TableFunctionFileReader::BindFunction(ClientContext &context, const TableFu
 }
 
 unique_ptr<BaseStatistics> TableFunctionUnionData::GetStatistics(ClientContext &context, const Identifier &name) {
-	if (!statistics || !bind_data) {
+	if (!statistics || !bind_data || !name_index) {
 		return nullptr;
 	}
-	auto col_idx = FindColumn(name);
+	auto col_idx = name_index->Find(name);
 	if (!col_idx.IsValid()) {
 		return nullptr;
 	}
+	D_ASSERT(names[col_idx.GetIndex()] == name);
 	return statistics(context, bind_data.get(), col_idx.GetIndex());
 }
 
@@ -175,7 +192,7 @@ shared_ptr<BaseUnionData> TableFunctionFileReader::GetUnionData(idx_t file_idx) 
 	auto result = make_shared_ptr<TableFunctionUnionData>(file);
 	result->names = IdentifiersToStrings(names);
 	result->types = types;
-	result->column_name_index.Build(result->names);
+	result->name_index = name_index;
 	result->cardinality = cardinality;
 	result->bind_data = bind_data;
 	result->statistics = function.statistics;
@@ -187,10 +204,10 @@ shared_ptr<BaseUnionData> TableFunctionFileReader::GetUnionData(idx_t file_idx) 
 }
 
 unique_ptr<BaseStatistics> TableFunctionFileReader::GetStatistics(ClientContext &context, const Identifier &name) {
-	if (!function.statistics || !bind_data) {
+	if (!function.statistics || !bind_data || !name_index) {
 		return nullptr;
 	}
-	auto col_idx = name_index.Find(name);
+	auto col_idx = name_index->Find(name);
 	if (!col_idx.IsValid()) {
 		return nullptr;
 	}

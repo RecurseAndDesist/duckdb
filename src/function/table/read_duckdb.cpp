@@ -489,7 +489,6 @@ shared_ptr<BaseUnionData> DuckDBReader::GetUnionData(idx_t file_idx) {
 		result->names.push_back(column.name.GetIdentifierName());
 		result->types.push_back(column.type);
 	}
-	result->column_name_index.Build(result->names);
 	result->reader = shared_from_this();
 	return std::move(result);
 }

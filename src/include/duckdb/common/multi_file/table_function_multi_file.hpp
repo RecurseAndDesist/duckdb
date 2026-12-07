@@ -222,6 +222,20 @@ struct TableFunctionMultiFileInfo : public TableFunctionInfo {
 	TableFunctionMultiFileSettings settings;
 };
 
+//! The position of every column a wrapped function bound for a file by name. The optimizer asks for the statistics of
+//! each column of a scan separately and has to find that column in every file it asks, so the names are indexed
+//! rather than walked per request. Names compare case-insensitively, as identifiers do, and of two columns with the
+//! same name the first wins
+class ColumnNameIndex {
+public:
+	DUCKDB_API explicit ColumnNameIndex(const vector<Identifier> &names);
+	//! The position of the column with the given name, or an invalid index when there is none
+	DUCKDB_API optional_idx Find(const Identifier &name) const;
+
+private:
+	identifier_map_t<idx_t> positions;
+};
+
 //! Union data of a wrapped single-file table function
 class TableFunctionUnionData : public BaseUnionData {
 public:
@@ -229,6 +243,8 @@ public:
 	}
 
 	optional_idx cardinality;
+	//! The position of each of the names - the index of the reader this union data was taken from
+	shared_ptr<const ColumnNameIndex> name_index;
 	//! The bind data of the wrapped function for this file. It is used to combine the schemas of several files, and
 	//! kept afterwards so that the bind that reads the file can reuse what this one read from it
 	shared_ptr<FunctionData> bind_data;
@@ -292,12 +308,13 @@ public:
 	TableFunction function;
 	//! The bind data of the wrapped function for this file
 	shared_ptr<FunctionData> bind_data;
-	//! The names/types the wrapped function bound to for this file - follow any change to the names with
-	//! name_index.Build(names)
+	//! The names/types the wrapped function bound to for this file
 	vector<Identifier> names;
 	vector<LogicalType> types;
-	//! The position of each of the names, for the statistics of a column - built with them in BindFunction
-	ColumnNameIndex name_index;
+	//! The position of each of the names, for the statistics of a column. Statistics are asked of the readers that
+	//! were bound for the schema of the scan and of their union data, never of a reader that is opened to scan its
+	//! file, so BindFunction builds this for a schema_only bind alone
+	shared_ptr<const ColumnNameIndex> name_index;
 	//! The cardinality estimate of the wrapped function for this file (if it has one)
 	optional_idx cardinality;
 	//! The virtual columns that are read, as a map of the index they are projected in to their virtual column id

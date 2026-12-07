@@ -753,12 +753,20 @@ unique_ptr<BaseStatistics> ParquetReader::ReadStatistics(ClientContext &context,
 	if (!CanUseParquetMetadataStatistics(context, union_data.metadata, union_data.options)) {
 		return nullptr;
 	}
-	auto file_col_idx = union_data.FindColumn(name);
-	if (!file_col_idx.IsValid()) {
+	const auto &col_names = union_data.names;
+
+	idx_t file_col_idx;
+	for (file_col_idx = 0; file_col_idx < col_names.size(); file_col_idx++) {
+		if (col_names[file_col_idx] == name) {
+			break;
+		}
+	}
+	if (file_col_idx == col_names.size()) {
 		return nullptr;
 	}
+
 	return ReadStatisticsInternal(*union_data.metadata->metadata, *union_data.root_schema, union_data.options,
-	                              file_col_idx.GetIndex());
+	                              file_col_idx);
 }
 
 static bool IsFullyShredded(const BaseStatistics &variant_stats, const ColumnIndex &column_index) {
