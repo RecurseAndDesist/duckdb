@@ -259,26 +259,21 @@ bool HivePartitioning::IsNull(const string &input) {
 	return StringUtil::CIEquals(input, "NULL") || input == DEFAULT_PARTITION_NAME;
 }
 
-//! Either separator ends a path component, on every platform
-static bool IsPartitionSeparator(char c) {
-	return c == '/' || c == '\\';
-}
-
 // matches hive partitions in file name. For example:
 // 	- s3://bucket/var1=value1/bla/bla/var2=value2
 //  - http(s)://domain(:port)/lala/kasdl/var1=value1/?not-a-var=not-a-value
 //  - folder/folder/folder/../var1=value1/etc/.//var2=value2
-static std::map<string, string> ParsePartitions(const string &filename, idx_t start) {
-	idx_t partition_start = start;
+std::map<string, string> HivePartitioning::Parse(const string &filename) {
+	idx_t partition_start = 0;
 	idx_t equality_sign = 0;
 	bool candidate_partition = true;
 	std::map<string, string> result;
-	for (idx_t c = start; c < filename.size(); c++) {
+	for (idx_t c = 0; c < filename.size(); c++) {
 		if (filename[c] == '?' || filename[c] == '\n') {
 			// get parameter or newline - not a partition
 			candidate_partition = false;
 		}
-		if (IsPartitionSeparator(filename[c])) {
+		if (filename[c] == '\\' || filename[c] == '/') {
 			// separator
 			if (candidate_partition && equality_sign > partition_start) {
 				// we found a partition with an equality sign
@@ -299,14 +294,12 @@ static std::map<string, string> ParsePartitions(const string &filename, idx_t st
 	return result;
 }
 
-std::map<string, string> HivePartitioning::Parse(const string &filename) {
-	return ParsePartitions(filename, 0);
+//! Either separator ends a path component, on every platform
+static bool IsPartitionSeparator(char c) {
+	return c == '/' || c == '\\';
 }
 
-std::map<string, string> HivePartitioning::Parse(const string &filename, const string &root) {
-	if (root.empty()) {
-		return ParsePartitions(filename, 0);
-	}
+std::map<string, string> HivePartitioning::ParseBelowRoot(const string &filename, const string &root) {
 	bool below_root = filename.size() >= root.size();
 	for (idx_t c = 0; below_root && c < root.size(); c++) {
 		// either separator matches the other
@@ -319,7 +312,8 @@ std::map<string, string> HivePartitioning::Parse(const string &filename, const s
 	if (!below_root) {
 		throw InvalidInputException("File \"%s\" is not below the hive_partitioning_root \"%s\"", filename, root);
 	}
-	return ParsePartitions(filename, root.size());
+	// the scan of a whole path, over the part below the root
+	return Parse(filename.substr(root.size()));
 }
 
 Value HivePartitioning::GetValue(ClientContext &context, const string &key, const string &str_val,

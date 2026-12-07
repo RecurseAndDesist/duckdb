@@ -39,7 +39,13 @@ public:
 	//! Parse only the part of the filename below the root directory, so that a "key=value" component of the root is
 	//! not a partition. The root is compared as text and has to end at a path separator of the filename. An empty
 	//! root parses the whole filename. Throws if the filename does not start with the root
-	DUCKDB_API static std::map<string, string> Parse(const string &filename, const string &root);
+	static std::map<string, string> Parse(const string &filename, const string &root) {
+		// tested here, at the caller: a scan without a root calls the same function as before
+		if (root.empty()) {
+			return Parse(filename);
+		}
+		return ParseBelowRoot(filename, root);
+	}
 	//! Prunes a list of filenames based on a set of filters, can be used by TableFunctions in the
 	//! pushdown_complex_filter function to skip files with filename-based filters. Also removes the filters that always
 	//! evaluate to true.
@@ -58,6 +64,10 @@ public:
 	DUCKDB_API static string Unescape(const string &input);
 	//! Whether the value is a null marker when detecting Hive partition types
 	DUCKDB_API static bool IsNull(const string &input);
+
+private:
+	//! Parse(filename, root) with a root
+	DUCKDB_API static std::map<string, string> ParseBelowRoot(const string &filename, const string &root);
 };
 
 struct HivePartitionKey {
