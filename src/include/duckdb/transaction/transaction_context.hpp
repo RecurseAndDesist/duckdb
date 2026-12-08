@@ -41,6 +41,8 @@ public:
 	bool HasActiveTransaction() const {
 		return current_transaction.get();
 	}
+	//! The current transaction, or null outside of a transaction. Safe to call from other threads.
+	shared_ptr<MetaTransaction> GetCurrentTransaction();
 
 	void BeginTransaction();
 	void Commit();
@@ -104,7 +106,6 @@ private:
 
 	void SetCurrentTransaction(shared_ptr<MetaTransaction> transaction);
 	shared_ptr<MetaTransaction> TakeCurrentTransaction();
-	shared_ptr<MetaTransaction> GetCurrentTransaction();
 	void RollbackTransaction(const shared_ptr<MetaTransaction> &transaction, optional_ptr<ErrorData> error);
 	//! Joins `transaction` and continues in it, discarding the current transaction (if any)
 	void EnterTransaction(shared_ptr<MetaTransaction> transaction, bool inherit, const string &not_active_error,
