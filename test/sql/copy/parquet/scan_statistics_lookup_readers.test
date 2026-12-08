@@ -1,0 +1,508 @@
+# name: test/sql/copy/parquet/scan_statistics_lookup_readers.test
+# description: Column statistics come from the files a scan was bound over, each column found at its own position in each file, and the files a scan opens later read the same
+# group: [parquet]
+
+require parquet
+
+# the same columns at different positions, every column with a range of its own
+statement ok
+COPY (SELECT i::BIGINT AS a, (i + 100)::BIGINT AS b, (i + 1000)::BIGINT AS c FROM range(10) r(i)) TO '{TEST_DIR}/stats_readers_0.parquet'
+
+statement ok
+COPY (SELECT (i + 2000)::BIGINT AS c, (i + 200)::BIGINT AS b, (i + 20)::BIGINT AS a FROM range(10) r(i)) TO '{TEST_DIR}/stats_readers_1.parquet'
+
+# a single file: the bounds of every column are its own, not those of a neighbour. A filter the statistics prove
+# true is dropped and leaves the scan without one, a filter they prove false leaves no scan
+query II
+EXPLAIN SELECT * FROM read_parquet('{TEST_DIR}/stats_readers_0.parquet') WHERE a >= 0 AND b >= 100 AND c >= 1000
+----
+physical_plan	<REGEX>:.*READ_PARQUET[^:]*Projections:[^:]*~[0-9]+ row.*
+
+foreach predicate a>9 b>109 c>1009 a<0 b<100 c<1000
+
+query II
+EXPLAIN SELECT * FROM read_parquet('{TEST_DIR}/stats_readers_0.parquet') WHERE {predicate}
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+endloop
+
+foreach predicate a>8 b>108 c>1008 a>=1 b>=101 c>=1001
+
+query II
+EXPLAIN SELECT * FROM read_parquet('{TEST_DIR}/stats_readers_0.parquet') WHERE {predicate}
+----
+physical_plan	<REGEX>:.*READ_PARQUET.*Filters.*
+
+endloop
+
+query II
+EXPLAIN SELECT c, a FROM read_parquet('{TEST_DIR}/stats_readers_1.parquet') WHERE a >= 20 AND c >= 2000
+----
+physical_plan	<REGEX>:.*READ_PARQUET[^:]*Projections:[^:]*~[0-9]+ row.*
+
+query II
+EXPLAIN SELECT c, a FROM read_parquet('{TEST_DIR}/stats_readers_1.parquet') WHERE a > 29
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+query II
+EXPLAIN SELECT c, a FROM read_parquet('{TEST_DIR}/stats_readers_1.parquet') WHERE a > 28
+----
+physical_plan	<REGEX>:.*READ_PARQUET.*Filters.*
+
+# the single-file function is asked by position
+query II
+EXPLAIN SELECT c, a FROM read_single_parquet_file('{TEST_DIR}/stats_readers_0.parquet') WHERE a >= 0 AND c >= 1000
+----
+physical_plan	<REGEX>:.*READ_SINGLE_PARQUET_FILE[^:]*Projections:[^:]*~[0-9]+ row.*
+
+foreach predicate a>29 b>209 c>2009 a<20 b<200 c<2000
+
+query II
+EXPLAIN SELECT * FROM read_single_parquet_file('{TEST_DIR}/stats_readers_1.parquet') WHERE {predicate}
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+endloop
+
+foreach predicate a>28 b>208 c>2008 a>=21 b>=201 c>=2001
+
+query II
+EXPLAIN SELECT * FROM read_single_parquet_file('{TEST_DIR}/stats_readers_1.parquet') WHERE {predicate}
+----
+physical_plan	<REGEX>:.*READ_SINGLE_PARQUET_FILE.*Filters.*
+
+endloop
+
+query II
+SELECT c, a FROM read_single_parquet_file('{TEST_DIR}/stats_readers_1.parquet') WHERE a > 27 ORDER BY a
+----
+2008	28
+2009	29
+
+# several files of which only the first is bound: its statistics do not speak for the scan. With them a > 9 would be
+# an empty result. The second file is read by a reader the scan opens
+query II
+EXPLAIN SELECT * FROM read_parquet(['{TEST_DIR}/stats_readers_0.parquet', '{TEST_DIR}/stats_readers_1.parquet']) WHERE a > 9
+----
+physical_plan	<REGEX>:.*READ_PARQUET.*Filters.*
+
+query IIIIIII
+SELECT count(*), min(a), max(a), min(b), max(b), min(c), max(c) FROM read_parquet(['{TEST_DIR}/stats_readers_0.parquet', '{TEST_DIR}/stats_readers_1.parquet']) WHERE a > 9
+----
+10	20	29	200	209	2000	2009
+
+# every file bound for its statistics: a and c are at another position in the second file
+query II
+EXPLAIN SELECT * FROM read_parquet(['{TEST_DIR}/stats_readers_0.parquet', '{TEST_DIR}/stats_readers_1.parquet'], maximum_files_for_stats=2) WHERE a >= 0 AND b >= 100 AND c >= 1000
+----
+physical_plan	<REGEX>:.*READ_PARQUET[^:]*Projections:[^:]*~[0-9]+ row.*
+
+foreach predicate a>29 b>209 c>2009 a<0 b<100 c<1000
+
+query II
+EXPLAIN SELECT * FROM read_parquet(['{TEST_DIR}/stats_readers_1.parquet', '{TEST_DIR}/stats_readers_0.parquet'], maximum_files_for_stats=2) WHERE {predicate}
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+endloop
+
+foreach predicate a>28 b>208 c>2008 a>=1 b>=101 c>=1001
+
+query II
+EXPLAIN SELECT * FROM read_parquet(['{TEST_DIR}/stats_readers_0.parquet', '{TEST_DIR}/stats_readers_1.parquet'], maximum_files_for_stats=2) WHERE {predicate}
+----
+physical_plan	<REGEX>:.*READ_PARQUET.*Filters.*
+
+endloop
+
+query III
+SELECT a, b, c FROM read_parquet(['{TEST_DIR}/stats_readers_0.parquet', '{TEST_DIR}/stats_readers_1.parquet'], maximum_files_for_stats=2) WHERE a > 8 AND a < 22 ORDER BY a
+----
+9	109	1009
+20	200	2000
+21	201	2001
+
+# the same for the files of a union, in either order, and for a union of one file
+query II
+EXPLAIN SELECT * FROM read_parquet(['{TEST_DIR}/stats_readers_1.parquet', '{TEST_DIR}/stats_readers_0.parquet'], union_by_name=true) WHERE a >= 0 AND b >= 100 AND c >= 1000
+----
+physical_plan	<REGEX>:.*READ_PARQUET[^:]*Projections:[^:]*~[0-9]+ row.*
+
+foreach predicate a>29 b>209 c>2009 a<0 b<100 c<1000
+
+query II
+EXPLAIN SELECT * FROM read_parquet(['{TEST_DIR}/stats_readers_0.parquet', '{TEST_DIR}/stats_readers_1.parquet'], union_by_name=true) WHERE {predicate}
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+endloop
+
+foreach predicate a>28 b>208 c>2008 a>=1 b>=101 c>=1001
+
+query II
+EXPLAIN SELECT * FROM read_parquet(['{TEST_DIR}/stats_readers_1.parquet', '{TEST_DIR}/stats_readers_0.parquet'], union_by_name=true) WHERE {predicate}
+----
+physical_plan	<REGEX>:.*READ_PARQUET.*Filters.*
+
+endloop
+
+query II
+EXPLAIN SELECT * FROM read_parquet('{TEST_DIR}/stats_readers_1.parquet', union_by_name=true) WHERE a > 29
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+query II
+EXPLAIN SELECT * FROM read_parquet('{TEST_DIR}/stats_readers_1.parquet', union_by_name=true) WHERE c >= 2000
+----
+physical_plan	<REGEX>:.*READ_PARQUET[^:]*Projections:[^:]*~[0-9]+ row.*
+
+# a virtual column is appended to the columns of the reader that scans: the statistics of the file's own columns
+# and of the row number are unaffected, and so is what the scan reads
+query II
+EXPLAIN SELECT a, file_row_number FROM read_parquet('{TEST_DIR}/stats_readers_1.parquet', file_row_number=true) WHERE a >= 20 AND c >= 2000 AND file_row_number >= 0
+----
+physical_plan	<REGEX>:.*READ_PARQUET[^:]*Projections:[^:]*~[0-9]+ row.*
+
+foreach predicate a>29 c>2009 file_row_number>9
+
+query II
+EXPLAIN SELECT a, file_row_number FROM read_parquet('{TEST_DIR}/stats_readers_1.parquet', file_row_number=true) WHERE {predicate}
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+endloop
+
+query II
+EXPLAIN SELECT a, file_row_number FROM read_parquet(['{TEST_DIR}/stats_readers_0.parquet', '{TEST_DIR}/stats_readers_1.parquet'], file_row_number=true, maximum_files_for_stats=2) WHERE a > 29
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+query II
+SELECT a, file_row_number FROM read_parquet('{TEST_DIR}/stats_readers_1.parquet', file_row_number=true) WHERE a > 27 ORDER BY a
+----
+28	8
+29	9
+
+query IIII
+SELECT a, c, file_row_number, parse_filename(filename) FROM read_parquet(['{TEST_DIR}/stats_readers_0.parquet', '{TEST_DIR}/stats_readers_1.parquet'], file_row_number=true, filename=true) WHERE a > 8 AND a < 22 ORDER BY a
+----
+9	1009	9	stats_readers_0.parquet
+20	2000	0	stats_readers_1.parquet
+21	2001	1	stats_readers_1.parquet
+
+query IIII
+SELECT a, c, file_row_number, parse_filename(filename) FROM read_parquet(['{TEST_DIR}/stats_readers_0.parquet', '{TEST_DIR}/stats_readers_1.parquet'], file_row_number=true, filename=true, union_by_name=true) WHERE a > 8 AND a < 22 ORDER BY a
+----
+9	1009	9	stats_readers_0.parquet
+20	2000	0	stats_readers_1.parquet
+21	2001	1	stats_readers_1.parquet
+
+# a multi-file scan is bound again by every execution of a prepared statement: each execution reads the same
+statement ok
+PREPARE q AS SELECT count(*), min(c) FROM read_parquet('{TEST_DIR}/stats_readers_1.parquet') WHERE a >= $1
+
+query II
+EXECUTE q(25)
+----
+5	2005
+
+query II
+EXECUTE q(30)
+----
+0	NULL
+
+query II
+EXECUTE q(25)
+----
+5	2005
+
+# columns of a file that differ only in case: the reader renames the second and third, so the names a scan binds
+# are not those in the file, and each column keeps the statistics of its own position
+query I
+SELECT name FROM parquet_schema('{DATA_DIR}/parquet-testing/bug13053.parquet') OFFSET 1
+----
+column
+COLUMN
+Column
+
+query III
+SELECT min("column"), min("COLUMN_1"), min("Column_2") FROM '{DATA_DIR}/parquet-testing/bug13053.parquet'
+----
+1	4	7
+
+query II
+EXPLAIN SELECT * FROM '{DATA_DIR}/parquet-testing/bug13053.parquet' WHERE "column" >= 1 AND "COLUMN_1" >= 4 AND "Column_2" >= 7
+----
+physical_plan	<REGEX>:.*PARQUET_SCAN[^:]*Projections:[^:]*~[0-9]+ row.*
+
+foreach predicate "column">3 "COLUMN_1">6 "Column_2">9 "column"<1 "COLUMN_1"<4 "Column_2"<7
+
+query II
+EXPLAIN SELECT * FROM '{DATA_DIR}/parquet-testing/bug13053.parquet' WHERE {predicate}
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+query II
+EXPLAIN SELECT * FROM read_single_parquet_file('{DATA_DIR}/parquet-testing/bug13053.parquet') WHERE {predicate}
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+endloop
+
+foreach predicate "column">2 "COLUMN_1">5 "Column_2">8 "column"<2 "COLUMN_1"<5 "Column_2"<8
+
+query II
+EXPLAIN SELECT * FROM '{DATA_DIR}/parquet-testing/bug13053.parquet' WHERE {predicate}
+----
+physical_plan	<REGEX>:.*PARQUET_SCAN.*Filters.*
+
+endloop
+
+# the file where the first rename collides with a column the file already has
+query I
+SELECT name FROM parquet_schema('{DATA_DIR}/parquet-testing/bug13053-2.parquet') OFFSET 1
+----
+column
+column_1
+column
+
+foreach predicate "column">3 "column_1">6 "column_1_1">9 "column"<1 "column_1"<4 "column_1_1"<7
+
+query II
+EXPLAIN SELECT * FROM '{DATA_DIR}/parquet-testing/bug13053-2.parquet' WHERE {predicate}
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+endloop
+
+foreach predicate "column">2 "column_1">5 "column_1_1">8 "column"<2 "column_1"<5 "column_1_1"<8
+
+query II
+EXPLAIN SELECT * FROM '{DATA_DIR}/parquet-testing/bug13053-2.parquet' WHERE {predicate}
+----
+physical_plan	<REGEX>:.*PARQUET_SCAN.*Filters.*
+
+endloop
+
+# both files in a union: the second column is found under either spelling in both files. The third column of each
+# file has a name of its own after the rename, so the other file lacks it and it has no statistics
+foreach predicate "column">3 "COLUMN_1">6 "column_1"<4
+
+query II
+EXPLAIN SELECT * FROM read_parquet(['{DATA_DIR}/parquet-testing/bug13053.parquet', '{DATA_DIR}/parquet-testing/bug13053-2.parquet'], union_by_name=true) WHERE {predicate}
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+endloop
+
+foreach predicate "column">2 "COLUMN_1">5 "Column_2">9 "column_1_1">9
+
+query II
+EXPLAIN SELECT * FROM read_parquet(['{DATA_DIR}/parquet-testing/bug13053.parquet', '{DATA_DIR}/parquet-testing/bug13053-2.parquet'], union_by_name=true) WHERE {predicate}
+----
+physical_plan	<REGEX>:.*READ_PARQUET.*Filters.*
+
+endloop
+
+query IIII
+SELECT * FROM read_parquet(['{DATA_DIR}/parquet-testing/bug13053.parquet', '{DATA_DIR}/parquet-testing/bug13053-2.parquet'], union_by_name=true) WHERE "COLUMN_1" > 5 ORDER BY ALL
+----
+3	6	9	NULL
+3	6	NULL	9
+
+# a function without column statistics has no index: the scan has no statistics, keeps its filter and reads the
+# files
+statement ok
+COPY (SELECT i::BIGINT AS a, (i + 100)::BIGINT AS b FROM range(10) r(i)) TO '{TEST_DIR}/stats_readers.csv'
+
+query II
+EXPLAIN SELECT count(*) FROM read_csv(['{TEST_DIR}/stats_readers.csv', '{TEST_DIR}/stats_readers.csv'], union_by_name=true) WHERE a > 100
+----
+physical_plan	<REGEX>:.*a > 100.*READ_CSV.*
+
+query II
+SELECT count(*), max(b) FROM read_csv(['{TEST_DIR}/stats_readers.csv', '{TEST_DIR}/stats_readers.csv'], union_by_name=true) WHERE a > 8
+----
+2	109
+
+# the single-file function with a virtual column: the columns of the file keep their positions
+query II
+EXPLAIN SELECT file_row_number, a FROM read_single_parquet_file('{TEST_DIR}/stats_readers_1.parquet') WHERE a > 29
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+query II
+EXPLAIN SELECT file_row_number, a FROM read_single_parquet_file('{TEST_DIR}/stats_readers_1.parquet') WHERE a > 28
+----
+physical_plan	<REGEX>:.*READ_SINGLE_PARQUET_FILE.*Filters.*
+
+# a field of a struct under a pushed down extract has the bounds of that field of its column, in a single file and
+# in a union whose files hold the column at different positions
+statement ok
+COPY (SELECT i::BIGINT AS a, {'x': i, 'y': i + 50} AS s FROM range(10) r(i)) TO '{TEST_DIR}/stats_readers_struct_0.parquet'
+
+statement ok
+COPY (SELECT {'x': i + 7, 'y': i + 70} AS s, (i + 20)::BIGINT AS a FROM range(10) r(i)) TO '{TEST_DIR}/stats_readers_struct_1.parquet'
+
+foreach predicate s.x>9 s.y>59 s.x<0 s.y<50
+
+query II
+EXPLAIN SELECT * FROM read_parquet('{TEST_DIR}/stats_readers_struct_0.parquet') WHERE {predicate}
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+endloop
+
+foreach predicate s.x>8 s.y>58 s.x<1 s.y<51
+
+query II
+EXPLAIN SELECT * FROM read_parquet('{TEST_DIR}/stats_readers_struct_0.parquet') WHERE {predicate}
+----
+physical_plan	<REGEX>:.*READ_PARQUET.*Filters.*
+
+endloop
+
+foreach predicate s.x>16 s.y>79 s.x<0 s.y<50 a>29
+
+query II
+EXPLAIN SELECT * FROM read_parquet(['{TEST_DIR}/stats_readers_struct_0.parquet', '{TEST_DIR}/stats_readers_struct_1.parquet'], union_by_name=true) WHERE {predicate}
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+endloop
+
+foreach predicate s.x>15 s.y>78 s.x<1 s.y<51 a>28
+
+query II
+EXPLAIN SELECT * FROM read_parquet(['{TEST_DIR}/stats_readers_struct_0.parquet', '{TEST_DIR}/stats_readers_struct_1.parquet'], union_by_name=true) WHERE {predicate}
+----
+physical_plan	<REGEX>:.*READ_PARQUET.*Filters.*
+
+endloop
+
+query II
+SELECT a, s FROM read_parquet(['{TEST_DIR}/stats_readers_struct_0.parquet', '{TEST_DIR}/stats_readers_struct_1.parquet'], union_by_name=true) WHERE s.y > 58 AND s.y < 72 ORDER BY a
+----
+9	{'x': 9, 'y': 59}
+20	{'x': 7, 'y': 70}
+21	{'x': 8, 'y': 71}
+
+# an empty file in a union has no statistics and no values: the bounds are those of the other file, wherever the
+# empty file is in the list
+statement ok
+COPY (SELECT i::BIGINT AS b, i::BIGINT AS a FROM range(0) r(i)) TO '{TEST_DIR}/stats_readers_empty.parquet'
+
+foreach options union_by_name=true maximum_files_for_stats=2
+
+query II
+EXPLAIN SELECT a, b FROM read_parquet(['{TEST_DIR}/stats_readers_empty.parquet', '{TEST_DIR}/stats_readers_0.parquet'], {options}) WHERE a > 9
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+query II
+EXPLAIN SELECT a, b FROM read_parquet(['{TEST_DIR}/stats_readers_0.parquet', '{TEST_DIR}/stats_readers_empty.parquet'], {options}) WHERE b > 109
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+query II
+EXPLAIN SELECT a, b FROM read_parquet(['{TEST_DIR}/stats_readers_empty.parquet', '{TEST_DIR}/stats_readers_0.parquet'], {options}) WHERE b > 108
+----
+physical_plan	<REGEX>:.*READ_PARQUET.*Filters.*
+
+endloop
+
+query II
+SELECT a, b FROM read_parquet(['{TEST_DIR}/stats_readers_empty.parquet', '{TEST_DIR}/stats_readers_0.parquet'], union_by_name=true) WHERE b > 108
+----
+9	109
+
+# a column that has another type in one file of a union: that file's statistics are not of the type of the scan, so
+# the column has none and its filter stays. The other columns keep theirs
+statement ok
+COPY (SELECT (i + 20)::INTEGER AS a, (i + 200)::BIGINT AS b FROM range(10) r(i)) TO '{TEST_DIR}/stats_readers_int.parquet'
+
+foreach predicate a>29 a<0
+
+query II
+EXPLAIN SELECT a, b FROM read_parquet(['{TEST_DIR}/stats_readers_0.parquet', '{TEST_DIR}/stats_readers_int.parquet'], union_by_name=true) WHERE {predicate}
+----
+physical_plan	<REGEX>:.*READ_PARQUET.*Filters.*
+
+endloop
+
+query II
+EXPLAIN SELECT a, b FROM read_parquet(['{TEST_DIR}/stats_readers_0.parquet', '{TEST_DIR}/stats_readers_int.parquet'], union_by_name=true) WHERE b > 209
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+query III
+SELECT typeof(a), a, b FROM read_parquet(['{TEST_DIR}/stats_readers_0.parquet', '{TEST_DIR}/stats_readers_int.parquet'], union_by_name=true) WHERE a > 8 AND a < 22 ORDER BY a
+----
+BIGINT	9	109
+BIGINT	20	200
+BIGINT	21	201
+
+# a Hive partition column that the files hold as well: the value of the path overrides the column of the file, so
+# the statistics of the file do not describe it. Without Hive partitioning the column is the file's and has them
+statement ok
+COPY (SELECT i::BIGINT AS a, i % 2 AS part, (i + 500)::BIGINT AS v FROM range(10) r(i)) TO '{TEST_DIR}/stats_readers_hive' (FORMAT parquet, PARTITION_BY (part), WRITE_PARTITION_COLUMNS true, OVERWRITE_OR_IGNORE true)
+
+query II
+EXPLAIN SELECT * FROM read_parquet('{TEST_DIR}/stats_readers_hive/*/*.parquet', hive_partitioning=true, union_by_name=true) WHERE part > 1
+----
+physical_plan	<REGEX>:.*READ_PARQUET.*File Filters.*
+
+query II
+EXPLAIN SELECT * FROM read_parquet('{TEST_DIR}/stats_readers_hive/*/*.parquet', hive_partitioning=false, union_by_name=true) WHERE part > 1
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+query II
+EXPLAIN SELECT * FROM read_parquet('{TEST_DIR}/stats_readers_hive/*/*.parquet', hive_partitioning=true, union_by_name=true) WHERE v > 509
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+query II
+EXPLAIN SELECT * FROM read_parquet('{TEST_DIR}/stats_readers_hive/part=1/*.parquet', hive_partitioning=true) WHERE a > 9
+----
+physical_plan	<REGEX>:.*Empty Result.*
+
+query III
+SELECT a, part, v FROM read_parquet('{TEST_DIR}/stats_readers_hive/*/*.parquet', hive_partitioning=true, union_by_name=true) WHERE part >= 1 AND v > 506 ORDER BY a
+----
+7	1	507
+9	1	509
+
+# the schema option: the files' statistics are looked up by the name a column has in the scan, and a scan whose
+# schema renames the columns of its files does not use them
+query II
+EXPLAIN SELECT * FROM read_parquet('{TEST_DIR}/stats_readers_0.parquet', schema=MAP {'a': {'name': 'renamed', 'type': 'BIGINT', 'default_value': NULL}, 'b': {'name': 'b', 'type': 'BIGINT', 'default_value': NULL}}) WHERE renamed > 9
+----
+physical_plan	<REGEX>:.*READ_PARQUET.*Filters.*
+
+query II
+SELECT * FROM read_parquet('{TEST_DIR}/stats_readers_0.parquet', schema=MAP {'a': {'name': 'renamed', 'type': 'BIGINT', 'default_value': NULL}, 'b': {'name': 'b', 'type': 'BIGINT', 'default_value': NULL}}) WHERE renamed > 8
+----
+9	109
+
+# JSON has no column statistics either
+require json
+
+statement ok
+COPY (SELECT i::BIGINT AS a, (i + 100)::BIGINT AS b FROM range(10) r(i)) TO '{TEST_DIR}/stats_readers_0.json'
+
+statement ok
+COPY (SELECT (i + 200)::BIGINT AS b, (i + 20)::BIGINT AS a FROM range(10) r(i)) TO '{TEST_DIR}/stats_readers_1.json'
+
+query II
+EXPLAIN SELECT count(*) FROM read_json(['{TEST_DIR}/stats_readers_0.json', '{TEST_DIR}/stats_readers_1.json'], union_by_name=true) WHERE a > 100
+----
+physical_plan	<REGEX>:.*a > 100.*READ_JSON.*
+
+query II
+SELECT a, b FROM read_json(['{TEST_DIR}/stats_readers_0.json', '{TEST_DIR}/stats_readers_1.json'], union_by_name=true) WHERE a > 8 AND a < 21 ORDER BY a
+----
+9	109
+20	200
