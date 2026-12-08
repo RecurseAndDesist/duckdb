@@ -9,11 +9,23 @@
 using namespace duckdb;
 
 namespace {
-//! Binds the columns a, B, c and a second b - or, for the file "renamed", four columns of other names
+constexpr idx_t WIDE_COLUMN_COUNT = 4000;
+
+//! Binds the columns a, B, c and a second b - for the file "renamed" four columns of other names, and for the file
+//! "wide" the columns w0, w1, ...
 unique_ptr<FunctionData> LookupTestBind(ClientContext &, TableFunctionBindInput &input,
                                         vector<LogicalType> &return_types, vector<Identifier> &names) {
-	auto renamed = input.inputs[0].GetValue<string>() == "renamed";
-	for (auto &name : renamed ? vector<string> {"c", "x", "y", "a"} : vector<string> {"a", "B", "c", "b"}) {
+	auto file = input.inputs[0].GetValue<string>();
+	vector<string> bound {"a", "B", "c", "b"};
+	if (file == "renamed") {
+		bound = {"c", "x", "y", "a"};
+	} else if (file == "wide") {
+		bound.clear();
+		for (idx_t i = 0; i < WIDE_COLUMN_COUNT; i++) {
+			bound.push_back("w" + to_string(i));
+		}
+	}
+	for (auto &name : bound) {
 		names.emplace_back(name);
 		return_types.push_back(LogicalType::BIGINT);
 	}
@@ -100,22 +112,30 @@ TEST_CASE("Several threads look up the columns of one file reader by name", "[mu
 	Connection con(db);
 	con.BeginTransaction();
 	auto &context = *con.context;
-	auto reader = BindLookupTestReader(context, "lookup-test");
-	auto union_data = reader->GetUnionData(1);
-
-	atomic<idx_t> correct {0};
-	vector<std::thread> threads;
-	for (idx_t t = 0; t < 8; t++) {
-		threads.emplace_back([&]() {
-			Identifier name("c");
-			if (Position(reader->GetStatistics(context, name)) == 2 && Position(reader->FindColumn(name)) == 2 &&
-			    Position(union_data->GetStatistics(context, name)) == 2) {
-				correct++;
-			}
-		});
+	// the threads start together and each asks first, so that more than one of them finds the names not indexed
+	for (idx_t round = 0; round < 10; round++) {
+		auto reader = BindLookupTestReader(context, "wide");
+		auto union_data = reader->GetUnionData(1);
+		atomic<bool> start {false};
+		atomic<idx_t> correct {0};
+		vector<std::thread> threads;
+		for (idx_t t = 0; t < 8; t++) {
+			threads.emplace_back([&, t]() {
+				while (!start) {
+				}
+				auto position = NumericCast<int64_t>(WIDE_COLUMN_COUNT - 1 - t);
+				Identifier name("w" + to_string(position));
+				if (Position(reader->GetStatistics(context, name)) == position &&
+				    Position(reader->FindColumn(name)) == position &&
+				    Position(union_data->GetStatistics(context, name)) == position) {
+					correct++;
+				}
+			});
+		}
+		start = true;
+		for (auto &thread : threads) {
+			thread.join();
+		}
+		REQUIRE(correct == 8);
 	}
-	for (auto &thread : threads) {
-		thread.join();
-	}
-	REQUIRE(correct == 8);
 }
