@@ -151,6 +151,12 @@ void NowishExec(ScalarFunction::ExecInput &input) {
 	ScalarExecutor::Execute<int64_t>(input, [&]() { return now[0]; });
 }
 
+// The current time of the context: the transaction start time, without running a statement
+void ContextNowExec(ScalarFunction::ExecInput &input) {
+	const auto now = input.GetContext().GetCurrentTimestamp();
+	ScalarExecutor::Execute<int64_t>(input, [&]() { return now.micros; });
+}
+
 void StableBind(ScalarFunction::BindInput &input) {
 	input.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
 	input.SetArgumentMonotonicity(0, FunctionMonotonicity::UNKNOWN);
@@ -301,6 +307,36 @@ TEST_CASE("Stable C++API: the stability and monotonicity of a call", "[cpp_api]"
 	REQUIRE(first == second);
 	REQUIRE(first == CollectBigints(conn.Execute("SELECT epoch_us(get_current_timestamp())")));
 	conn.Execute("COMMIT").Drain();
+}
+
+TEST_CASE("Stable C++API: the current timestamp of a context", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	auto bigint = factory.ParseType("BIGINT");
+
+	// volatile, so that the call is not folded: the callback runs for every chunk of a scan
+	auto context_now = ScalarFunction::Create(factory);
+	context_now.SetName("context_now").SetExecCallback(ContextNowExec);
+	context_now.SetStability(FunctionStability::VOLATILE);
+	context_now.GetSignature().SetReturnType(bigint);
+	conn.Register(context_now);
+
+	// the instant current_timestamp returns
+	const std::string difference = "context_now() - epoch_us(get_current_timestamp())";
+	REQUIRE(CollectBigints(conn.Execute("SELECT " + difference)) == std::vector<int64_t> {0});
+	REQUIRE(CollectBigints(conn.Execute("SELECT DISTINCT " + difference + " FROM range(100000)")) ==
+	        std::vector<int64_t> {0});
+
+	// the same for every statement of a transaction
+	conn.Execute("BEGIN").Drain();
+	auto first = CollectBigints(conn.Execute("SELECT context_now()"));
+	conn.Execute("CREATE TABLE t AS SELECT range AS i FROM range(100000)").Drain();
+	REQUIRE(CollectBigints(conn.Execute("SELECT context_now()")) == first);
+	REQUIRE(CollectBigints(conn.Execute("SELECT epoch_us(get_current_timestamp())")) == first);
+	conn.Execute("COMMIT").Drain();
+	// the next transaction has its own start, and nothing of the previous one is kept
+	REQUIRE(CollectBigints(conn.Execute("SELECT " + difference)) == std::vector<int64_t> {0});
 }
 
 TEST_CASE("Stable C++API: a long callback can be interrupted", "[cpp_api]") {

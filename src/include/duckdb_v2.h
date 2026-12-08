@@ -1707,6 +1707,37 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_interrupt_check(duckdb_v2_context
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Reads the current time of a context.
+ *
+ * Inside a transaction it is the start of the transaction, the instant `current_timestamp` returns: every call in the
+ * transaction returns the same value. A query derives every value that depends on the current time from this instant,
+ * so that the values agree with each other and do not change while the transaction runs. A function that needs the
+ * current time, e.g. to find the UTC offset a time zone has now, reads it here and not from the system clock. Every
+ * callback of a query runs inside a transaction.
+ *
+ * A context without an active transaction, as when a value is cast outside of a query, has no such instant. The
+ * function then reads the system clock, and two calls can return different values.
+ *
+ * A connection made by `duckdb_v2_connection_create_in_transaction()` reports the same instant for `SELECT
+ * current_timestamp`. This function exists beside it because a scalar function reads the instant every time it is
+ * initialized for an execution, where running a statement costs more than a short query does.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param context The context whose current time is read.
+ * @param out_micros Receives the instant, in microseconds since 1970-01-01 00:00:00 UTC. Left untouched on failure.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_get_current_timestamp(duckdb_v2_context_handle context,
+                                                                     int64_t *out_micros,
+                                                                     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Destroys the connection.
  *
  * Always succeeds. Releases the connection's reference on the underlying database instance, which survives for as long

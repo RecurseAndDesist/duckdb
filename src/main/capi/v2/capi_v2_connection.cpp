@@ -1,4 +1,6 @@
 #include "duckdb/main/capi_v2/capi_v2_internal.hpp"
+#include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 
 using namespace duckdb::capiv2;
 
@@ -30,6 +32,18 @@ DUCKDB_V2_ERROR duckdb_v2_connection_create_in_transaction(duckdb_v2_context_han
 DUCKDB_V2_ERROR duckdb_v2_context_interrupt_check(duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(context);
 	return WithErrorHandler(err, [&]() { Convert(context)->context.FastInterruptCheck(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_context_get_current_timestamp(duckdb_v2_context_handle context, int64_t *out_micros,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(context);
+	DUCKDB_CHECK_ARG(out_micros);
+	return WithErrorHandler(err, [&]() {
+		auto transaction = Convert(context)->context.transaction.GetCurrentTransaction();
+		// a value can be cast outside of a query, where no transaction has a start
+		auto now = transaction ? transaction->start_timestamp : duckdb::Timestamp::GetCurrentTimestamp();
+		*out_micros = now.value;
+	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_connection_destroy(duckdb_v2_connection_handle *conn) {

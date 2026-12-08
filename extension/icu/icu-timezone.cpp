@@ -437,7 +437,7 @@ struct ICUToNaiveTimestamp : public ICUDateFunc {
 //===--------------------------------------------------------------------===//
 struct ICULocalTimestampFunc : public ICUDateFunc {
 	struct BindDataNow : public BindData {
-		explicit BindDataNow(cxx::Context &context) : BindData(context), now(TransactionStartTime(context)) {
+		explicit BindDataNow(cxx::Context &context) : BindData(context), now(context.GetCurrentTimestamp()) {
 		}
 
 		bool operator==(const BindDataNow &other) const {
@@ -533,15 +533,14 @@ static void CastToTimeTZ(cxx::ScalarFunction::ExecInput &input) {
 }
 
 static void CastFromTime(cxx::ScalarFunction::ExecInput &input) {
-	auto &info = input.GetBindData<ICUDateFunc::BindData>();
-	CalendarPtr calendar(info.calendar->Copy());
+	auto calendar = input.GetInitData<ICUDateFunc::CalendarCacheState>().GetBaseCalendar();
 
-	// Read the session UTC offset (with DST) from the calendar.
+	// Read the session UTC offset (with DST) at the start of the transaction from the calendar.
 	// This mirrors the no-offset branch of the VARCHAR to TIMETZ cast so that
 	// '00:00:00'::TIME::TIMETZ matches '00:00:00'::TIMETZ.
 	int32_t offset;
 	string offset_error;
-	if (!ICUDateFunc::TryGetTimeTZOffset(calendar.get(), offset)) {
+	if (!ICUDateFunc::TryGetTimeTZOffset(calendar, offset)) {
 		offset_error = ICUDateFunc::TimeTZOffsetError(offset);
 	}
 	ExecuteCast<dtime_t, dtime_tz_t>(input, [&](dtime_t value, dtime_tz_t &result, string &error) {
@@ -564,7 +563,8 @@ static void BindCastFromTime(cxx::ScalarFunction::BindInput &input) {
 
 void ICUToTimeTZ::AddCasts(const ICURegistration &reg) {
 	ICUCasts::Register(reg, "TIMESTAMPTZ", "TIMETZ", true, BindCastToTimeTZ, CastToTimeTZ);
-	ICUCasts::Register(reg, "TIME", "TIMETZ", true, BindCastFromTime, CastFromTime);
+	ICUCasts::Register(reg, "TIME", "TIMETZ", true, BindCastFromTime, CastFromTime,
+	                   ICUDateFunc::InitCalendarCacheAtCurrentTimestamp);
 }
 
 //===--------------------------------------------------------------------===//
@@ -606,15 +606,17 @@ struct ICUTimeZoneFunc : public ICUDateFunc {
 
 	static void AddFunction(const ICURegistration &reg, const string &name) {
 		auto add = [&](const string &param, const string &type, const string &result_type,
-		               cxx::ScalarFunction::ExecCallback exec) {
+		               cxx::ScalarFunction::ExecCallback exec,
+		               cxx::ScalarFunction::InitCallback init = InitCalendarCache) {
 			auto function = reg.Scalar(name, {{"timezone", "VARCHAR"}, {param, type}}, result_type);
-			function.SetBindCallback(Bind).SetInitCallback(InitCalendarCache).SetExecCallback(exec);
+			function.SetBindCallback(Bind).SetInitCallback(init).SetExecCallback(exec);
 			function.SetStability(cxx::FunctionStability::CONSISTENT_WITHIN_QUERY);
 			reg.extension.Register(function);
 		};
 		add("timestamp", "TIMESTAMP", "TIMESTAMPTZ", Execute<ICUFromNaiveTimestamp, timestamp_t, timestamp_tz_t>);
 		add("timestamp", "TIMESTAMPTZ", "TIMESTAMP", Execute<ICUToNaiveTimestamp, timestamp_tz_t, timestamp_t>);
-		add("timestamp", "TIMETZ", "TIMETZ", ExecuteTimeTZ);
+		// a TIMETZ has no date: the offset of the zone is the one at the start of the transaction
+		add("timestamp", "TIMETZ", "TIMETZ", ExecuteTimeTZ, InitCalendarCacheAtCurrentTimestamp);
 		add("timestamp", "TIMESTAMP_NS", "TIMESTAMPTZ_NS",
 		    Execute<ICUFromNaiveTimestamp, timestamp_ns_t, timestamp_tz_ns_t>);
 		add("timestamp", "TIMESTAMPTZ_NS", "TIMESTAMP_NS",
