@@ -4,25 +4,74 @@
 
 namespace duckdb {
 
-void ColumnNameIndex::Build(const vector<MultiFileColumnDefinition> &columns) {
-	positions.clear();
-	for (idx_t i = 0; i < columns.size(); i++) {
-		positions.emplace(columns[i].name, i);
+ColumnNameIndex::ColumnNameIndex(const ColumnNameIndex &other) {
+	lock_guard<mutex> guard(other.lock);
+	positions = other.positions;
+	indexed_count = other.indexed_count.load();
+}
+
+ColumnNameIndex &ColumnNameIndex::operator=(const ColumnNameIndex &other) {
+	if (this != &other) {
+		ColumnNameIndex copy(other);
+		lock_guard<mutex> guard(lock);
+		positions = std::move(copy.positions);
+		indexed_count = copy.indexed_count.load();
 	}
+	return *this;
+}
+
+static const Identifier &IndexedName(const MultiFileColumnDefinition &column) {
+	return column.name;
+}
+
+static const Identifier &IndexedName(const Identifier &name) {
+	return name;
+}
+
+static Identifier IndexedName(const string &name) {
+	return Identifier(name);
+}
+
+template <class T>
+void ColumnNameIndex::BuildInternal(const vector<T> &names) {
+	positions.clear();
+	for (idx_t i = 0; i < names.size(); i++) {
+		positions.emplace(IndexedName(names[i]), i);
+	}
+	indexed_count = names.size();
+}
+
+template <class T>
+optional_idx ColumnNameIndex::FindInternal(const vector<T> &names, const Identifier &name) {
+	if (indexed_count != names.size()) {
+		lock_guard<mutex> guard(lock);
+		if (indexed_count != names.size()) {
+			BuildInternal(names);
+		}
+	}
+	// the index is read without the lock - it only changes again when the names do
+	auto entry = positions.find(name);
+	if (entry == positions.end()) {
+		return optional_idx();
+	}
+	// names that changed without a change of their number would be found at their old position
+	D_ASSERT(entry->second < names.size() && IndexedName(names[entry->second]) == name);
+	return entry->second;
+}
+
+void ColumnNameIndex::Build(const vector<MultiFileColumnDefinition> &columns) {
+	lock_guard<mutex> guard(lock);
+	BuildInternal(columns);
 }
 
 void ColumnNameIndex::Build(const vector<Identifier> &names) {
-	positions.clear();
-	for (idx_t i = 0; i < names.size(); i++) {
-		positions.emplace(names[i], i);
-	}
+	lock_guard<mutex> guard(lock);
+	BuildInternal(names);
 }
 
 void ColumnNameIndex::Build(const vector<string> &names) {
-	positions.clear();
-	for (idx_t i = 0; i < names.size(); i++) {
-		positions.emplace(Identifier(names[i]), i);
-	}
+	lock_guard<mutex> guard(lock);
+	BuildInternal(names);
 }
 
 optional_idx ColumnNameIndex::Find(const Identifier &name) const {
@@ -33,16 +82,24 @@ optional_idx ColumnNameIndex::Find(const Identifier &name) const {
 	return entry->second;
 }
 
+optional_idx ColumnNameIndex::Find(const vector<MultiFileColumnDefinition> &columns, const Identifier &name) {
+	return FindInternal(columns, name);
+}
+
+optional_idx ColumnNameIndex::Find(const vector<Identifier> &names, const Identifier &name) {
+	return FindInternal(names, name);
+}
+
+optional_idx ColumnNameIndex::Find(const vector<string> &names, const Identifier &name) {
+	return FindInternal(names, name);
+}
+
 unique_ptr<BaseStatistics> BaseFileReader::GetStatistics(ClientContext &context, const Identifier &name) {
 	return nullptr;
 }
 
 optional_idx BaseFileReader::FindColumn(const Identifier &name) const {
-	auto position = column_name_index.Find(name);
-	// a stale index would point at another column
-	D_ASSERT(!position.IsValid() ||
-	         (position.GetIndex() < columns.size() && columns[position.GetIndex()].name == name));
-	return position;
+	return column_name_index.Find(columns, name);
 }
 
 unique_ptr<BaseStatistics> BaseFileReader::GetVirtualColumnStatistics(ClientContext &context,
@@ -83,9 +140,7 @@ unique_ptr<BaseStatistics> BaseUnionData::GetStatistics(ClientContext &context, 
 }
 
 optional_idx BaseUnionData::FindColumn(const Identifier &name) const {
-	auto position = column_name_index.Find(name);
-	D_ASSERT(!position.IsValid() || (position.GetIndex() < names.size() && names[position.GetIndex()] == name));
-	return position;
+	return column_name_index.Find(names, name);
 }
 
 } // namespace duckdb
