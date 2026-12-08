@@ -1470,9 +1470,12 @@ bool MultiFileOptions::TrySetMaximumSampleFiles(Context &context, const Value &v
 	return true;
 }
 
+static shared_ptr<const MultiFileColumnStatisticsIndex> IndexColumnStatistics(const Value &column_statistics);
+
 void MultiFileOptions::SetColumnStatistics(Context &context, const Identifier &key, const Value &val) {
 	if (val.IsNull()) {
 		column_statistics = Value();
+		column_statistics_index = nullptr;
 		return;
 	}
 	// The shape COPY ... (RETURN_STATS) reports column statistics in, so what one COPY returns can be handed to the
@@ -1487,28 +1490,32 @@ void MultiFileOptions::SetColumnStatistics(Context &context, const Identifier &k
 		    key, val.type().ToString());
 	}
 	column_statistics = std::move(*cast);
+	// a value that is not NULL can cast to NULL, as the JSON null does: that gives no statistics either
+	column_statistics_index = column_statistics.IsNull() ? nullptr : IndexColumnStatistics(column_statistics);
 }
 
 // A key of the column_statistics option names a column of the scan - the way RETURN_STATS names what it wrote: every
 // component of the path quoted, "s"."x" for field x of struct column s, "l"."element" for the elements of list column
 // l, "m"."key" / "m"."value" for a map. A key without quotes is a plain top-level column name.
-static vector<string> ParseColumnStatisticsKey(const string &key) {
-	vector<string> path;
+// Returns false, with the error, for a key that is no such path.
+static bool TryParseColumnStatisticsKey(const string &key, vector<string> &path, string &error) {
 	if (key.find('"') == string::npos) {
 		path.push_back(key);
-		return path;
+		return true;
 	}
 	idx_t pos = 0;
 	while (pos < key.size()) {
 		if (key[pos] != '"') {
-			throw InvalidInputException(
-			    "column_statistics: key '%s' is not a quoted column path (\"column\".\"field\")", key);
+			error = StringUtil::Format("column_statistics: key '%s' is not a quoted column path (\"column\".\"field\")",
+			                           key);
+			return false;
 		}
 		string component;
 		pos++;
 		while (true) {
 			if (pos >= key.size()) {
-				throw InvalidInputException("column_statistics: key '%s' has an unterminated quote", key);
+				error = StringUtil::Format("column_statistics: key '%s' has an unterminated quote", key);
+				return false;
 			}
 			if (key[pos] == '"') {
 				if (pos + 1 < key.size() && key[pos + 1] == '"') {
@@ -1524,13 +1531,63 @@ static vector<string> ParseColumnStatisticsKey(const string &key) {
 		path.push_back(std::move(component));
 		if (pos < key.size()) {
 			if (key[pos] != '.') {
-				throw InvalidInputException("column_statistics: key '%s' has '%c' where a '.' or the end was expected",
-				                            key, key[pos]);
+				error = StringUtil::Format("column_statistics: key '%s' has '%c' where a '.' or the end was expected",
+				                           key, key[pos]);
+				return false;
 			}
 			pos++;
 		}
 	}
-	return path;
+	return true;
+}
+
+//! The entries of the "column_statistics" option by the column their key names. It is built from the option alone, so
+//! it holds whatever columns the scan has: a request for the statistics of a column reads the entries of that column,
+//! with keys that are already parsed.
+struct MultiFileColumnStatisticsIndex {
+	//! The value of the option that is indexed
+	Value option;
+	//! The parsed key of each entry, by its position in the option - empty for an entry without a key or a value
+	vector<vector<string>> paths;
+	//! The positions of the entries that name a column, in the order of the option
+	identifier_map_t<vector<idx_t>> columns;
+	//! The first entry whose key is no column path, and what is wrong with it. The entries from there on are not
+	//! indexed: whoever reads the option in its order reports this key when it gets there
+	optional_idx invalid_key;
+	string invalid_key_error;
+};
+
+static shared_ptr<const MultiFileColumnStatisticsIndex> IndexColumnStatistics(const Value &column_statistics) {
+	auto index = make_shared_ptr<MultiFileColumnStatisticsIndex>();
+	index->option = column_statistics;
+	auto &entries = MapValue::GetChildren(column_statistics);
+	index->paths.reserve(entries.size());
+	for (idx_t position = 0; position < entries.size(); position++) {
+		auto &key_value = StructValue::GetChildren(entries[position]);
+		vector<string> path;
+		if (!key_value[0].IsNull() && !key_value[1].IsNull()) {
+			if (!TryParseColumnStatisticsKey(StringValue::Get(key_value[0]), path, index->invalid_key_error)) {
+				index->invalid_key = position;
+				break;
+			}
+			index->columns[Identifier(path[0])].push_back(position);
+		}
+		index->paths.push_back(std::move(path));
+	}
+	return index;
+}
+
+//! The index of the option: the one SetColumnStatistics built, as long as the option still has the value it built it
+//! from (a copy of a value shares its entries). An option that got its value another way - a deserialized one, or
+//! a member that was assigned - is indexed for the call, into "owned"
+static const MultiFileColumnStatisticsIndex &
+GetColumnStatisticsIndex(const MultiFileOptions &options, shared_ptr<const MultiFileColumnStatisticsIndex> &owned) {
+	auto &index = options.column_statistics_index;
+	if (index && &MapValue::GetChildren(index->option) == &MapValue::GetChildren(options.column_statistics)) {
+		return *index;
+	}
+	owned = IndexColumnStatistics(options.column_statistics);
+	return *owned;
 }
 
 // Apply the statistics given for one (possibly nested) column to the statistics object of that column.
@@ -1587,10 +1644,62 @@ static void ApplyColumnStatistics(Context &context, BaseStatistics &result, cons
 	}
 }
 
+//! Finds names in a list of names that is asked for several of them: the columns of a scan, the fields of a struct.
+//! A name is found at its first position, as a search of the list from its start finds it. A map of the whole list
+//! costs more than the searches it replaces when few names are asked for, so the map holds the front of the list only
+//! and grows by what it saves: by one name for every search, and by one name for every COMPARISONS_PER_NAME
+//! comparisons that it has spared the searches so far. Finding a name then never costs more than searching for it,
+//! one name of the map aside, and many names are found in a map of the whole list after the first few.
+struct ColumnStatisticsNames {
+	//! What a name costs the map, in comparisons of a search
+	static constexpr idx_t COMPARISONS_PER_NAME = 8;
+
+	//! The positions of the first "mapped" names of the list
+	identifier_map_t<idx_t> positions;
+	idx_t mapped = 0;
+	//! The comparisons that the map has spared the searches and that have not gone into the map yet
+	idx_t spared = 0;
+
+	//! The first position of "name" among the "count" names that "get_name" gives by their position
+	template <class GET_NAME>
+	optional_idx Find(const Identifier &name, idx_t count, GET_NAME &&get_name) {
+		optional_idx result;
+		if (mapped > 0) {
+			auto position = positions.find(name);
+			if (position != positions.end()) {
+				result = position->second;
+				spared += position->second;
+			} else {
+				spared += mapped;
+			}
+		}
+		for (idx_t i = mapped; !result.IsValid() && i < count; i++) {
+			if (get_name(i) == name) {
+				result = i;
+			}
+		}
+		auto grow = MinValue<idx_t>(1 + spared / COMPARISONS_PER_NAME, count - mapped);
+		spared %= COMPARISONS_PER_NAME;
+		for (; grow > 0; grow--, mapped++) {
+			positions.emplace(get_name(mapped), mapped);
+		}
+		return result;
+	}
+};
+
+//! The statistics that the keys of the option lead to, for one call that reads the option
+struct ColumnStatisticsDescent {
+	//! The fields of the structs that keys have descended into
+	reference_map_t<const BaseStatistics, ColumnStatisticsNames> fields;
+
+	optional_ptr<BaseStatistics> DescendColumnStatistics(BaseStatistics &stats, const vector<string> &path,
+	                                                     idx_t depth);
+};
+
 // The statistics object a path below a column's leads to, following the RETURN_STATS naming of nested columns;
 // nullptr when the path names nothing of the type.
-static optional_ptr<BaseStatistics> DescendColumnStatistics(BaseStatistics &stats, const vector<string> &path,
-                                                            idx_t depth) {
+optional_ptr<BaseStatistics> ColumnStatisticsDescent::DescendColumnStatistics(BaseStatistics &stats,
+                                                                              const vector<string> &path, idx_t depth) {
 	if (depth >= path.size()) {
 		return &stats;
 	}
@@ -1598,10 +1707,11 @@ static optional_ptr<BaseStatistics> DescendColumnStatistics(BaseStatistics &stat
 	auto &component = path[depth];
 	switch (type.id()) {
 	case LogicalTypeId::STRUCT: {
-		for (idx_t i = 0; i < StructType::GetChildCount(type); i++) {
-			if (StructType::GetChildName(type, i) == component) {
-				return DescendColumnStatistics(StructStats::GetChildStats(stats, i), path, depth + 1);
-			}
+		auto field =
+		    fields[stats].Find(Identifier(component), StructType::GetChildCount(type),
+		                       [&](idx_t i) -> const Identifier & { return StructType::GetChildName(type, i); });
+		if (field.IsValid()) {
+			return DescendColumnStatistics(StructStats::GetChildStats(stats, field.GetIndex()), path, depth + 1);
 		}
 		return nullptr;
 	}
@@ -1632,30 +1742,39 @@ void MultiFileOptions::VerifyColumnStatistics(Context &context, const vector<Ide
 	if (column_statistics.IsNull()) {
 		return;
 	}
-	for (auto &entry : MapValue::GetChildren(column_statistics)) {
-		auto &key_value = StructValue::GetChildren(entry);
+	shared_ptr<const MultiFileColumnStatisticsIndex> owned_index;
+	auto &index = GetColumnStatisticsIndex(*this, owned_index);
+	// the first column of a name is the one the entries of that name are checked against
+	ColumnStatisticsNames columns;
+	// Build the statistics once here, so a key that names nothing of the column, a count that is not one or a
+	// bound that does not cast to the column's type fails at bind rather than when the optimizer first asks
+	unordered_map<idx_t, BaseStatistics> column_stats;
+	ColumnStatisticsDescent descent;
+	auto &entries = MapValue::GetChildren(column_statistics);
+	for (idx_t position = 0; position < entries.size(); position++) {
+		auto &key_value = StructValue::GetChildren(entries[position]);
 		if (key_value[0].IsNull() || key_value[1].IsNull()) {
 			continue;
 		}
-		auto &key = StringValue::Get(key_value[0]);
-		auto path = ParseColumnStatisticsKey(key);
-		optional_idx column;
-		for (idx_t i = 0; i < names.size(); i++) {
-			if (names[i] == Identifier(path[0])) {
-				column = i;
-				break;
-			}
+		if (index.invalid_key.IsValid() && position == index.invalid_key.GetIndex()) {
+			throw InvalidInputException(index.invalid_key_error);
 		}
+		auto &key = StringValue::Get(key_value[0]);
+		auto &path = index.paths[position];
+		auto column =
+		    columns.Find(Identifier(path[0]), names.size(), [&](idx_t i) -> const Identifier & { return names[i]; });
 		if (!column.IsValid()) {
 			throw InvalidInputException("column_statistics: '%s' names no column of the scan", key);
 		}
-		// Build the statistics once here, so a key that names nothing of the column, a count that is not one or a
-		// bound that does not cast to the column's type fails at bind rather than when the optimizer first asks
-		auto stats = BaseStatistics::CreateUnknown(types[column.GetIndex()]);
-		auto target = DescendColumnStatistics(stats, path, 1);
+		auto &type = types[column.GetIndex()];
+		auto stats = column_stats.find(column.GetIndex());
+		if (stats == column_stats.end()) {
+			stats = column_stats.emplace(column.GetIndex(), BaseStatistics::CreateUnknown(type)).first;
+		}
+		auto target = descent.DescendColumnStatistics(stats->second, path, 1);
 		if (!target) {
 			throw InvalidInputException("column_statistics: '%s' names no part of column \"%s\" of type %s", key,
-			                            path[0], types[column.GetIndex()].ToString());
+			                            path[0], type.ToString());
 		}
 		ApplyColumnStatistics(context, *target, key_value[1], key);
 	}
@@ -1666,28 +1785,31 @@ unique_ptr<BaseStatistics> MultiFileOptions::GetColumnStatistics(Context &contex
 	if (column_statistics.IsNull()) {
 		return nullptr;
 	}
+	shared_ptr<const MultiFileColumnStatisticsIndex> owned_index;
+	auto &index = GetColumnStatisticsIndex(*this, owned_index);
+	auto &entries = MapValue::GetChildren(column_statistics);
 	unique_ptr<BaseStatistics> result;
-	for (auto &entry : MapValue::GetChildren(column_statistics)) {
-		auto &key_value = StructValue::GetChildren(entry);
-		if (key_value[0].IsNull() || key_value[1].IsNull()) {
-			continue;
+	auto named = index.columns.find(column_name);
+	if (named != index.columns.end()) {
+		// Nothing is claimed about the column, or any part of it, that the option does not say
+		result = BaseStatistics::CreateUnknown(type).ToUnique();
+		ColumnStatisticsDescent descent;
+		for (auto position : named->second) {
+			auto &key_value = StructValue::GetChildren(entries[position]);
+			auto &key = StringValue::Get(key_value[0]);
+			auto target = descent.DescendColumnStatistics(*result, index.paths[position], 1);
+			if (!target) {
+				// checked at bind, see VerifyColumnStatistics
+				throw InternalException("column_statistics: '%s' names no part of column \"%s\"", key,
+				                        column_name.GetIdentifierName());
+			}
+			ApplyColumnStatistics(context, *target, key_value[1], key);
 		}
-		auto &key = StringValue::Get(key_value[0]);
-		auto path = ParseColumnStatisticsKey(key);
-		if (Identifier(path[0]) != column_name) {
-			continue;
-		}
-		if (!result) {
-			// Nothing is claimed about the column, or any part of it, that the option does not say
-			result = BaseStatistics::CreateUnknown(type).ToUnique();
-		}
-		auto target = DescendColumnStatistics(*result, path, 1);
-		if (!target) {
-			// checked at bind, see VerifyColumnStatistics
-			throw InternalException("column_statistics: '%s' names no part of column \"%s\"", key,
-			                        column_name.GetIdentifierName());
-		}
-		ApplyColumnStatistics(context, *target, key_value[1], key);
+	}
+	if (index.invalid_key.IsValid()) {
+		// only a scan that was not verified gets here. The entries of the column that stand before the key were
+		// applied first, as they are when the option is read in its order
+		throw InvalidInputException(index.invalid_key_error);
 	}
 	return result;
 }

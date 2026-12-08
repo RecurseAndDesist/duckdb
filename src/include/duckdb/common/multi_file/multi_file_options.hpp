@@ -17,6 +17,7 @@ namespace duckdb {
 class BaseStatistics;
 struct BindInfo;
 class MultiFileList;
+struct MultiFileColumnStatisticsIndex;
 
 enum class MultiFileColumnMappingMode : uint8_t { BY_NAME, BY_FIELD_ID };
 
@@ -59,6 +60,11 @@ struct MultiFileOptions {
 	//! They never set the scan's cardinality: that is the reader's estimate or, when given, explicit_cardinality.
 	//! A column's "count" only tells, against its "null_count", whether the column has any non-NULL values.
 	Value column_statistics;
+	//! The entries of column_statistics by the column their key names, with their parsed keys. SetColumnStatistics
+	//! builds it with the option, from the option alone: it does not depend on the columns of the scan. Not
+	//! serialized. It is used for the value it was built from only: a column_statistics that got its value another
+	//! way, deserialized or assigned, is indexed whenever it is read
+	shared_ptr<const MultiFileColumnStatisticsIndex> column_statistics_index;
 
 	case_insensitive_map_t<LogicalType> hive_types_schema;
 

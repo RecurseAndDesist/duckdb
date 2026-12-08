@@ -1,0 +1,226 @@
+# name: test/sql/copy/parquet/parquet_column_statistics_lookup.test
+# description: A column takes the column_statistics entries that name it, and no entry of a column or field of a similar name
+# group: [parquet]
+
+require parquet
+
+# Top-level columns whose names are prefixes of one another (c, c1, c10), a struct with fields named like top-level
+# columns (c1, x, s), a top-level column named like a struct path ("s.x"), in two files: a scan of two files has no
+# statistics but those of the option
+statement ok
+COPY (SELECT i::BIGINT AS c, (i + 1000)::BIGINT AS c1, (i + 10000)::BIGINT AS c10, (i + 20000)::BIGINT AS x,
+             {'c1': (i + 30000)::BIGINT, 'x': (i + 40000)::BIGINT, 's': {'x': (i + 50000)::BIGINT}} AS s,
+             (i + 60000)::BIGINT AS "s.x"
+      FROM range(0, 50) r(i))
+TO '{TEST_DIR}/column_stats_lookup_1.parquet' (FORMAT parquet);
+
+statement ok
+COPY (SELECT i::BIGINT AS c, (i + 1000)::BIGINT AS c1, (i + 10000)::BIGINT AS c10, (i + 20000)::BIGINT AS x,
+             {'c1': (i + 30000)::BIGINT, 'x': (i + 40000)::BIGINT, 's': {'x': (i + 50000)::BIGINT}} AS s,
+             (i + 60000)::BIGINT AS "s.x"
+      FROM range(50, 100) r(i))
+TO '{TEST_DIR}/column_stats_lookup_2.parquet' (FORMAT parquet);
+
+# Every column and field with its own bounds. The entries of one column do not stand together: those of s are spread
+# over the option, and c1 has two, of which the later one is narrower. Columns and fields are named in either case
+statement ok
+SET VARIABLE lookup_stats = MAP {
+    '"s"."x"': MAP {'min': '40000', 'max': '40099', 'null_count': '0'},
+    '"c10"': MAP {'min': '10000', 'max': '10099', 'null_count': '0'},
+    'c1': MAP {'min': '0', 'max': '99999', 'null_count': '0'},
+    '"s"."C1"': MAP {'min': '30000', 'max': '30099', 'null_count': '0'},
+    '"c"': MAP {'min': '0', 'max': '99', 'null_count': '0'},
+    '"s.x"': MAP {'min': '60000', 'max': '60099', 'null_count': '0'},
+    '"x"': MAP {'min': '20000', 'max': '20099', 'null_count': '0'},
+    '"C1"': MAP {'min': '1000', 'max': '1099', 'null_count': '0'},
+    '"S"."s"."X"': MAP {'min': '50000', 'max': '50099', 'null_count': '0'}};
+
+# A filter just outside the bounds of its own column or field is pruned. For c1 that takes the second of its entries
+foreach outside c>99 c<0 c1>1099 c1<1000 c10>10099 c10<10000 x>20099 x<20000 s.c1>30099 s.c1<30000 s.x>40099 s.x<40000 s.s.x>50099 s.s.x<50000 "s.x">60099 "s.x"<60000
+
+query II
+EXPLAIN SELECT c FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    column_statistics := getvariable('lookup_stats'))
+WHERE {outside};
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+endloop
+
+# A filter inside the bounds of its own column or field stays and keeps its rows. Each of these lies outside the
+# bounds of every other column and field (the first, wide entry of c1 aside): the entry of a neighbour would prune it
+foreach inside c>=50 c1>=1050 c10>=10050 x>=20050 s.c1>=30050 s.x>=40050 s.s.x>=50050 "s.x">=60050
+
+query II
+EXPLAIN SELECT c FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    column_statistics := getvariable('lookup_stats'))
+WHERE {inside};
+----
+physical_plan	<!REGEX>:(?s).*Empty Result.*
+
+query I
+SELECT count(*) FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    column_statistics := getvariable('lookup_stats'))
+WHERE {inside};
+----
+50
+
+endloop
+
+# The two entries of c1 apply in the order of the option. With the wide one last, the filter stays
+query II
+EXPLAIN SELECT c FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    column_statistics := MAP {'"C1"': MAP {'min': '1000', 'max': '1099'}, '"c10"': MAP {'min': '10000', 'max': '10099'},
+                              'c1': MAP {'min': '0', 'max': '99999'}})
+WHERE c1 > 1099;
+----
+physical_plan	<!REGEX>:(?s).*Empty Result.*
+
+# A column without an entry, between columns that have one, has no statistics
+query II
+EXPLAIN SELECT c FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    column_statistics := MAP {'"c"': MAP {'min': '0', 'max': '99'}, '"c10"': MAP {'min': '10000', 'max': '10099'}})
+WHERE c1 > 99999;
+----
+physical_plan	<!REGEX>:(?s).*Empty Result.*
+
+# A field without an entry, in a struct whose other fields have one, has none either
+query II
+EXPLAIN SELECT c FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    column_statistics := MAP {'"s"."c1"': MAP {'min': '30000', 'max': '30099'}, '"s"."s"."x"': MAP {'min': '50000', 'max': '50099'}})
+WHERE s.x > 99999;
+----
+physical_plan	<!REGEX>:(?s).*Empty Result.*
+
+# An entry without a value is skipped with its key, whatever the key is, also when its column is asked about
+query II
+EXPLAIN SELECT c FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    column_statistics := MAP {'"c"': NULL, '"c1': NULL, 'nosuch': NULL, 'c': MAP {'min': '0', 'max': '99'}})
+WHERE c > 99;
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+query II
+EXPLAIN SELECT c FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    column_statistics := MAP {'"c"': NULL, '"c1': NULL, 'nosuch': NULL, 'c10': MAP {'min': '10000', 'max': '10099'}})
+WHERE c > 99;
+----
+physical_plan	<!REGEX>:(?s).*Empty Result.*
+
+# The keys are checked in the order of the option, against the column and the struct they name: a column of a similar
+# name is not the column, the name of a column is no field, and a field of the outer struct is no field of the inner
+statement error
+FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    column_statistics := MAP {'"c"': MAP {'min': '0', 'max': '99'}, '"c100"': MAP {'min': '0', 'max': '99'},
+                              '"nosuch"': MAP {'min': '0', 'max': '99'}});
+----
+column_statistics: '"c100"' names no column of the scan
+
+statement error
+FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    column_statistics := MAP {'"s"."x"': MAP {'min': '0', 'max': '99'}, '"s"."c10"': MAP {'min': '0', 'max': '99'}});
+----
+column_statistics: '"s"."c10"' names no part of column "s"
+
+statement error
+FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    column_statistics := MAP {'"s"."s"."x"': MAP {'min': '0', 'max': '99'}, '"s"."s"."c1"': MAP {'min': '0', 'max': '99'}});
+----
+column_statistics: '"s"."s"."c1"' names no part of column "s"
+
+# Of two columns of one name, which the schema option can declare, the first is the one an entry is checked against
+query I
+SELECT count(first_x) FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    schema := MAP {'c': {name: 'x', type: 'VARCHAR', default_value: NULL::VARCHAR},
+                   'c1': {name: 'x', type: 'BIGINT', default_value: NULL::VARCHAR}},
+    column_statistics := MAP {'x': MAP {'min': 'a', 'max': 'z'}}) AS r(first_x, second_x);
+----
+100
+
+statement error
+SELECT count(first_x) FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    schema := MAP {'c1': {name: 'x', type: 'BIGINT', default_value: NULL::VARCHAR},
+                   'c': {name: 'x', type: 'VARCHAR', default_value: NULL::VARCHAR}},
+    column_statistics := MAP {'x': MAP {'min': 'a', 'max': 'z'}}) AS r(first_x, second_x);
+----
+Could not convert string 'a' to INT64
+
+# ... also the later entries of that name
+query I
+SELECT count(first_x) FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    schema := MAP {'c': {name: 'x', type: 'VARCHAR', default_value: NULL::VARCHAR},
+                   'c1': {name: 'x', type: 'BIGINT', default_value: NULL::VARCHAR}},
+    column_statistics := MAP {'x': MAP {'null_count': '0'}, '"X"': MAP {'null_count': '0'},
+                              '"x"': MAP {'min': 'a', 'max': 'z'}}) AS r(first_x, second_x);
+----
+100
+
+statement error
+SELECT count(first_x) FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    schema := MAP {'c1': {name: 'x', type: 'BIGINT', default_value: NULL::VARCHAR},
+                   'c': {name: 'x', type: 'VARCHAR', default_value: NULL::VARCHAR}},
+    column_statistics := MAP {'x': MAP {'null_count': '0'}, '"X"': MAP {'null_count': '0'},
+                              '"x"': MAP {'min': 'a', 'max': 'z'}}) AS r(first_x, second_x);
+----
+Could not convert string 'a' to INT64
+
+# The entries of one column add up: its bounds from one, its null count from another
+query II
+EXPLAIN SELECT c FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    column_statistics := MAP {'"c"': MAP {'min': '0', 'max': '99'}, 'c10': MAP {'min': '10000', 'max': '10099'},
+                              'C': MAP {'null_count': '0'}})
+WHERE c > 99;
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+query II
+EXPLAIN SELECT c FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    column_statistics := MAP {'"c"': MAP {'min': '0', 'max': '99'}, 'c10': MAP {'min': '10000', 'max': '10099'},
+                              'C': MAP {'null_count': '0'}})
+WHERE c IS NULL;
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+# An entry is checked against its own column, whatever columns the entries before it name
+statement error
+FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    column_statistics := MAP {'"s"."x"': MAP {'min': '0', 'max': '99'}, '"c"': MAP {'min': 'low', 'max': '99'}});
+----
+Could not convert string 'low' to INT64
+
+statement error
+FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    column_statistics := MAP {'"c"': MAP {'min': '0', 'max': '99'}, '"s"."x"': MAP {'min': 'low', 'max': '99'}});
+----
+Could not convert string 'low' to INT64
+
+# An earlier entry that is wrong is reported before a later key that is no column path, and that key before a later
+# entry that is wrong
+statement error
+FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    column_statistics := MAP {'"c"': MAP {'min': 'low', 'max': '99'}, '"c1': MAP {'min': '0', 'max': '99'}});
+----
+Could not convert string 'low' to INT64
+
+statement error
+FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    column_statistics := MAP {'"c"': MAP {'min': '0', 'max': '99'}, '"c1': MAP {'min': '0', 'max': '99'},
+                              '"c10"': MAP {'min': 'low', 'max': '99'}});
+----
+column_statistics: key '"c1' has an unterminated quote
+
+# ... when the scan binds, whether its statistics are asked for or not
+statement error
+DESCRIBE FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    column_statistics := MAP {'"c"': MAP {'min': '0', 'max': '99'}, '"c1': MAP {'min': '0', 'max': '99'}});
+----
+column_statistics: key '"c1' has an unterminated quote
+
+# A value that is not NULL and casts to NULL, as the JSON null does, gives no statistics, like NULL
+require json
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/column_stats_lookup_1.parquet', column_statistics := 'null'::JSON)
+WHERE c > 20;
+----
+29
