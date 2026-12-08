@@ -1,0 +1,115 @@
+# name: test/sql/timezone/icu_timetz_offset_transaction_start.test
+# description: A TIMETZ made without a date has the UTC offset of its time zone at the start of the transaction
+# group: [timezone]
+
+require icu
+
+statement ok
+CREATE TABLE times AS SELECT TIME '12:00:00' AS t, '12:00:00' AS s, TIMETZ '12:00:00+00' AS z FROM range(3);
+
+# current_time has the offset of the session's time zone at the start of the transaction.
+# The casts of a TIME and of a text without an offset agree with it: as constants, and for the rows of a table
+foreach zone UTC Europe/Berlin America/New_York America/St_Johns Asia/Kolkata Asia/Kathmandu Australia/Lord_Howe Pacific/Chatham Pacific/Kiritimati Etc/GMT+12
+
+statement ok
+SET TimeZone = '{zone}';
+
+statement ok
+BEGIN;
+
+query IIII
+SELECT timezone(TIME '12:00:00'::TIMETZ) = timezone(current_time),
+       timezone('12:00:00'::VARCHAR::TIMETZ) = timezone(current_time),
+       timezone(TIMETZ '12:00:00') = timezone(current_time),
+       timezone(timezone('{zone}', TIMETZ '12:00:00+00')) = timezone(current_time);
+----
+true	true	true	true
+
+query IIII
+SELECT DISTINCT timezone(t::TIMETZ) = timezone(current_time),
+       timezone(s::TIMETZ) = timezone(current_time),
+       timezone(timezone('{zone}', z)) = timezone(current_time),
+       timezone(z AT TIME ZONE current_setting('TimeZone')) = timezone(current_time)
+FROM times;
+----
+true	true	true	true
+
+# the offset in a text wins
+query II
+SELECT '12:00:00+05:30'::VARCHAR::TIMETZ, (s || '-08')::TIMETZ FROM times LIMIT 1;
+----
+12:00:00+05:30	12:00:00-08
+
+statement ok
+COMMIT;
+
+endloop
+
+# every zone of a statement is read at one instant, the one current_timestamp returns: the offset that
+# timezone(zone, TIMETZ) gives a zone is the distance of the local time of current_timestamp in it
+statement ok
+SET TimeZone = 'UTC';
+
+query II
+SELECT count(*) > 400,
+       count(*) FILTER (WHERE timezone(timezone(name, TIMETZ '12:00:00+00')) IS DISTINCT FROM
+                              (epoch_us(timezone(name, current_timestamp)) - epoch_us(current_timestamp)) // 1000000)
+FROM pg_timezone_names();
+----
+true	0
+
+# the casts read the time zone of the statement they run in, also from a view, a macro and a column default
+statement ok
+CREATE VIEW cast_view AS SELECT min(t::TIMETZ) AS x FROM times;
+
+statement ok
+CREATE MACRO cast_macro(x) AS x::TIMETZ;
+
+statement ok
+CREATE TABLE defaults (i INTEGER, x TIMETZ DEFAULT TIME '12:00:00');
+
+statement ok
+PREPARE cast_statement AS SELECT min(s::TIMETZ) FROM times;
+
+# zones that have had one offset for decades
+statement ok
+SET TimeZone = 'Asia/Kolkata';
+
+query IIII
+SELECT x, cast_macro(TIME '01:00:00'), cast_macro('01:00:00'), timezone(x) = timezone(current_time) FROM cast_view;
+----
+12:00:00+05:30	01:00:00+05:30	01:00:00+05:30	true
+
+query I
+EXECUTE cast_statement;
+----
+12:00:00+05:30
+
+query II
+INSERT INTO defaults (i) VALUES (1) RETURNING i, x;
+----
+1	12:00:00+05:30
+
+statement ok
+SET TimeZone = 'Asia/Kathmandu';
+
+query IIII
+SELECT x, cast_macro(TIME '01:00:00'), cast_macro('01:00:00'), timezone(x) = timezone(current_time) FROM cast_view;
+----
+12:00:00+05:45	01:00:00+05:45	01:00:00+05:45	true
+
+query I
+EXECUTE cast_statement;
+----
+12:00:00+05:45
+
+query II
+INSERT INTO defaults (i) VALUES (2) RETURNING i, x;
+----
+2	12:00:00+05:45
+
+query II
+SELECT i, x FROM defaults ORDER BY i;
+----
+1	12:00:00+05:30
+2	12:00:00+05:45
