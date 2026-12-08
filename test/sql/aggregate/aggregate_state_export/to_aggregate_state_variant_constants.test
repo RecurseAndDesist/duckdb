@@ -204,6 +204,61 @@ SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE[]'
 3	[18, 8]
 4	[19, 9]
 
+# In a signature the bind callback is handed them as a call hands them over. The elements of a list that do not decode
+# to one type stay VARIANTs, and the list comes back as a VARIANT[]. A call binds a VARIANT[] to the list of quantiles
+# without an explicit cast, so the call and the pair are the same error of the bind callback
+statement error
+SELECT quantile_cont(i, [0.5::VARIANT, 1::VARIANT]) FROM numbers;
+----
+Not implemented Error: Unimplemented type "VARIANT" for GetValue()
+
+statement error
+SELECT to_aggregate_state(NULL, 'quantile_cont', [{'type': 'BIGINT', 'value': NULL::VARIANT}, {'type': 'DOUBLE[]', 'value': [0.5::VARIANT, 1::VARIANT]::VARIANT}]);
+----
+Not implemented Error: Unimplemented type "VARIANT" for GetValue()
+
+# so are the pair whose type is VARIANT[], which is bound as the call with a VARIANT[] argument binds,
+statement error
+SELECT to_aggregate_state(NULL, 'quantile_cont', [{'type': 'BIGINT', 'value': NULL::VARIANT}, {'type': 'VARIANT[]', 'value': [0.5]::VARIANT}]);
+----
+Not implemented Error: Unimplemented type "VARIANT" for GetValue()
+
+# and a list that holds a NULL
+statement error
+SELECT quantile_cont(i, [NULL]) FROM numbers;
+----
+Binder Error: QUANTILE parameter cannot be NULL
+
+statement error
+SELECT to_aggregate_state(NULL, 'quantile_cont', [{'type': 'BIGINT', 'value': NULL::VARIANT}, {'type': 'DOUBLE[]', 'value': [NULL]::VARIANT}]);
+----
+Binder Error: QUANTILE parameter cannot be NULL
+
+statement error
+SELECT to_aggregate_state(NULL, 'quantile_cont', [{'type': 'BIGINT', 'value': NULL::VARIANT}, {'type': 'DOUBLE[]', 'value': [0.5, NULL]::VARIANT}]);
+----
+Binder Error: QUANTILE parameter cannot be NULL
+
+# the elements of an empty list have no type either. A state type holds it, and so does a signature
+query II
+SELECT finalize(to_aggregate_state(quantile_cont(i, []) EXPORT_STATE, 'quantile_cont', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE[]', 'value': []::VARIANT}])),
+       finalize(to_aggregate_state(approx_quantile(i, []) EXPORT_STATE, 'approx_quantile', [{'type': 'BIGINT', 'value': NULL}, {'type': 'FLOAT[]', 'value': []::VARIANT}]))
+FROM numbers;
+----
+[]	[]
+
+# A BIGNUM is a constant with a type, and a call binds it to a DOUBLE without an explicit cast. A signature holds what
+# a call binds, so the bind callback of the quantile is handed the BIGNUM by both, and both are its error
+statement error
+SELECT quantile_disc(i, 1::BIGNUM) FROM numbers;
+----
+Not implemented Error: Unimplemented type "BIGNUM" for GetValue()
+
+statement error
+SELECT to_aggregate_state(NULL, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL::VARIANT}, {'type': 'DOUBLE', 'value': 1::BIGNUM::VARIANT}]);
+----
+Not implemented Error: Unimplemented type "BIGNUM" for GetValue()
+
 # a signature of pairs is the parameters of a state type, and is accepted only as such. The aggregate is first bound
 # with the constant cast to the type of its argument, as the fourth argument binds it. A constant for an argument that
 # binding holds none for is refused: the bind callback of an aggregate that is specialized on its argument never sees it
@@ -319,17 +374,192 @@ SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', '
 ----
 Failed to cast value
 
-# the state type of the aggregate that is bound with the constant as it is has to hold that constant, under its type.
-# A quantile holds a fraction that is no DECIMAL as a DOUBLE
+# The bind callback is handed a constant of a signature as it is only if the state type of the first bind holds it as
+# written, or if a call of the aggregate with it binds to the overload of the signature. A VARCHAR[] casts to the
+# DOUBLE[] of a list of quantiles, and no call with it binds
 statement error
-SELECT to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE', 'value': 1::VARIANT}]) FROM states;
+SELECT quantile_cont(i, ['0.5'::VARCHAR]) FROM numbers;
 ----
-the state type of quantile_disc holds the DOUBLE 1.0 for argument 2, not the INTEGER 1
+Binder Error: No function matches the given name and argument types 'quantile_cont(BIGINT, VARCHAR[])'
+
+query I
+SELECT finalize(to_aggregate_state(quantile_cont(i, [0.5]) EXPORT_STATE, 'quantile_cont', ['BIGINT', 'DOUBLE[]'], [NULL, ['0.5']::VARIANT])) FROM numbers;
+----
+[19.5]
+
+statement error
+SELECT to_aggregate_state(NULL, 'quantile_cont', [{'type': 'BIGINT', 'value': NULL::VARIANT}, {'type': 'DOUBLE[]', 'value': ['0.5']::VARIANT}]);
+----
+Binder Error: to_aggregate_state: no call hands the constants of the signature to quantile_cont(BIGINT, DOUBLE[]): quantile_cont(BIGINT, VARCHAR[]) does not select it
 
 statement error
 SELECT to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE', 'value': true::VARIANT}]) FROM states;
 ----
-the state type of quantile_disc holds the DOUBLE 1.0 for argument 2, not the BOOLEAN true
+Binder Error: to_aggregate_state: no call hands the constants of the signature to quantile_disc(ANY, DOUBLE): quantile_disc(BIGINT, BOOLEAN) does not select it
+
+statement error
+SELECT to_aggregate_state(NULL, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE[]', 'value': [true]::VARIANT}]);
+----
+Binder Error: to_aggregate_state: no call hands the constants of the signature to quantile_disc(ANY, DOUBLE[]): quantile_disc(BIGINT, BOOLEAN[]) does not select it
+
+statement error
+SELECT to_aggregate_state(NULL, 'approx_quantile', [{'type': 'BIGINT', 'value': NULL}, {'type': 'FLOAT[]', 'value': ['0.5']::VARIANT}]);
+----
+Binder Error: to_aggregate_state: no call hands the constants of the signature to approx_quantile(BIGINT, FLOAT[]): approx_quantile(BIGINT, VARCHAR[]) does not select it
+
+# A value does not tell how it was written. A call binds a constant string to every type and a constant integer to
+# every integer type it fits, and hands the bind callback the VARCHAR or the integer: the state type of that call
+# holds no more than the value. A constant is therefore tried as an argument of its type and as the argument such a
+# constant expression is. For the quantiles that call is refused: their overloads for one fraction and for a list take
+# a string equally well, and none takes a VARCHAR
+statement error
+SELECT quantile_cont(i, '0.5') FROM numbers;
+----
+Binder Error: Could not choose a best candidate function for the function call "quantile_cont(BIGINT, STRING_LITERAL)"
+
+statement error
+SELECT to_aggregate_state(NULL, 'quantile_cont', [{'type': 'BIGINT', 'value': NULL::VARIANT}, {'type': 'DOUBLE', 'value': '0.5'::VARIANT}]);
+----
+Binder Error: to_aggregate_state: no call hands the constants of the signature to quantile_cont(BIGINT, DOUBLE): quantile_cont(BIGINT, STRING_LITERAL) does not select it
+
+statement error
+SELECT to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE', 'value': '0.5000000000000001'::VARIANT}]) FROM states;
+----
+Binder Error: to_aggregate_state: no call hands the constants of the signature to quantile_disc(ANY, DOUBLE): quantile_disc(BIGINT, STRING_LITERAL) does not select it
+
+statement error
+SELECT to_aggregate_state(NULL, 'approx_quantile', [{'type': 'BIGINT', 'value': NULL}, {'type': 'FLOAT', 'value': '0.5'::VARIANT}]);
+----
+Binder Error: to_aggregate_state: no call hands the constants of the signature to approx_quantile(BIGINT, FLOAT): approx_quantile(BIGINT, STRING_LITERAL) does not select it
+
+# lttb has one overload for its arguments, so a call with a string literal binds, and its state type holds a BIGINT.
+# The bind callback is handed the VARCHAR of a signature as that call hands it over, and the state type does not hold it
+query I
+SELECT finalize(lttb(i, i::DOUBLE, '3') EXPORT_STATE) = finalize(lttb(i, i::DOUBLE, 3) EXPORT_STATE) FROM numbers;
+----
+true
+
+statement error
+SELECT to_aggregate_state(NULL, 'lttb', [{'type': 'DOUBLE', 'value': NULL::VARIANT}, {'type': 'DOUBLE', 'value': NULL::VARIANT}, {'type': 'BIGINT', 'value': '3'::VARIANT}]);
+----
+Binder Error: to_aggregate_state: the state type of lttb holds the BIGINT 3 for argument 3, not the VARCHAR 3
+
+statement error
+SELECT to_aggregate_state(NULL, 'lttb', [{'type': 'DOUBLE', 'value': NULL::VARIANT}, {'type': 'DOUBLE', 'value': NULL::VARIANT}, {'type': 'BIGINT', 'value': 3.0::VARIANT}]);
+----
+Binder Error: to_aggregate_state: no call hands the constants of the signature to lttb(DOUBLE, DOUBLE, BIGINT): lttb(DOUBLE, DOUBLE, DECIMAL(2,1)) does not select it
+
+# A constant expression that is an integer is matched as an integer literal, whatever its type: a user variable that
+# holds a HUGEINT binds to the BIGINT parameter, which takes no HUGEINT, and the bind callback is handed the HUGEINT.
+# So is the HUGEINT of a signature
+statement ok
+SET VARIABLE points = 3::HUGEINT;
+
+statement error
+SELECT lttb(i, i::DOUBLE, 3::HUGEINT) FROM numbers;
+----
+Binder Error: No function matches the given name and argument types 'lttb(BIGINT, DOUBLE, HUGEINT)'
+
+query I
+SELECT finalize(lttb(i, i::DOUBLE, getvariable('points')) EXPORT_STATE) = finalize(lttb(i, i::DOUBLE, 3) EXPORT_STATE) FROM numbers;
+----
+true
+
+statement error
+SELECT to_aggregate_state(NULL, 'lttb', [{'type': 'DOUBLE', 'value': NULL::VARIANT}, {'type': 'DOUBLE', 'value': NULL::VARIANT}, {'type': 'BIGINT', 'value': 3::HUGEINT::VARIANT}]);
+----
+Binder Error: to_aggregate_state: the state type of lttb holds the BIGINT 3 for argument 3, not the HUGEINT 3
+
+# approx_quantile has no overload for a list of fractions over TIMESTAMP_NS, so a call with a string literal binds there
+# and its state type holds a FLOAT. The bind callback is handed the VARCHAR of a signature as that call hands it over
+query I
+SELECT approx_quantile(TIMESTAMP_NS '2020-01-01 00:00:00', '0.5');
+----
+2020-01-01 00:00:00
+
+statement error
+SELECT to_aggregate_state(NULL, 'approx_quantile', [{'type': 'TIMESTAMP_NS', 'value': NULL::VARIANT}, {'type': 'FLOAT', 'value': '0.5'::VARIANT}]);
+----
+Binder Error: to_aggregate_state: the state type of approx_quantile holds the FLOAT 0.5 for argument 2, not the VARCHAR 0.5
+
+# the constant of a prepared statement is matched when it is known
+statement ok
+PREPARE scalar_quantile AS SELECT finalize(to_aggregate_state(quantile_cont(i, 0.5) EXPORT_STATE, 'quantile_cont', [{'type': 'BIGINT', 'value': NULL::VARIANT}, {'type': 'DOUBLE', 'value': $1::VARIANT}])) FROM numbers;
+
+query I
+EXECUTE scalar_quantile(0.5);
+----
+19.5
+
+statement error
+EXECUTE scalar_quantile('0.5');
+----
+Binder Error: to_aggregate_state: no call hands the constants of the signature to quantile_cont(BIGINT, DOUBLE): quantile_cont(BIGINT, STRING_LITERAL) does not select it
+
+statement error
+EXECUTE scalar_quantile(true);
+----
+Binder Error: to_aggregate_state: no call hands the constants of the signature to quantile_cont(BIGINT, DOUBLE): quantile_cont(BIGINT, BOOLEAN) does not select it
+
+statement ok
+PREPARE list_quantile AS SELECT finalize(to_aggregate_state(quantile_cont(i, [0.5]) EXPORT_STATE, 'quantile_cont', [{'type': 'BIGINT', 'value': NULL::VARIANT}, {'type': 'DOUBLE[]', 'value': $1::VARIANT}])) FROM numbers;
+
+query I
+EXECUTE list_quantile([0.5]);
+----
+[19.5]
+
+statement error
+EXECUTE list_quantile(['0.5']);
+----
+Binder Error: to_aggregate_state: no call hands the constants of the signature to quantile_cont(BIGINT, DOUBLE[]): quantile_cont(BIGINT, VARCHAR[]) does not select it
+
+statement error
+EXECUTE list_quantile([0.5::VARIANT, 1::VARIANT]);
+----
+Not implemented Error: Unimplemented type "VARIANT" for GetValue()
+
+# a DOUBLE is no FLOAT without a cast, in a call and in a pair
+statement error
+SELECT approx_quantile(i, 0.25::DOUBLE) FROM numbers;
+----
+Binder Error: No function matches the given name and argument types 'approx_quantile(BIGINT, DOUBLE)'
+
+statement error
+SELECT to_aggregate_state(NULL, 'approx_quantile', [{'type': 'BIGINT', 'value': NULL}, {'type': 'FLOAT', 'value': 0.25::DOUBLE::VARIANT}]);
+----
+Binder Error: to_aggregate_state: no call hands the constants of the signature to approx_quantile(BIGINT, FLOAT): approx_quantile(BIGINT, DOUBLE) does not select it
+
+# nor a number or a list a separator
+statement error
+SELECT to_aggregate_state(NULL, 'string_agg', [{'type': 'VARCHAR', 'value': NULL::VARIANT}, {'type': 'VARCHAR', 'value': 5::VARIANT}]);
+----
+Binder Error: to_aggregate_state: no call hands the constants of the signature to string_agg(ANY, VARCHAR): string_agg(VARCHAR, INTEGER_LITERAL) does not select it
+
+statement error
+SELECT to_aggregate_state(NULL, 'string_agg', [{'type': 'VARCHAR', 'value': NULL::VARIANT}, {'type': 'VARCHAR', 'value': [1, 2]::VARIANT}]);
+----
+Binder Error: to_aggregate_state: no call hands the constants of the signature to string_agg(ANY, VARCHAR): string_agg(VARCHAR, INTEGER[]) does not select it
+
+# a constant that does not cast at all stays the error of the cast, and one for an argument that holds none is refused
+# for that
+statement error
+SELECT to_aggregate_state(NULL, 'quantile_cont', [{'type': 'BIGINT', 'value': NULL::VARIANT}, {'type': 'DOUBLE[]', 'value': ['abc']::VARIANT}]);
+----
+Failed to cast value
+
+statement error
+SELECT to_aggregate_state(NULL, 'arg_max', [{'type': 'DECIMAL(10,2)', 'value': NULL::VARIANT}, {'type': 'BIGINT', 'value': '1'::VARIANT}]);
+----
+the state type of arg_max holds no constant for argument 2
+
+# every constant a call binds to the argument is handed over: the state type of the aggregate that is bound with the
+# constant as it is then has to hold that constant, under its type. A quantile holds a fraction that is no DECIMAL as
+# a DOUBLE
+statement error
+SELECT to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE', 'value': 1::VARIANT}]) FROM states;
+----
+the state type of quantile_disc holds the DOUBLE 1.0 for argument 2, not the INTEGER 1
 
 statement error
 SELECT to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT', 'value': NULL}, {'type': 'DOUBLE', 'value': 0.5::FLOAT::VARIANT}]) FROM states;
@@ -347,7 +577,7 @@ SELECT list(finalize(to_aggregate_state(st, 'quantile_disc', [{'type': 'BIGINT',
 ----
 [15, 16, 17, 18, 19]
 
-# approx_quantile holds a FLOAT, lttb a BIGINT and string_agg a VARCHAR, whatever they were called with
+# approx_quantile holds a FLOAT and lttb a BIGINT, whatever they were called with
 statement error
 SELECT to_aggregate_state(NULL, 'approx_quantile', [{'type': 'BIGINT', 'value': NULL}, {'type': 'FLOAT', 'value': 0.25::VARIANT}]);
 ----
@@ -357,11 +587,6 @@ statement error
 SELECT to_aggregate_state(NULL, 'lttb', [{'type': 'DOUBLE', 'value': NULL::VARIANT}, {'type': 'DOUBLE', 'value': NULL::VARIANT}, {'type': 'BIGINT', 'value': 5::VARIANT}]);
 ----
 the state type of lttb holds the BIGINT 5 for argument 3, not the INTEGER 5
-
-statement error
-SELECT to_aggregate_state(NULL, 'string_agg', [{'type': 'VARCHAR', 'value': NULL::VARIANT}, {'type': 'VARCHAR', 'value': [1, 2]::VARIANT}]);
-----
-the state type of string_agg holds the VARCHAR [1, 2] for argument 2, not the INTEGER[] [1, 2]
 
 query III
 SELECT finalize(to_aggregate_state(approx_quantile(i, [0.25, 0.75]) EXPORT_STATE, 'approx_quantile', [{'type': 'BIGINT', 'value': NULL}, {'type': 'FLOAT[]', 'value': [0.25, 0.75]::FLOAT[]::VARIANT}])),
