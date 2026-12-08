@@ -98,6 +98,7 @@ class ArrowExporter;
 struct TypeParam;
 struct NamedParam;
 struct ArrowFormat;
+struct timestamp_tz_t;
 
 enum class LogicalTypeId : uint32_t;
 enum class CastMode : uint8_t;
@@ -608,6 +609,13 @@ public:
 	/// callback returns: a commit while it is still open rolls the transaction back.
 	/// @throws Exception When the context has no active transaction or the transaction was aborted.
 	auto ConnectInTransaction() const -> Connection;
+
+	/// The current time of this context: the instant `current_timestamp` returns in it, which is the start of its
+	/// transaction. A function that depends on the current time derives it from this instant and not from the system
+	/// clock, so that it agrees with the other values of the query and does not change while the transaction runs.
+	/// Without an active transaction, as when a value is cast outside of a query, it is the system clock. Cheap: it
+	/// runs no statement.
+	auto GetCurrentTimestamp() const -> timestamp_tz_t;
 
 	/// Throws `InterruptException` when the query of this context was interrupted, e.g. canceled or past the
 	/// `max_execution_time` setting. A callback that runs long without returning calls it now and then. Cheap.
