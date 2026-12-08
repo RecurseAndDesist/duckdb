@@ -171,6 +171,11 @@ struct ICUDateFunc {
 	};
 	//! Initializes a TransactionStart, once per execution of the query
 	static void InitTransactionStart(cxx::ScalarFunction::InitInput &input);
+	//! Initializes a CalendarCacheState whose calendars are set to `current_timestamp`, the start of the transaction.
+	//! For the functions that read the UTC offset of a time zone and have no timestamp to read it at: they use the
+	//! offset that `current_time` has. Without a context there is no transaction, and the calendars keep the instant
+	//! they were bound at.
+	static void InitCalendarCacheAtCurrentTimestamp(cxx::ScalarFunction::InitInput &input);
 
 	//! Gets the timestamp from the calendar, returning false if it is not in range.
 	static bool TryGetTime(Calendar *calendar, uint64_t micros, timestamp_tz_t &result);

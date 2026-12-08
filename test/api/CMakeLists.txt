@@ -32,6 +32,7 @@ set(TEST_API_OBJECTS
     test_context.cpp
     test_shared_transaction.cpp
     test_inherit_transaction.cpp
+    test_transaction_start_time_zone_offset.cpp
     test_shared_transaction_chaos.cpp
     test_shared_transaction_concurrency.cpp
     test_connect_prepare.cpp

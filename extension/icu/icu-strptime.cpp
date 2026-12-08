@@ -507,8 +507,7 @@ struct ICUStrptime : public ICUDateFunc {
 	}
 
 	static void VarcharToTimeTZ(cxx::ScalarFunction::ExecInput &input) {
-		auto &info = input.GetBindData<BindData>();
-		CalendarPtr cal(info.calendar->Copy());
+		auto cal = input.GetInitData<CalendarCacheState>().GetBaseCalendar();
 		ExecuteCast<std::string_view, dtime_tz_t>(input, [&](std::string_view text, dtime_tz_t &result, string &error) {
 			int64_t micros;
 			int32_t offset;
@@ -519,8 +518,9 @@ struct ICUStrptime : public ICUDateFunc {
 				return false;
 			}
 			if (!has_offset) {
-				// Extract the offset from the calendar, and apply it to the offset +00 time we parsed.
-				if (!TryGetTimeTZOffset(cal.get(), offset)) {
+				// Extract the offset at the start of the transaction from the calendar, and apply it to the
+				// offset +00 time we parsed.
+				if (!TryGetTimeTZOffset(cal, offset)) {
 					error = TimeTZOffsetError(offset);
 					return false;
 				}
@@ -539,7 +539,8 @@ struct ICUStrptime : public ICUDateFunc {
 		                   ICUCasts::InitCalendarCache);
 		ICUCasts::Register(reg, "VARCHAR", "TIMESTAMPTZ_NS", false, BindCastFromVarchar, VarcharToTimestampTZNS,
 		                   ICUCasts::InitCalendarCache);
-		ICUCasts::Register(reg, "VARCHAR", "TIMETZ", false, BindCastFromVarchar, VarcharToTimeTZ);
+		ICUCasts::Register(reg, "VARCHAR", "TIMETZ", false, BindCastFromVarchar, VarcharToTimeTZ,
+		                   InitCalendarCacheAtCurrentTimestamp);
 	}
 };
 

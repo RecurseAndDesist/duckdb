@@ -102,6 +102,16 @@ void ICUDateFunc::InitTransactionStart(cxx::ScalarFunction::InitInput &input) {
 	input.SetInitData<TransactionStart>(TransactionStart {input.GetContext().GetCurrentTimestamp()});
 }
 
+void ICUDateFunc::InitCalendarCacheAtCurrentTimestamp(cxx::ScalarFunction::InitInput &input) {
+	auto &info = input.GetBindData<BindData>();
+	// a calendar is created at the system clock, which moves between two binds and while the transaction runs
+	CalendarPtr calendar(info.calendar->Copy());
+	if (input.HasContext()) {
+		SetTime(calendar.get(), input.GetContext().GetCurrentTimestamp());
+	}
+	input.SetInitData<CalendarCacheState>(*calendar);
+}
+
 //===--------------------------------------------------------------------===//
 // Time zones
 //===--------------------------------------------------------------------===//
