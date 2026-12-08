@@ -132,6 +132,10 @@ struct ICUDateFunc {
 
 		explicit CalendarCacheState(Calendar &base) : base_calendar(base.Copy()) {
 		}
+		//! A cache whose calendars are set to an instant
+		CalendarCacheState(Calendar &base, timestamp_tz_t instant) : CalendarCacheState(base) {
+			SetTime(base_calendar.get(), instant);
+		}
 
 		//! Returns a calendar for the time zone. Throws for unknown zones.
 		Calendar *GetCalendar(std::string_view tz_id);
@@ -171,6 +175,12 @@ struct ICUDateFunc {
 	};
 	//! Initializes a TransactionStart, once per execution of the query
 	static void InitTransactionStart(cxx::ScalarFunction::InitInput &input);
+	//! Initializes a CalendarCacheState whose calendars are set to the current timestamp of the context. For the
+	//! functions that read the UTC offset of a time zone and have no timestamp to read it at. In a query that is the
+	//! start of the transaction, so they use the offset that `current_time` has. A value that is cast outside of a
+	//! transaction has no such instant: the calendars are then set to the system clock at this call. The instant a
+	//! calendar was bound at is never read.
+	static void InitCalendarCacheAtCurrentTimestamp(cxx::ScalarFunction::InitInput &input);
 
 	//! Gets the timestamp from the calendar, returning false if it is not in range.
 	static bool TryGetTime(Calendar *calendar, uint64_t micros, timestamp_tz_t &result);
