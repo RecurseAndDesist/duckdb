@@ -48,6 +48,7 @@ struct HivePartitioningFilterInfo {
 	Identifier filename_column;
 	bool hive_enabled;
 	bool filename_enabled;
+	HivePartitioningRoot hive_partitioning_root;
 };
 
 class HivePartitioning {
