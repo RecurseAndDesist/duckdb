@@ -143,7 +143,8 @@ void RegisterOffsetSumWithoutCombine(Connection &con) {
 //   constant of any other type is an internal error.
 // - SPECIALIZED is PLAIN and sets the type of every argument but the first to DOUBLE.
 // - RECODED holds a DOUBLE as a DECIMAL(18,3) and every other constant as a DOUBLE: never under the type received.
-enum class ConstSumKind : uint8_t { PLAIN, STRICT, SPECIALIZED, RECODED };
+// - TYPED is PLAIN for a constant that has the type of its argument, and raises an error for every other one.
+enum class ConstSumKind : uint8_t { PLAIN, STRICT, SPECIALIZED, RECODED, TYPED };
 
 struct ConstSumBindData : public FunctionData {
 	ConstSumBindData(int64_t offset_p, unordered_map<idx_t, Value> held_p) : offset(offset_p), held(std::move(held_p)) {
@@ -179,6 +180,11 @@ unique_ptr<FunctionData> ConstSumBind(BindAggregateFunctionInput &input) {
 		auto &type = constant.type();
 		if (KIND == ConstSumKind::STRICT && !type.IsNumeric() && type.id() != LogicalTypeId::VARCHAR) {
 			throw InternalException("const_sum: the strict bind callback received a %s constant", type.ToString());
+		}
+		if (KIND == ConstSumKind::TYPED && type != argument_types[arg_idx]) {
+			// not an internal error: a build that aborts on one could not run the case that reaches this
+			throw InvalidInputException("const_sum: the typed bind callback received a %s constant for a %s argument",
+			                            type.ToString(), argument_types[arg_idx].ToString());
 		}
 		if (constant.IsNull()) {
 			continue;
@@ -723,4 +729,30 @@ TEST_CASE("The SQL text of a state type is refused where the aggregate does not 
 	RequireBinderError(con, ConstSumFromSignature("recoded_const_sum", "0.5", {{"DOUBLE", "0.5::DOUBLE"}}), held);
 	REQUIRE_NO_FAIL(con.Query("SET debug_verify_statement = 'explain_sql_strict'"));
 	RequireBinderError(con, "SELECT finalize((CASE WHEN i > 0 THEN w END).st) FROM packed, range(1, 2) r(i)", held);
+}
+
+// No aggregate in the tree that holds a constant declares a template, so none has a bind callback that relies on the
+// constant of a templated parameter having the type of the template.
+TEST_CASE("to_aggregate_state hands the bind callback the constant of a templated parameter as it is written",
+          "[api][aggregate_function]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	RegisterConstSum(con, AggregateFunctionSet(
+	                          ConstSumFunction<ConstSumKind::TYPED>("typed_const_sum", {LogicalType::TEMPLATE("T")})));
+
+	// a call deduces T from its one argument, so its bind callback is handed a constant of the type T, and so is the
+	// bind of the text of its state type
+	RequireFinalize(con, "typed_const_sum(v, 0.5)", 1011);
+	RequireFinalize(con, "typed_const_sum(v, '0.5')", 3011);
+	RequireFinalize(con, "typed_const_sum(v, 5)", 9056);
+	// The signature gives T, and its constant is not compared with it: deducing T from the constants again refuses
+	// the text of state types of f(BIGINT, T, T), see same_const_sum. So a signature written by hand that gives T
+	// another type than its constant has reaches the bind callback with that constant, which no call does. This
+	// callback raises an error of its own for it
+	for (auto constant : {"0.5", "'0.5'", "true"}) {
+		auto result = con.Query(ConstSumFromSignature("typed_const_sum", "0.5::DOUBLE", {{"DOUBLE", constant}}));
+		REQUIRE_FAIL(result);
+		REQUIRE(result->GetErrorType() == ExceptionType::INVALID_INPUT);
+		REQUIRE(StringUtil::Contains(result->GetError(), "the typed bind callback received a"));
+	}
 }
