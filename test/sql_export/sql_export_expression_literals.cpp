@@ -140,18 +140,45 @@ TEST_CASE("Nested SQL cast reconstruction distinguishes collation and error sema
 			variants.push_back(std::move(expression));
 			for (auto &variant : variants) {
 				auto exported = BoundExpressionSQLExporter::Export(*variant, context);
-				if (same_type || try_cast) {
+				if (same_type) {
 					RequireIssue(exported, LogicalPlanVerificationIssueCode::UNSUPPORTED_EXPORT_FEATURE, path);
 					REQUIRE(exported.GetIssues()[0].construct ==
 					        LogicalPlanVerificationConstructIdentity::ExportFeature("nested_result_collation"));
 				} else {
 					REQUIRE(exported.IsSuccess());
+					// cast_to_type has no TRY form: a cast that can fail is written to the text of its type
+					auto sql = exported.GetValue()->ToString();
+					REQUIRE(StringUtil::Contains(sql, "TRY_CAST(") == try_cast);
+					REQUIRE(StringUtil::Contains(sql, "cast_to_type(") != try_cast);
 					auto rebound = connection.Query("SELECT " + exported.GetValue()->ToString());
 					REQUIRE_NO_FAIL(*rebound);
 					REQUIRE(rebound->GetTypes()[0].EqualsIncludingCollation(target));
 					REQUIRE(rebound->Collection().GetValue(0, 0).IsNull());
 				}
 			}
+		}
+	}
+	// An aggregate state has no type name, so no statement casts to one. A CAST to a list of states that hold a
+	// collation is written over a witness. A TRY_CAST to it has no text.
+	auto states = connection.Query("SELECT [min(x COLLATE nocase) EXPORT_STATE] FROM (VALUES ('a')) t(x)");
+	REQUIRE_NO_FAIL(*states);
+	const auto state_list = states->GetTypes()[0];
+	const auto source = LogicalType::LIST(LogicalType::INTEGER);
+	for (bool try_cast : {false, true}) {
+		CAPTURE(try_cast);
+		auto cast_info = CastFunctionSet::Get(*connection.context).GetCastFunction(source, state_list, input);
+		auto expression = BoundCastExpression::Create(make_uniq<BoundConstantExpression>(Value(source)), state_list,
+		                                              std::move(cast_info), try_cast);
+		auto exported = BoundExpressionSQLExporter::Export(*expression, context);
+		if (try_cast) {
+			RequireIssue(exported, LogicalPlanVerificationIssueCode::UNSUPPORTED_EXPORT_FEATURE, path);
+			REQUIRE(exported.GetIssues()[0].construct ==
+			        LogicalPlanVerificationConstructIdentity::ExportFeature("nested_result_collation"));
+		} else {
+			REQUIRE(exported.IsSuccess());
+			auto rebound = connection.Query("SELECT " + exported.GetValue()->ToString());
+			REQUIRE_NO_FAIL(*rebound);
+			REQUIRE(rebound->GetTypes()[0].EqualsIncludingCollation(state_list));
 		}
 	}
 	connection.Rollback();
