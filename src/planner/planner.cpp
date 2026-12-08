@@ -62,11 +62,31 @@ static bool ContainsDataSource(const LogicalOperator &op) {
 	return false;
 }
 
-// Planning can embed the current database state in the plan, so a reused plan can miss later changes.
+//! Whether the plan holds an expression that is consistent within the query it is bound in only. Binding such a
+//! function marks its statement, but a cast is added without the binder of the statement.
+static bool ContainsQueryDependentExpression(const LogicalOperator &op) {
+	bool query_dependent = false;
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](const unique_ptr<Expression> *expression) {
+		query_dependent = query_dependent || (*expression)->RequiresRebind();
+	});
+	if (query_dependent) {
+		return true;
+	}
+	for (auto &child : op.children) {
+		if (ContainsQueryDependentExpression(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Planning can embed the current database state in the plan, so a reused plan can miss later changes. The same holds
+// for the state of the query: the optimizer folds a constant cast that reads a setting or the current time.
 static void RequireRebindOfDataDependentPrepares(LogicalOperator &op) {
 	if (op.type == LogicalOperatorType::LOGICAL_PREPARE) {
 		auto &prepared = op.Cast<LogicalPrepare>().prepared;
-		if (!prepared->properties.read_databases.empty() && ContainsDataSource(op)) {
+		if ((!prepared->properties.read_databases.empty() && ContainsDataSource(op)) ||
+		    ContainsQueryDependentExpression(op)) {
 			prepared->properties.always_require_rebind = true;
 			// every EXECUTE binds and optimizes the statement again, so the plan is never used
 			op.children.clear();

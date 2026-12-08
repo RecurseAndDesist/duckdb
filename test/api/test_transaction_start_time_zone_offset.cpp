@@ -60,6 +60,28 @@ TEST_CASE("The UTC offset of a TIMETZ is read at the start of the transaction", 
 		REQUIRE_NO_FAIL(con.Query("COMMIT"));
 	}
 
+	// a prepared statement runs in later transactions: every cast of it has the offset of the transaction that
+	// executes it, also a constant, which the optimizer folds when the statement is planned
+	begin(july);
+	auto prepared = con.Prepare("SELECT TIME '12:00:00'::TIMETZ::VARCHAR, $1::TIME::TIMETZ::VARCHAR, "
+	                            "'12:00:00'::VARCHAR::TIMETZ::VARCHAR, $2::VARCHAR::TIMETZ::VARCHAR, "
+	                            "min((TIME '12:00:00' + to_seconds(range))::TIMETZ)::VARCHAR FROM range(1)");
+	REQUIRE(!prepared->HasError());
+	REQUIRE(prepared->GetStatementProperties().always_require_rebind);
+	// a statement whose casts are consistent keeps its plan
+	auto kept = con.Prepare("SELECT $1::INTEGER + 1, TIME '12:00:00'::VARCHAR, '12:00:00'::TIME");
+	REQUIRE(!kept->HasError());
+	REQUIRE(!kept->GetStatementProperties().always_require_rebind);
+	REQUIRE_NO_FAIL(con.Query("COMMIT"));
+	for (auto &start : {january, july, january}) {
+		begin(start);
+		auto result = prepared->Execute(Value::TIME(dtime_t(12 * Interval::MICROS_PER_HOUR)), Value("12:00:00"));
+		for (idx_t column = 0; column < 5; column++) {
+			REQUIRE(CHECK_COLUMN(result, column, {Value(start.noon)}));
+		}
+		REQUIRE_NO_FAIL(con.Query("COMMIT"));
+	}
+
 	// a bound cast holds no instant: bound in a January transaction, it has the offset of the July one that runs it
 	begin(january);
 	auto cast = BoundCastExpression::AddCastToType(

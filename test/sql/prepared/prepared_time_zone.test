@@ -86,3 +86,57 @@ SELECT max(ts) - min(ts) FROM local_times;
 
 statement ok
 COMMIT;
+
+# a cast is added without the binder of its statement. One that is not evaluated while the statement is bound stays in
+# the plan, where the optimizer folds it or the execution runs it with the TimeZone it was bound with
+statement ok
+SET TimeZone = 'UTC';
+
+statement ok
+CREATE TABLE zoned_times (i INTEGER, t TIMETZ);
+
+statement ok
+PREPARE constant_cast AS SELECT TIMESTAMP '2026-01-01 00:00:00'::TIMESTAMPTZ::VARCHAR, TIME '12:00:00'::TIMETZ, '12:00:00'::VARCHAR::TIMETZ, TRY_CAST(TIME '12:00:00' AS TIMETZ), [TIME '12:00:00']::TIMETZ[];
+
+statement ok
+PREPARE parameter_cast AS SELECT $1::TIMESTAMP::TIMESTAMPTZ::VARCHAR, $2::TIME::TIMETZ, $3::VARCHAR::TIMETZ;
+
+statement ok
+PREPARE implicit_cast AS INSERT INTO zoned_times VALUES ($1::INTEGER, TIME '12:00:00'), ($1::INTEGER + 1, $2::TIME);
+
+query IIIII
+EXECUTE constant_cast;
+----
+2026-01-01 00:00:00+00	12:00:00+00	12:00:00+00	12:00:00+00	['12:00:00+00']
+
+query III
+EXECUTE parameter_cast(TIMESTAMP '2026-01-01 00:00:00', TIME '12:00:00', '12:00:00');
+----
+2026-01-01 00:00:00+00	12:00:00+00	12:00:00+00
+
+statement ok
+EXECUTE implicit_cast(1, TIME '12:00:00');
+
+statement ok
+SET TimeZone = 'Asia/Kolkata';
+
+query IIIII
+EXECUTE constant_cast;
+----
+2026-01-01 00:00:00+05:30	12:00:00+05:30	12:00:00+05:30	12:00:00+05:30	['12:00:00+05:30']
+
+query III
+EXECUTE parameter_cast(TIMESTAMP '2026-01-01 00:00:00', TIME '12:00:00', '12:00:00');
+----
+2026-01-01 00:00:00+05:30	12:00:00+05:30	12:00:00+05:30
+
+statement ok
+EXECUTE implicit_cast(3, TIME '12:00:00');
+
+query II
+SELECT i, t FROM zoned_times ORDER BY i;
+----
+1	12:00:00+00
+2	12:00:00+00
+3	12:00:00+05:30
+4	12:00:00+05:30
