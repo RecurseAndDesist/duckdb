@@ -294,6 +294,73 @@ std::map<string, string> HivePartitioning::Parse(const string &filename) {
 	return result;
 }
 
+HivePartitioningRoot::HivePartitioningRoot(string root_p, const vector<string> &search_directories)
+    : root(std::move(root_p)), directory(Path::FromString(root)) {
+	if (directory.IsAbsolute() || directory.HasDrive()) {
+		return;
+	}
+	// a relative root is relative to the working directory, while the files of a relative pattern are named with
+	// a search directory. No relative name lies below an absolute search directory
+	for (auto &search_directory : search_directories) {
+		auto search_path = Path::FromString(search_directory);
+		if (search_path.IsAbsolute()) {
+			continue;
+		}
+		auto search_directory_root = search_path.Join(directory);
+		if (search_directory_root.GetPathSegments() != directory.GetPathSegments()) {
+			search_directory_roots.push_back(std::move(search_directory_root));
+		}
+	}
+}
+
+//! Whether the directory holds the file: scheme, authority, drive and absoluteness are equal and the components of
+//! the directory are the leading ones of the file's directory
+static bool LiesBelow(const Path &file, const Path &directory) {
+	auto &components = file.GetPathSegments();
+	auto &root_components = directory.GetPathSegments();
+	// Path keeps ".." only at the start of a relative name, so one that follows the root's components leaves the root
+	if (file.GetScheme() != directory.GetScheme() || file.GetAuthority() != directory.GetAuthority() ||
+	    file.IsAbsolute() != directory.IsAbsolute() || file.GetDriveChar() != directory.GetDriveChar() ||
+	    root_components.size() >= components.size() ||
+	    !std::equal(root_components.begin(), root_components.end(), components.begin()) ||
+	    components[root_components.size()] == "..") {
+		return false;
+	}
+	return true;
+}
+
+std::map<string, string> HivePartitioning::ParseBelowRoot(const string &filename, const HivePartitioningRoot &root) {
+	// compared by path components, in the form the local file system's glob gives the files of a pattern
+	auto file = Path::FromString(filename);
+	auto &directory = root.GetDirectory();
+	auto &components = file.GetPathSegments();
+	auto &root_components = directory.GetPathSegments();
+	if (!LiesBelow(file, directory)) {
+		throw InvalidInputException("File \"%s\" is not below the hive_partitioning_root \"%s\"", filename,
+		                            root.ToString());
+	}
+	// the names do not tell which of two directories a relative root means
+	for (auto &search_directory_root : root.GetSearchDirectoryRoots()) {
+		if (LiesBelow(file, search_directory_root)) {
+			throw InvalidInputException(
+			    "The hive_partitioning_root \"%s\" is ambiguous for file \"%s\": it lies below \"%s\" in the working "
+			    "directory and below \"%s\" in a directory of file_search_path. Give the root as \"%s\", or give "
+			    "file_search_path and the root as absolute paths",
+			    root.ToString(), filename, root.ToString(), search_directory_root.ToString(),
+			    search_directory_root.ToString());
+		}
+	}
+	// the scan of a whole path, over the components below the root
+	string below;
+	for (idx_t i = root_components.size(); i < components.size(); i++) {
+		if (!below.empty()) {
+			below += '/';
+		}
+		below += components[i];
+	}
+	return Parse(below);
+}
+
 Value HivePartitioning::GetValue(ClientContext &context, const string &key, const string &str_val,
                                  const LogicalType &type) {
 	string unescaped;
