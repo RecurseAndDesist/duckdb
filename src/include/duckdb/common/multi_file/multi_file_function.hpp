@@ -1221,14 +1221,20 @@ public:
 		// statistics the caller gave for the column (the "column_statistics" option) stand in for the files' -
 		// they describe the scan as a whole, which is what the optimizer asks about, where a file's describe one file
 		if (!bind_data.file_options.column_statistics.IsNull()) {
-			auto explicit_stats = bind_data.file_options.GetColumnStatistics(context.GetContext(), col_name,
-			                                                                 bind_data.types[primary_index]);
-			if (explicit_stats) {
-				if (!column_index.IsPushdownExtract()) {
+			unique_ptr<BaseStatistics> explicit_stats;
+			if (column_index.IsPushdownExtract()) {
+				auto storage_index = StorageIndex::FromColumnIndex(column_index);
+				if (bind_data.file_options.TryGetColumnStatistics(context.GetContext(), col_name,
+				                                                  bind_data.types[primary_index],
+				                                                  storage_index.GetChildIndexes()[0], explicit_stats)) {
 					return explicit_stats;
 				}
-				auto storage_index = StorageIndex::FromColumnIndex(column_index);
-				return explicit_stats->PushdownExtract(storage_index.GetChildIndexes()[0]);
+			} else {
+				explicit_stats = bind_data.file_options.GetColumnStatistics(context.GetContext(), col_name,
+				                                                            bind_data.types[primary_index]);
+				if (explicit_stats) {
+					return explicit_stats;
+				}
 			}
 		}
 

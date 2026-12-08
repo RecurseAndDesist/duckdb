@@ -18,6 +18,7 @@ class BaseStatistics;
 struct BindInfo;
 class MultiFileList;
 struct MultiFileColumnStatisticsIndex;
+class StorageIndex;
 
 enum class MultiFileColumnMappingMode : uint8_t { BY_NAME, BY_FIELD_ID };
 
@@ -102,6 +103,11 @@ struct MultiFileOptions {
 	//! nothing about it. The bounds are cast to the column's type; a value that does not cast is an error.
 	DUCKDB_API unique_ptr<BaseStatistics> GetColumnStatistics(Context &context, const Identifier &column_name,
 	                                                          const LogicalType &type) const;
+	//! The same for the part of the column that a pushed-down extract reads: what PushdownExtract gives for the
+	//! statistics of the column, from the entries of the extracted field alone. Returns false when the option says
+	//! nothing about the column.
+	DUCKDB_API bool TryGetColumnStatistics(Context &context, const Identifier &column_name, const LogicalType &type,
+	                                       const StorageIndex &extract, unique_ptr<BaseStatistics> &result) const;
 	//! Set "maximum_sample_files" from an option value - a positive count, or -1 for all files
 	DUCKDB_API void SetMaximumSampleFiles(Context &context, const Identifier &key, const Value &val);
 	//! Set "maximum_sample_files" from an option value, returning false if it is not a valid count

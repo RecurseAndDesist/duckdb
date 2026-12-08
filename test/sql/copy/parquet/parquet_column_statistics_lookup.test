@@ -216,6 +216,111 @@ DESCRIBE FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_D
 ----
 column_statistics: key '"c1' has an unterminated quote
 
+# A field of a struct that is asked for on its own takes the entries of that field, in their order
+query II
+EXPLAIN SELECT s.c1 FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    column_statistics := MAP {'"s"."c1"': MAP {'min': '0', 'max': '99999'}, '"s"."x"': MAP {'min': '40000', 'max': '40099'},
+                              '"S"."C1"': MAP {'min': '30000', 'max': '30099'}})
+WHERE s.c1 > 30099;
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+query II
+EXPLAIN SELECT s.c1 FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    column_statistics := MAP {'"S"."C1"': MAP {'min': '30000', 'max': '30099'}, '"s"."x"': MAP {'min': '40000', 'max': '40099'},
+                              '"s"."c1"': MAP {'min': '0', 'max': '99999'}})
+WHERE s.c1 > 30099;
+----
+physical_plan	<!REGEX>:(?s).*Empty Result.*
+
+# ... and they add up as those of a column do
+query II
+EXPLAIN SELECT s.x FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    column_statistics := MAP {'"s"."x"': MAP {'min': '40000', 'max': '40099'}, '"s"."c1"': MAP {'min': '30000', 'max': '30099'},
+                              '"S"."X"': MAP {'null_count': '0'}})
+WHERE s.x > 40099;
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+query II
+EXPLAIN SELECT s.x FROM read_parquet(['{TEST_DIR}/column_stats_lookup_1.parquet', '{TEST_DIR}/column_stats_lookup_2.parquet'],
+    column_statistics := MAP {'"s"."x"': MAP {'min': '40000', 'max': '40099'}, '"s"."c1"': MAP {'min': '30000', 'max': '30099'},
+                              '"S"."X"': MAP {'null_count': '0'}})
+WHERE s.x IS NULL;
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+# A scan of one file has the statistics of the file as well. The option stands in for them for every part of a column
+# that it names: a field without an entry has no statistics then, whatever the file says, also when the only entry is
+# one for the struct itself. A column that the option does not name has those of the file
+foreach unknown s.c1>99999 s.s.x>99999 s.c1<0
+
+query II
+EXPLAIN SELECT s.x FROM read_parquet('{TEST_DIR}/column_stats_lookup_1.parquet',
+    column_statistics := MAP {'"s"."x"': MAP {'min': '40000', 'max': '40099'}})
+WHERE {unknown};
+----
+physical_plan	<!REGEX>:(?s).*Empty Result.*
+
+query II
+EXPLAIN SELECT s.x FROM read_parquet('{TEST_DIR}/column_stats_lookup_1.parquet',
+    column_statistics := MAP {'s': MAP {'null_count': '0'}})
+WHERE {unknown};
+----
+physical_plan	<!REGEX>:(?s).*Empty Result.*
+
+endloop
+
+# What the option says about the struct itself is not said about its fields
+query II
+EXPLAIN SELECT s.x FROM read_parquet('{TEST_DIR}/column_stats_lookup_1.parquet',
+    column_statistics := MAP {'s': MAP {'null_count': '0'}})
+WHERE s.c1 IS NULL;
+----
+physical_plan	<!REGEX>:(?s).*Empty Result.*
+
+foreach known s.x>40099 c>99999 c10<0
+
+query II
+EXPLAIN SELECT s.x FROM read_parquet('{TEST_DIR}/column_stats_lookup_1.parquet',
+    column_statistics := MAP {'"s"."x"': MAP {'min': '40000', 'max': '40099'}})
+WHERE {known};
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+endloop
+
+# The fields of a column that the option does not name have the statistics of the file
+query II
+EXPLAIN SELECT s.x FROM read_parquet('{TEST_DIR}/column_stats_lookup_1.parquet',
+    column_statistics := MAP {'c': MAP {'min': '0', 'max': '49'}})
+WHERE s.x > 99999;
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+# A field of a field takes the entries of the outer field, those for the inner one among them
+query II
+EXPLAIN SELECT s.s.x FROM read_parquet('{TEST_DIR}/column_stats_lookup_1.parquet',
+    column_statistics := MAP {'"s"."x"': MAP {'min': '0', 'max': '0'}, '"s"."s"."x"': MAP {'min': '50000', 'max': '50099'}})
+WHERE s.s.x > 50099;
+----
+physical_plan	<REGEX>:(?s).*Empty Result.*
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/column_stats_lookup_1.parquet',
+    column_statistics := MAP {'"s"."x"': MAP {'min': '0', 'max': '0'}, '"s"."s"."x"': MAP {'min': '50000', 'max': '50099'}})
+WHERE s.s.x >= 50025;
+----
+25
+
+# A field that the scan reads as another type has the statistics that the cast makes of those of the field
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/column_stats_lookup_1.parquet',
+    column_statistics := MAP {'"s"."x"': MAP {'min': '40000', 'max': '40049'}})
+WHERE s.x::VARCHAR > '40025';
+----
+24
+
 # A value that is not NULL and casts to NULL, as the JSON null does, gives no statistics, like NULL
 require json
 

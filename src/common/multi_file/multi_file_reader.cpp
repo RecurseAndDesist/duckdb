@@ -8,6 +8,7 @@
 #include "duckdb/common/hive_partitioning.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/value.hpp"
+#include "duckdb/function/cast/cast_statistics.hpp"
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/common/multi_file/table_function_multi_file_list.hpp"
@@ -1549,8 +1550,14 @@ struct MultiFileColumnStatisticsIndex {
 	Value option;
 	//! The parsed key of each entry, by its position in the option - empty for an entry without a key or a value
 	vector<vector<string>> paths;
-	//! The positions of the entries that name a column, in the order of the option
-	identifier_map_t<vector<idx_t>> columns;
+	//! The entries that name a column
+	struct ColumnEntries {
+		//! Their positions, in the order of the option
+		vector<idx_t> positions;
+		//! The positions of those that name a field of the column or a part of one, by the field
+		identifier_map_t<vector<idx_t>> fields;
+	};
+	identifier_map_t<ColumnEntries> columns;
 	//! The first entry whose key is no column path, and what is wrong with it. The entries from there on are not
 	//! indexed: whoever reads the option in its order reports this key when it gets there
 	optional_idx invalid_key;
@@ -1570,7 +1577,11 @@ static shared_ptr<const MultiFileColumnStatisticsIndex> IndexColumnStatistics(co
 				index->invalid_key = position;
 				break;
 			}
-			index->columns[Identifier(path[0])].push_back(position);
+			auto &column = index->columns[Identifier(path[0])];
+			column.positions.push_back(position);
+			if (path.size() > 1) {
+				column.fields[Identifier(path[1])].push_back(position);
+			}
 		}
 		index->paths.push_back(std::move(path));
 	}
@@ -1737,6 +1748,26 @@ optional_ptr<BaseStatistics> ColumnStatisticsDescent::DescendColumnStatistics(Ba
 	}
 }
 
+//! Applies the entries of the option at "positions" to the statistics their keys lead to from "stats", which is
+//! where the first "depth" components of each of these keys lead
+static void ApplyColumnStatisticsEntries(Context &context, const MultiFileColumnStatisticsIndex &index,
+                                         const vector<idx_t> &positions, BaseStatistics &stats, idx_t depth,
+                                         const Identifier &column_name) {
+	auto &entries = MapValue::GetChildren(index.option);
+	ColumnStatisticsDescent descent;
+	for (auto position : positions) {
+		auto &key_value = StructValue::GetChildren(entries[position]);
+		auto &key = StringValue::Get(key_value[0]);
+		auto target = descent.DescendColumnStatistics(stats, index.paths[position], depth);
+		if (!target) {
+			// checked at bind, see VerifyColumnStatistics
+			throw InternalException("column_statistics: '%s' names no part of column \"%s\"", key,
+			                        column_name.GetIdentifierName());
+		}
+		ApplyColumnStatistics(context, *target, key_value[1], key);
+	}
+}
+
 void MultiFileOptions::VerifyColumnStatistics(Context &context, const vector<Identifier> &names,
                                               const vector<LogicalType> &types) const {
 	if (column_statistics.IsNull()) {
@@ -1787,24 +1818,12 @@ unique_ptr<BaseStatistics> MultiFileOptions::GetColumnStatistics(Context &contex
 	}
 	shared_ptr<const MultiFileColumnStatisticsIndex> owned_index;
 	auto &index = GetColumnStatisticsIndex(*this, owned_index);
-	auto &entries = MapValue::GetChildren(column_statistics);
 	unique_ptr<BaseStatistics> result;
 	auto named = index.columns.find(column_name);
 	if (named != index.columns.end()) {
 		// Nothing is claimed about the column, or any part of it, that the option does not say
 		result = BaseStatistics::CreateUnknown(type).ToUnique();
-		ColumnStatisticsDescent descent;
-		for (auto position : named->second) {
-			auto &key_value = StructValue::GetChildren(entries[position]);
-			auto &key = StringValue::Get(key_value[0]);
-			auto target = descent.DescendColumnStatistics(*result, index.paths[position], 1);
-			if (!target) {
-				// checked at bind, see VerifyColumnStatistics
-				throw InternalException("column_statistics: '%s' names no part of column \"%s\"", key,
-				                        column_name.GetIdentifierName());
-			}
-			ApplyColumnStatistics(context, *target, key_value[1], key);
-		}
+		ApplyColumnStatisticsEntries(context, index, named->second.positions, *result, 1, column_name);
 	}
 	if (index.invalid_key.IsValid()) {
 		// only a scan that was not verified gets here. The entries of the column that stand before the key were
@@ -1812,6 +1831,54 @@ unique_ptr<BaseStatistics> MultiFileOptions::GetColumnStatistics(Context &contex
 		throw InvalidInputException(index.invalid_key_error);
 	}
 	return result;
+}
+
+bool MultiFileOptions::TryGetColumnStatistics(Context &context, const Identifier &column_name, const LogicalType &type,
+                                              const StorageIndex &extract, unique_ptr<BaseStatistics> &result) const {
+	if (type.id() != LogicalTypeId::STRUCT) {
+		// no key names a part of such a column that an extract reads
+		auto stats = GetColumnStatistics(context, column_name, type);
+		if (!stats) {
+			return false;
+		}
+		result = stats->PushdownExtract(extract);
+		return true;
+	}
+	if (column_statistics.IsNull()) {
+		return false;
+	}
+	shared_ptr<const MultiFileColumnStatisticsIndex> owned_index;
+	auto &index = GetColumnStatisticsIndex(*this, owned_index);
+	unique_ptr<BaseStatistics> field_stats;
+	auto named = index.columns.find(column_name);
+	if (named != index.columns.end()) {
+		// The option speaks about the column: the field has the statistics of its own entries and no others. The
+		// fields of a struct differ by more than the case of their names, so a name stands for one field
+		auto field = extract.GetPrimaryIndex();
+		field_stats = make_uniq<BaseStatistics>(BaseStatistics::CreateUnknown(StructType::GetChildType(type, field)));
+		auto entries = named->second.fields.find(StructType::GetChildName(type, field));
+		if (entries != named->second.fields.end()) {
+			ApplyColumnStatisticsEntries(context, index, entries->second, *field_stats, 2, column_name);
+		}
+	}
+	if (index.invalid_key.IsValid()) {
+		// as in GetColumnStatistics
+		throw InvalidInputException(index.invalid_key_error);
+	}
+	if (!field_stats) {
+		return false;
+	}
+	// what StructStats::PushdownExtract does with the statistics of the field
+	auto &field_type = field_stats->GetType();
+	auto &nested = extract.GetChildIndexes();
+	if (!nested.empty()) {
+		result = field_stats->PushdownExtract(nested[0]);
+	} else if (extract.GetType() != field_type) {
+		result = CastStatistics::TryPropagate(*field_stats, field_type, extract.GetType());
+	} else {
+		result = std::move(field_stats);
+	}
+	return true;
 }
 
 bool MultiFileOptions::AnySet() const {
