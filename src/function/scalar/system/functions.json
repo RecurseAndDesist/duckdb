@@ -16,7 +16,7 @@
     {
         "name": "to_aggregate_state",
         "parameters": "data,name,signature,constant_parameters,order_by",
-        "description": "Converts a value into the aggregate state of the aggregate function with the given name and signature. The type of the value must exactly match the state layout of the aggregate function. An optional fourth argument supplies constant parameter values (e.g. string_agg's separator) as a list with one entry per argument, using NULL for arguments that are not bound to a constant.",
+        "description": "Converts a value into the aggregate state of the aggregate function with the given name and signature. The type of the value must exactly match the state layout of the aggregate function. An optional fourth argument supplies constant parameter values (e.g. string_agg's separator) as a list with one entry per argument, using NULL for arguments that are not bound to a constant. A constant is cast to the argument type of the signature. A VARIANT is an exception where a call of the aggregate with the value it holds as that argument binds the way the signature does: the value then keeps its type, as the constants in the type of an aggregate state do.",
         "example": "to_aggregate_state({'count': 1, 'value': 42.0}, 'avg', ['DOUBLE'])",
         "type": "scalar_function_set"
     },

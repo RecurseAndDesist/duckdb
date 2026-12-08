@@ -1,0 +1,273 @@
+# name: test/sql/aggregate/aggregate_state_export/to_aggregate_state_variant_constants.test
+# description: A VARIANT among the constant parameters of to_aggregate_state keeps the type it holds where a call binds it
+# group: [aggregate_state_export]
+
+statement ok
+CREATE TABLE numbers AS SELECT i, i % 5 AS g, i::DOUBLE AS d, i::VARCHAR AS s FROM range(40) r(i);
+
+# the fraction is a DECIMAL(17,16): the state of the same fraction as a DOUBLE finalizes to another quantile
+statement ok
+CREATE TABLE states AS SELECT g, quantile_disc(i, 0.5000000000000001) EXPORT_STATE AS st FROM numbers GROUP BY g;
+
+query II
+SELECT g, finalize(st) FROM states ORDER BY g;
+----
+0	20
+1	21
+2	22
+3	23
+4	24
+
+# A state type holds the constant of its aggregate in a VARIANT, under the type the aggregate was bound with. A VARIANT
+# of the constant parameters is such a constant: it is not cast to the DOUBLE of the signature
+query II
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], list_value(NULL::VARIANT, 0.5000000000000001::VARIANT))) FROM states ORDER BY g;
+----
+0	20
+1	21
+2	22
+3	23
+4	24
+
+query II
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, 0.5000000000000001::VARIANT])) FROM states ORDER BY g;
+----
+0	20
+1	21
+2	22
+3	23
+4	24
+
+# the text EXPLAIN (SQL) writes for this state type
+query II
+SELECT g, finalize("system".main.to_aggregate_state(st, 'quantile_disc', "system".main.list_value("system".main.get_type(CAST(NULL AS BIGINT)), "system".main.get_type(CAST(NULL AS DOUBLE))), "system".main.list_value(CAST(NULL AS VARIANT), CAST(0.5000000000000001 AS VARIANT)))) FROM states ORDER BY g;
+----
+0	20
+1	21
+2	22
+3	23
+4	24
+
+# the VARIANT of a DOUBLE holds the DOUBLE
+query II
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, 0.5000000000000001::DOUBLE::VARIANT])) FROM states ORDER BY g;
+----
+0	15
+1	16
+2	17
+3	18
+4	19
+
+# every other constant is cast to the argument type of the signature
+query II
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, 0.5000000000000001])) FROM states ORDER BY g;
+----
+0	15
+1	16
+2	17
+3	18
+4	19
+
+query II
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, '0.5000000000000001'])) FROM states ORDER BY g;
+----
+0	15
+1	16
+2	17
+3	18
+4	19
+
+# combine binds the aggregate from the constant of a state type as finalize does
+query II
+SELECT g, finalize(combine(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, 0.5000000000000001::VARIANT]), st)) FROM states ORDER BY g;
+----
+0	20
+1	21
+2	22
+3	23
+4	24
+
+# an ordered state is the buffer of its rows with the ORDER BY, and holds the constant of its aggregate too
+query II
+SELECT finalize(to_aggregate_state([{'v0': i, 'v1': 0.5::DOUBLE, 'v2': -i} FOR i IN range(40)], 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, 0.5000000000000001::VARIANT], [{'column': 2, 'order': 'ASC NULLS LAST'}])),
+       finalize(to_aggregate_state([{'v0': i, 'v1': 0.5::DOUBLE, 'v2': -i} FOR i IN range(40)], 'quantile_disc', ['BIGINT', 'DOUBLE'], [NULL, 0.5000000000000001], [{'column': 2, 'order': 'ASC NULLS LAST'}]));
+----
+20	19
+
+# a list of fractions is held under the type of its elements
+query III
+SELECT g, finalize(to_aggregate_state(quantile_disc(i, [0.5000000000000001, 0.25]) EXPORT_STATE, 'quantile_disc', ['BIGINT', 'DOUBLE[]'], [NULL, [0.5000000000000001, 0.25]::VARIANT])),
+       finalize(to_aggregate_state(quantile_disc(i, [0.5000000000000001, 0.25]) EXPORT_STATE, 'quantile_disc', ['BIGINT', 'DOUBLE[]'], [NULL, [0.5000000000000001, 0.25]]))
+FROM numbers GROUP BY g ORDER BY g;
+----
+0	[20, 5]	[15, 5]
+1	[21, 6]	[16, 6]
+2	[22, 7]	[17, 7]
+3	[23, 8]	[18, 8]
+4	[24, 9]	[19, 9]
+
+# The other aggregates that hold a constant hold it under a type of their own: a FLOAT, a BIGINT and a VARCHAR. Their
+# state types bind from a VARIANT of that type, and from a VARIANT of a constant that a call binds to the argument
+query IIII
+SELECT finalize(to_aggregate_state(approx_quantile(i, 0.25) EXPORT_STATE, 'approx_quantile', ['BIGINT', 'FLOAT'], [NULL, 0.25::FLOAT::VARIANT])),
+       finalize(to_aggregate_state(approx_quantile(i, 0.25) EXPORT_STATE, 'approx_quantile', ['BIGINT', 'FLOAT'], [NULL, 0.25::VARIANT])),
+       finalize(to_aggregate_state(approx_quantile(i, [0.25, 0.75]) EXPORT_STATE, 'approx_quantile', ['BIGINT', 'FLOAT[]'], [NULL, [0.25::FLOAT, 0.75::FLOAT]::VARIANT])),
+       finalize(to_aggregate_state(quantile_cont(i, [0.25, 0.75]) EXPORT_STATE, 'quantile_cont', ['BIGINT', 'DOUBLE[]'], [NULL, [0.25, 0.75]::VARIANT]))
+FROM numbers;
+----
+10	10	[10, 30]	[9.75, 29.25]
+
+query III
+SELECT finalize(to_aggregate_state(string_agg(s, '|') EXPORT_STATE, 'string_agg', ['VARCHAR', 'VARCHAR'], [NULL, '|'::VARIANT])),
+       finalize(to_aggregate_state(lttb(i, d, 3) EXPORT_STATE, 'lttb', ['DOUBLE', 'DOUBLE', 'BIGINT'], [NULL, NULL, 3::BIGINT::VARIANT])),
+       finalize(to_aggregate_state(lttb(i, d, 3) EXPORT_STATE, 'lttb', ['DOUBLE', 'DOUBLE', 'BIGINT'], [NULL, NULL, 3::VARIANT]))
+FROM numbers WHERE g = 0 AND i < 20;
+----
+0|5|10|15	[{'x': 0.0, 'y': 0.0}, {'x': 5.0, 'y': 5.0}, {'x': 15.0, 'y': 15.0}]	[{'x': 0.0, 'y': 0.0}, {'x': 5.0, 'y': 5.0}, {'x': 15.0, 'y': 15.0}]
+
+# A VARIANT keeps its type only where a call hands the constant to the bind callback of the aggregate: where the call
+# with it binds the way the signature does. Any other VARIANT is cast to the argument type of the signature, like a
+# constant that is no VARIANT. No call binds a list of strings as a list of fractions, a BOOLEAN as a fraction, or an
+# integer as a separator
+statement error
+SELECT quantile_cont(i, ['0.5']) FROM numbers;
+----
+Binder Error: No function matches the given name and argument types 'quantile_cont(BIGINT, VARCHAR[])'
+
+statement error
+SELECT string_agg(s, 5) FROM numbers;
+----
+Binder Error: No function matches the given name and argument types 'string_agg(VARCHAR, INTEGER_LITERAL)'
+
+query IIII
+SELECT finalize(to_aggregate_state([1, 2, 3], 'quantile_cont', ['BIGINT', 'DOUBLE[]'], list_value(NULL::VARIANT, ['0.5']::VARIANT))),
+       finalize(to_aggregate_state([1, 2, 3], 'quantile_cont', ['BIGINT', 'DOUBLE[]'], [NULL, ['0.5']])),
+       finalize(to_aggregate_state([1, 2, 3], 'quantile_cont', ['BIGINT', 'DOUBLE'], list_value(NULL::VARIANT, true::VARIANT))),
+       finalize(to_aggregate_state(string_agg(s, '5') EXPORT_STATE, 'string_agg', ['VARCHAR', 'VARCHAR'], list_value(NULL::VARIANT, 5::VARIANT)))
+FROM numbers WHERE i < 2;
+----
+[2.0]	[2.0]	3.0	051
+
+# a string is the fraction of the overload for one fraction and of the overload for a list alike
+statement error
+SELECT quantile_cont(i, '0.5') FROM numbers;
+----
+Binder Error: Could not choose a best candidate function for the function call "quantile_cont(BIGINT, STRING_LITERAL)"
+
+query II
+SELECT finalize(to_aggregate_state([1, 2, 3], 'quantile_cont', ['BIGINT', 'DOUBLE'], list_value(NULL::VARIANT, '0.5'::VARIANT))),
+       finalize(to_aggregate_state([1, 2, 3], 'quantile_cont', ['BIGINT', 'DOUBLE'], [NULL, '0.5']));
+----
+2.0	2.0
+
+# the DOUBLE fraction of such a cast is another quantile than the DECIMAL
+query II
+SELECT g, finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], list_value(NULL::VARIANT, '0.5000000000000001'::VARIANT))) FROM states ORDER BY g;
+----
+0	15
+1	16
+2	17
+3	18
+4	19
+
+# a constant that does not cast to the argument type of the signature is the error of that cast, as before
+statement error
+SELECT to_aggregate_state(NULL, 'quantile_disc', ['BIGINT', 'DOUBLE'], list_value(NULL::VARIANT, DATE '2020-01-01'::VARIANT));
+----
+Failed to cast value
+
+statement error
+SELECT to_aggregate_state(NULL, 'quantile_cont', ['BIGINT', 'DOUBLE[]'], list_value(NULL::VARIANT, 0.5::VARIANT));
+----
+Failed to cast value: Expected to find VARIANT(ARRAY), found VARIANT(DECIMAL) instead, can't convert to 'DOUBLE[]'
+
+statement error
+SELECT to_aggregate_state(NULL, 'approx_quantile', ['BIGINT', 'FLOAT'], list_value(NULL::VARIANT, [0.5]::VARIANT));
+----
+Failed to cast value
+
+# A constant keeps its type only where the parameter it is passed to has a complete type: the argument then takes the
+# type of that parameter, which is the type of the signature, whatever the constant is. The data argument of a
+# quantile, of median, of first and of list is declared ANY or a template, and the bind callback reads the type of the
+# argument from the constant, so the aggregate would bind with another signature than the state type records. Such a
+# constant is cast to the signature, as before, and a call with it answers
+query IIII
+SELECT median(1), median(1.5), first(1), list(1);
+----
+1.0	1.5	1	[1]
+
+query III
+SELECT finalize(to_aggregate_state([1::BIGINT, 2, 3], 'median', ['BIGINT'], [1::VARIANT])),
+       finalize(to_aggregate_state([1::BIGINT, 2, 3], 'median', ['BIGINT'], [1.5::VARIANT])),
+       finalize(to_aggregate_state([1::BIGINT, 2, 3], 'quantile_disc', ['BIGINT', 'DOUBLE'], list_value(0.5::VARIANT, 0.5::VARIANT)));
+----
+2.0	2.0	2
+
+query IIII
+SELECT finalize(to_aggregate_state(median(d) EXPORT_STATE, 'median', ['DOUBLE'], [1::VARIANT])),
+       finalize(to_aggregate_state(median(i::DECIMAL(18,3)) EXPORT_STATE, 'median', ['DECIMAL(18,3)'], [1.5::VARIANT])),
+       finalize(to_aggregate_state(first(i) EXPORT_STATE, 'first', ['BIGINT'], [1::VARIANT])),
+       finalize(to_aggregate_state(sum(i::DECIMAL(18,3)) EXPORT_STATE, 'sum', ['DECIMAL(18,3)'], [1.5::VARIANT]))
+FROM numbers;
+----
+19.5	19.500	0	780.000
+
+# the data argument of list is a template: the constant 1 deduces INTEGER for it and the signature BIGINT, so the two
+# selections differ in their parameter types and the constant is cast
+query II
+SELECT finalize(to_aggregate_state(list(i) EXPORT_STATE, 'list', ['BIGINT'], [1::VARIANT])),
+       finalize(to_aggregate_state(list(i) EXPORT_STATE, 'list', ['BIGINT'], [1::BIGINT::VARIANT]))
+FROM numbers WHERE i < 3;
+----
+[0, 1, 2]	[0, 1, 2]
+
+# A constant of the fraction keeps its type, and the bind callback of the quantile raises for it where the call with
+# that constant raises: a BIGNUM has no value it can read, and the exact rank of a fraction of scale 38 overflows
+statement error
+SELECT quantile_disc(i, 1::BIGNUM) FROM numbers;
+----
+Not implemented Error: Unimplemented type "BIGNUM" for GetValue()
+
+statement error
+SELECT finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], list_value(NULL::VARIANT, 1::BIGNUM::VARIANT))) FROM states;
+----
+Not implemented Error: Unimplemented type "BIGNUM" for GetValue()
+
+statement error
+SELECT finalize(to_aggregate_state(quantile_disc(i, [1]) EXPORT_STATE, 'quantile_disc', ['BIGINT', 'DOUBLE[]'], list_value(NULL::VARIANT, [1::BIGNUM]::VARIANT))) FROM numbers;
+----
+Not implemented Error: Unimplemented type "BIGNUM" for GetValue()
+
+# a BIGNUM binds to no FLOAT parameter, so the fraction of approx_quantile is cast and is the error of that cast, as
+# it is on a build without this change
+statement error
+SELECT approx_quantile(i, 1::BIGNUM) FROM numbers;
+----
+Binder Error: No function matches the given name and argument types 'approx_quantile(BIGINT, BIGNUM)'
+
+statement error
+SELECT finalize(to_aggregate_state(approx_quantile(i, 1) EXPORT_STATE, 'approx_quantile', ['BIGINT', 'FLOAT'], list_value(NULL::VARIANT, 1::BIGNUM::VARIANT))) FROM numbers;
+----
+Failed to cast value: Can't convert VARIANT(BIGNUM) value '1' to 'FLOAT'
+
+# the fraction of the call is written as a cast to DOUBLE by the exporter, so this error is the native statement's
+# only (the FIXME behind the skip of quantile_fallible_decimal_param.test in verify_statement_explain_sql.json)
+statement error
+SELECT finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], list_value(NULL::VARIANT, 0.5::DECIMAL(38,38)::VARIANT))) FROM states;
+----
+Out of Range Error: Overflow in multiplication of DECIMAL(38)
+
+# a fraction of scale 18 does not overflow, with its type kept
+query II
+SELECT finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], list_value(NULL::VARIANT, 0.5::DECIMAL(38,18)::VARIANT))),
+       finalize(to_aggregate_state(st, 'quantile_disc', ['BIGINT', 'DOUBLE'], list_value(NULL::VARIANT, 0.5::DECIMAL(38,18)))) FROM states WHERE g = 0;
+----
+15	15
+
+# the VARIANT parameter of variant_group_object has a complete type, so a constant for it keeps the type it decodes to
+query II
+SELECT finalize(to_aggregate_state(variant_group_object(s, i::VARIANT) EXPORT_STATE, 'variant_group_object', ['VARCHAR', 'VARIANT'], list_value(NULL::VARIANT, {'a': 1, 'b': 2}::VARIANT))),
+       finalize(to_aggregate_state(variant_group_object(s, i::VARIANT) EXPORT_STATE, 'variant_group_object', ['VARCHAR', 'VARIANT'], list_value(NULL::VARIANT, 1::VARIANT)))
+FROM numbers WHERE i < 3;
+----
+{'0': 0, '1': 1, '2': 2}	{'0': 0, '1': 1, '2': 2}
