@@ -395,10 +395,23 @@ BoundExpressionSQLExportResult BoundExpressionSQLExportState::ExportCast(const B
 		return BoundExpressionSQLExportResult::Success(std::move(result));
 	}
 	if (BoundExpressionSQLExportState::HasNestedCollation(expression.GetReturnType())) {
-		if (BoundCastExpression::IsTryCast(expression) ||
-		    expression.GetReturnType() == expression.GetChildren()[0]->GetReturnType()) {
+		auto unsupported = [&]() {
 			return BoundExpressionSQLExportResult::Failure({BoundExpressionSQLExportState::UnsupportedFeature(
 			    path, "nested_result_collation", "This cast cannot preserve nested collations through SQL")});
+		};
+		if (expression.GetReturnType() == expression.GetChildren()[0]->GetReturnType()) {
+			return unsupported();
+		}
+		if (BoundCastExpression::IsTryCast(expression)) {
+			// cast_to_type has no TRY form. The cast that can fail is written to the type without its collations,
+			// which casts the same values, and cast_to_type states the collations over its result.
+			auto plain_type = TypeVisitor::VisitReplace(expression.GetReturnType(), [](const LogicalType &type) {
+				return type.id() == LogicalTypeId::VARCHAR && !type.HasAlias() ? LogicalType::VARCHAR : type;
+			});
+			if (RequiresConstantConstructor(plain_type)) {
+				return unsupported();
+			}
+			child.GetValue() = BoundExpressionSQLExportState::SQLCast(plain_type, std::move(child.GetValue()), true);
 		}
 		return CastToConstructedType(expression.GetReturnType(), std::move(child.GetValue()), path);
 	}

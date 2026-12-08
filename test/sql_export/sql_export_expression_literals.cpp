@@ -140,12 +140,14 @@ TEST_CASE("Nested SQL cast reconstruction distinguishes collation and error sema
 			variants.push_back(std::move(expression));
 			for (auto &variant : variants) {
 				auto exported = BoundExpressionSQLExporter::Export(*variant, context);
-				if (same_type || try_cast) {
+				if (same_type) {
 					RequireIssue(exported, LogicalPlanVerificationIssueCode::UNSUPPORTED_EXPORT_FEATURE, path);
 					REQUIRE(exported.GetIssues()[0].construct ==
 					        LogicalPlanVerificationConstructIdentity::ExportFeature("nested_result_collation"));
 				} else {
 					REQUIRE(exported.IsSuccess());
+					// a cast that can fail is written to the type without its collations, below cast_to_type
+					REQUIRE(StringUtil::Contains(exported.GetValue()->ToString(), "TRY_CAST(") == try_cast);
 					auto rebound = connection.Query("SELECT " + exported.GetValue()->ToString());
 					REQUIRE_NO_FAIL(*rebound);
 					REQUIRE(rebound->GetTypes()[0].EqualsIncludingCollation(target));

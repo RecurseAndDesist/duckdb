@@ -1,0 +1,119 @@
+# name: test/sql/sql_export/try_cast_nested_collation.test
+# description: SQL export of a TRY_CAST to a nested type that holds a collation
+# group: [sql_export]
+
+statement ok
+CREATE TABLE lists(k INTEGER, l VARCHAR[], s VARCHAR);
+
+statement ok
+INSERT INTO lists VALUES (1, ['a', 'x'], 'a'), (2, ['A', 'X'], 'A'), (3, ['b'], 'b'), (4, NULL, NULL), (5, ['B', 'y', 'z'], '7'), (6, ['a', 'X'], 'A');
+
+# cast_to_type has no TRY form. The cast is written to the type without its collations, below cast_to_type.
+query TT
+EXPLAIN (SQL) SELECT TRY_CAST(l AS VARCHAR('nocase')[2]) FROM lists;
+----
+sql	<REGEX>:.*cast_to_type\(TRY_CAST\(r0.column1 AS VARCHAR\s*\[2\]\).*COLLATE nocase.*
+
+# a TRY_CAST to a type without a collation keeps its text
+query TT
+EXPLAIN (SQL) SELECT TRY_CAST(l AS VARCHAR[2]) FROM lists;
+----
+sql	<!REGEX>:.*cast_to_type.*
+
+statement ok
+SET debug_verify_statement='explain_sql_strict';
+
+query IT
+SELECT k, TRY_CAST(l AS VARCHAR('nocase')[2]) FROM lists ORDER BY k;
+----
+1	[a, x]
+2	[A, X]
+3	NULL
+4	NULL
+5	NULL
+6	[a, X]
+
+# the result compares under the collation
+query I
+SELECT count(*) FROM (SELECT DISTINCT TRY_CAST(l AS VARCHAR('nocase')[2]) FROM lists);
+----
+2
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT TRY_CAST(l AS VARCHAR[2]) FROM lists);
+----
+4
+
+query I
+SELECT count(*) FROM lists a JOIN lists b ON TRY_CAST(a.l AS VARCHAR('nocase')[2]) = TRY_CAST(b.l AS VARCHAR('nocase')[2]);
+----
+9
+
+query I
+SELECT count(*) FROM lists a JOIN lists b ON TRY_CAST(a.l AS VARCHAR[2]) = TRY_CAST(b.l AS VARCHAR[2]);
+----
+3
+
+# a binary collation is stated as well
+query III
+SELECT k, list_position(TRY_CAST(l AS VARCHAR('nocase')[2]), 'X'), list_position(TRY_CAST(l AS VARCHAR('C')[2]), 'X') FROM lists ORDER BY k;
+----
+1	2	NULL
+2	2	2
+3	NULL	NULL
+4	NULL	NULL
+5	NULL	NULL
+6	2	2
+
+# a collation of two names
+query IT
+SELECT k, TRY_CAST(l AS VARCHAR('nocase.noaccent')[2])[1] = 'A' FROM lists ORDER BY k;
+----
+1	true
+2	true
+3	NULL
+4	NULL
+5	NULL
+6	true
+
+# a list from another element type, a struct member, the values of a map
+query IT
+SELECT k, TRY_CAST([k % 2, 7] AS VARCHAR('nocase')[]) FROM lists ORDER BY k;
+----
+1	[1, 7]
+2	[0, 7]
+3	[1, 7]
+4	[0, 7]
+5	[1, 7]
+6	[0, 7]
+
+query IT
+SELECT k, TRY_CAST(ROW(s, k) AS STRUCT(a VARCHAR('nocase'), n TINYINT)) FROM lists ORDER BY k;
+----
+1	{'a': a, 'n': 1}
+2	{'a': A, 'n': 2}
+3	{'a': b, 'n': 3}
+4	{'a': NULL, 'n': 4}
+5	{'a': 7, 'n': 5}
+6	{'a': A, 'n': 6}
+
+query IT
+SELECT k, TRY_CAST(map([k], [s]) AS MAP(TINYINT, VARCHAR('nocase'))) FROM lists ORDER BY k;
+----
+1	{1=a}
+2	{2=A}
+3	{3=b}
+4	{4=NULL}
+5	{5=7}
+6	{6=A}
+
+# the elements that do not cast are NULL
+query IT
+SELECT k, TRY_CAST(l AS STRUCT(a VARCHAR('nocase'))[]) FROM lists ORDER BY k;
+----
+1	[NULL, NULL]
+2	[NULL, NULL]
+3	[NULL]
+4	NULL
+5	[NULL, NULL, NULL]
+6	[NULL, NULL]
