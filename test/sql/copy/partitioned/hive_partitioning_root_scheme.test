@@ -1,0 +1,100 @@
+# name: test/sql/copy/partitioned/hive_partitioning_root_scheme.test
+# description: hive_partitioning_root with names that carry a scheme and an authority
+# group: [partitioned]
+
+require parquet
+
+# the debug file system serves "debugfs://<path>" from the local file system and names its files with the prefix
+require debug_fs
+
+# the path behind the prefix is relative and its first component is the authority of the name: with "\" in the
+# names of the local files the authority would be the whole path
+require notwindows
+
+query I
+SELECT count(*) FROM glob('debugfs://data/parquet-testing/hive-partitioning/simple/*/*/test.parquet') WHERE file LIKE 'debugfs://data/parquet-testing/hive-partitioning/simple/part=%/date=%/test.parquet';
+----
+2
+
+query III
+SELECT id, part, date FROM read_parquet('debugfs://data/parquet-testing/hive-partitioning/simple/*/*/test.parquet') ORDER BY id;
+----
+1	a	2012-01-01
+2	b	2013-01-01
+
+# below the root "part=a" only the date is a partition
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM read_parquet('debugfs://data/parquet-testing/hive-partitioning/simple/part=a/*/test.parquet', hive_partitioning_root = 'debugfs://data/parquet-testing/hive-partitioning/simple/part=a')) ORDER BY column_name;
+----
+date	DATE
+id	INTEGER
+value	VARCHAR
+
+# a file given by its name
+query II
+SELECT id, date FROM read_parquet('debugfs://data/parquet-testing/hive-partitioning/simple/part=a/date=2012-01-01/test.parquet', hive_partitioning_root = 'debugfs://data/parquet-testing/hive-partitioning/simple/part=a');
+----
+1	2012-01-01
+
+# the root that ends at the authority
+query III
+SELECT id, part, date FROM read_parquet('debugfs://data/parquet-testing/hive-partitioning/simple/*/*/test.parquet', hive_partitioning_root = 'debugfs://data') ORDER BY id;
+----
+1	a	2012-01-01
+2	b	2013-01-01
+
+# the scheme is compared without its case, "." and repeated separators are no components
+query II
+SELECT id, date FROM read_parquet('debugfs://data/parquet-testing/hive-partitioning/simple/part=a/*/test.parquet', hive_partitioning_root = 'DEBUGFS://data/./parquet-testing//hive-partitioning/simple/part=a/');
+----
+1	2012-01-01
+
+# the authority is compared with its case
+statement error
+SELECT * FROM read_parquet('debugfs://data/parquet-testing/hive-partitioning/simple/part=a/*/test.parquet', hive_partitioning_root = 'debugfs://Data/parquet-testing/hive-partitioning/simple/part=a');
+----
+is not below the hive_partitioning_root
+
+# another authority
+statement error
+SELECT * FROM read_parquet('debugfs://data/parquet-testing/hive-partitioning/simple/part=a/*/test.parquet', hive_partitioning_root = 'debugfs://other/parquet-testing/hive-partitioning/simple/part=a');
+----
+is not below the hive_partitioning_root
+
+# an authority that the file's authority starts with
+statement error
+SELECT * FROM read_parquet('debugfs://data/parquet-testing/hive-partitioning/simple/part=a/*/test.parquet', hive_partitioning_root = 'debugfs://dat/parquet-testing/hive-partitioning/simple/part=a');
+----
+is not below the hive_partitioning_root
+
+# another scheme
+statement error
+SELECT * FROM read_parquet('debugfs://data/parquet-testing/hive-partitioning/simple/part=a/*/test.parquet', hive_partitioning_root = 'otherfs://data/parquet-testing/hive-partitioning/simple/part=a');
+----
+is not below the hive_partitioning_root
+
+# no scheme: the authority as the first directory of a relative name
+statement error
+SELECT * FROM read_parquet('debugfs://data/parquet-testing/hive-partitioning/simple/part=a/*/test.parquet', hive_partitioning_root = 'data/parquet-testing/hive-partitioning/simple/part=a');
+----
+is not below the hive_partitioning_root
+
+# no scheme and no authority: the components of the name as an absolute path
+statement error
+SELECT * FROM read_parquet('debugfs://data/parquet-testing/hive-partitioning/simple/part=a/*/test.parquet', hive_partitioning_root = '/parquet-testing/hive-partitioning/simple/part=a');
+----
+is not below the hive_partitioning_root
+
+# the files are pruned by the partitions below the root
+statement ok
+SET profiling_renderer_settings = MAP {'operator_casing': 'upper'};
+
+query II
+EXPLAIN SELECT id FROM read_parquet('debugfs://data/parquet-testing/hive-partitioning/simple/*/*/test.parquet', hive_partitioning_root = 'debugfs://data/parquet-testing/hive-partitioning') WHERE part = 'b';
+----
+physical_plan	<REGEX>:.*File Filters:.*Scanning Files:.*1\/2.*
+
+query I
+SELECT id FROM read_parquet('debugfs://data/parquet-testing/hive-partitioning/simple/*/*/test.parquet', hive_partitioning_root = 'debugfs://data/parquet-testing/hive-partitioning') WHERE part = 'b';
+----
+2
