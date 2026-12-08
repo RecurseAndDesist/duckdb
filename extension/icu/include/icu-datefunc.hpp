@@ -164,12 +164,11 @@ struct ICUDateFunc {
 	//! Initializes a CalendarCacheState from the function's BindData
 	static void InitCalendarCache(cxx::ScalarFunction::InitInput &input);
 
-	//! The init data of `InitTransactionStart`
+	//! The init data of `InitTransactionStart`: the start of the context's transaction, which `current_timestamp`
+	//! returns
 	struct TransactionStart {
 		timestamp_tz_t value;
 	};
-	//! The start of the context's transaction, which `current_timestamp` returns
-	static timestamp_tz_t TransactionStartTime(cxx::Context &context);
 	//! Initializes a TransactionStart, once per execution of the query
 	static void InitTransactionStart(cxx::ScalarFunction::InitInput &input);
 

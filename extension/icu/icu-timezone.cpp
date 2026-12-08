@@ -437,7 +437,7 @@ struct ICUToNaiveTimestamp : public ICUDateFunc {
 //===--------------------------------------------------------------------===//
 struct ICULocalTimestampFunc : public ICUDateFunc {
 	struct BindDataNow : public BindData {
-		explicit BindDataNow(cxx::Context &context) : BindData(context), now(TransactionStartTime(context)) {
+		explicit BindDataNow(cxx::Context &context) : BindData(context), now(context.GetCurrentTimestamp()) {
 		}
 
 		bool operator==(const BindDataNow &other) const {
