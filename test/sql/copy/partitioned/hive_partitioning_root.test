@@ -1,0 +1,757 @@
+# name: test/sql/copy/partitioned/hive_partitioning_root.test
+# description: hive_partitioning_root: partitions are parsed only from the part of a path below the root
+# group: [partitioned]
+
+require parquet
+
+statement ok
+SET profiling_renderer_settings = MAP {'operator_casing': 'upper'};
+
+# the directories above the table are named like partitions: "year" is no column of the table, "part" is one
+# (a partitioned COPY does not create the parents of its target, the first COPY does)
+statement ok
+COPY (SELECT 2024 AS year, 9 AS part, 0 AS other) TO '{TEST_DIR}/hive_root' (FORMAT csv, PARTITION_BY (year, part));
+
+statement ok
+COPY (SELECT i AS id, i % 2 AS part FROM range(4) t(i)) TO '{TEST_DIR}/hive_root/year=2024/part=9/sales' (FORMAT parquet, PARTITION_BY (part));
+
+# without a root every "key=value" component of the path is a partition, and the first value of a key is kept
+query III
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet') ORDER BY id;
+----
+0	9	2024
+1	9	2024
+2	9	2024
+3	9	2024
+
+query II
+EXPLAIN SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet') WHERE part = 1;
+----
+physical_plan	<REGEX>:.*File Filters:.*part = 1.*Scanning Files:.*0\/2.*
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet') WHERE part = 1;
+----
+0
+
+# with the root only the table's own partitions are left
+query II
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales') ORDER BY id;
+----
+0	0
+1	1
+2	0
+3	1
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales')) ORDER BY column_name;
+----
+id	BIGINT
+part	BIGINT
+
+# the root may end in a separator, and either separator matches the other
+query II
+SELECT id, part FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales/') ORDER BY id;
+----
+0	0
+1	1
+2	0
+3	1
+
+query II
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = replace('{TEST_DIR}/hive_root/year=2024/part=9/sales', '/', chr(92))) ORDER BY id;
+----
+0	0
+1	1
+2	0
+3	1
+
+# a root further up keeps the components below it: "part=9" still comes first
+query II
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024') ORDER BY id;
+----
+0	9
+1	9
+2	9
+3	9
+
+# types: detected from the values below the root, or given
+query III
+SELECT id, part, typeof(part) FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales', hive_types = {'part': 'TINYINT'}) ORDER BY id;
+----
+0	0	TINYINT
+1	1	TINYINT
+2	0	TINYINT
+3	1	TINYINT
+
+query III
+SELECT id, part, typeof(part) FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales', hive_types_autocast = false) ORDER BY id;
+----
+0	0	VARCHAR
+1	1	VARCHAR
+2	0	VARCHAR
+3	1	VARCHAR
+
+# a component of the root is no partition that hive_types could name
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales', hive_types = {'year': 'INTEGER'});
+----
+Unknown hive_type: "year" does not appear to be a partition
+
+# a filter on the partition prunes the files by the table's values
+query II
+EXPLAIN SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales') WHERE part = 1;
+----
+physical_plan	<REGEX>:.*File Filters:.*part = 1.*Scanning Files:.*1\/2.*
+
+query II
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales') WHERE part = 1 ORDER BY id;
+----
+1	1
+3	1
+
+query II
+EXPLAIN SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales') WHERE part = 9;
+----
+physical_plan	<REGEX>:.*File Filters:.*part = 9.*Scanning Files:.*0\/2.*
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales') WHERE part = 9;
+----
+0
+
+# the keys of a join's build side filter the files while the query runs: one of the two files is read
+statement ok
+CREATE TABLE hive_root_build AS SELECT 1 AS part;
+
+query II
+EXPLAIN (ANALYZE, FORMAT json) SELECT id, part FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales') JOIN hive_root_build USING (part) ORDER BY id;
+----
+analyzed_plan	<REGEX>:(?s).*"Dynamic Filters": "\(part = 1\)".*"Total Files Read": "1".*
+
+query II
+SELECT id, part FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales') JOIN hive_root_build USING (part) ORDER BY id;
+----
+1	1
+3	1
+
+# without the root the same filter meets "part=9" in both paths
+query II
+SELECT id, part FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet') JOIN hive_root_build USING (part) ORDER BY id;
+----
+
+statement ok
+DROP TABLE hive_root_build;
+
+# the file name is the whole path as before, and takes part in file pruning beside the partition
+query III
+SELECT id, part, replace(filename, chr(92), '/') LIKE '%/hive_root/year=2024/part=9/sales/part=' || part || '/data_0.parquet'
+FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales', filename = true) ORDER BY id;
+----
+0	0	true
+1	1	true
+2	0	true
+3	1	true
+
+query II
+EXPLAIN SELECT id FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales', filename = true) WHERE part = 0 AND filename LIKE '%part=9%';
+----
+physical_plan	<REGEX>:.*File Filters:.*Scanning Files:.*1\/2.*
+
+query I
+SELECT id FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales', filename = true) WHERE part = 0 AND filename LIKE '%part=9%' ORDER BY id;
+----
+0
+2
+
+# a list of files, and union_by_name
+query II
+SELECT * FROM read_parquet(['{TEST_DIR}/hive_root/year=2024/part=9/sales/part=0/data_0.parquet', '{TEST_DIR}/hive_root/year=2024/part=9/sales/part=1/data_0.parquet'], hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales') ORDER BY id;
+----
+0	0
+1	1
+2	0
+3	1
+
+query II
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales', union_by_name = true) ORDER BY id;
+----
+0	0
+1	1
+2	0
+3	1
+
+# no component below the root: no partition column
+query I
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/part=1/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales/part=1') ORDER BY id;
+----
+1
+3
+
+# the root is a directory: a file is not below itself
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/part=1/data_0.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales/part=1/data_0.parquet') ORDER BY id;
+----
+is not below the hive_partitioning_root
+
+# the root asks for hive partitioning, as hive_types does
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales', hive_partitioning = false);
+----
+cannot disable hive_partitioning when hive_partitioning_root is given
+
+# a given schema is not searched for partitions unless they are asked for: the root asks
+query I
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', "schema" = MAP {'id': {'name': 'id', 'type': 'BIGINT', 'default_value': NULL}}) ORDER BY id;
+----
+0
+1
+2
+3
+
+query III
+SELECT id, part, typeof(part) FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', "schema" = MAP {'id': {'name': 'id', 'type': 'BIGINT', 'default_value': NULL}}, hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales') ORDER BY id;
+----
+0	0	BIGINT
+1	1	BIGINT
+2	0	BIGINT
+3	1	BIGINT
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', "schema" = MAP {'id': {'name': 'id', 'type': 'BIGINT', 'default_value': NULL}}, hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales', hive_partitioning = false);
+----
+cannot disable hive_partitioning when hive_partitioning_root is given
+
+# a scan that declares its schema lists every partition: with the root those are the table's
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', bound_schema = {'id': 'BIGINT', 'part': 'BIGINT'}, hive_partitioning = true, hive_types = {'part': 'BIGINT'}, hive_types_autocast = false);
+----
+'bound_schema' requires hive_types for every Hive partition column
+
+query II
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', bound_schema = {'id': 'BIGINT', 'part': 'BIGINT'}, hive_partitioning = true, hive_types = {'part': 'BIGINT'}, hive_types_autocast = false, hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales') ORDER BY id;
+----
+0	0
+1	1
+2	0
+3	1
+
+# every file has to lie below the root, which is compared by whole path components
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales/part=0');
+----
+is not below the hive_partitioning_root
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sal');
+----
+is not below the hive_partitioning_root
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/Sales');
+----
+is not below the hive_partitioning_root
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = NULL);
+----
+Cannot use NULL as argument for "hive_partitioning_root"
+
+# the root is a string: another value is not turned into one
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = 42);
+----
+'hive_partitioning_root' only accepts a VARCHAR, but 'INTEGER' was provided
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = ['{TEST_DIR}/hive_root/year=2024/part=9/sales']);
+----
+'hive_partitioning_root' only accepts a VARCHAR, but 'VARCHAR[]' was provided
+
+# an empty root is refused, like an empty hive_types: it is not a way to parse the whole path
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', hive_partitioning_root = '');
+----
+'hive_partitioning_root' cannot be empty
+
+# the glob of a pattern names its files without ".", repeated separators and "..", so the root is read the same way:
+# a root spelled like the start of the pattern is the root of the pattern's files
+query II
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/./year=2024//part=9/other/../sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/./year=2024//part=9/other/../sales') ORDER BY id;
+----
+0	0
+1	1
+2	0
+3	1
+
+# a directory given without a glob is searched like a pattern
+query II
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/./year=2024/part=9/sales', hive_partitioning_root = '{TEST_DIR}/hive_root/./year=2024/part=9/sales') ORDER BY id;
+----
+0	0
+1	1
+2	0
+3	1
+
+# a file given by its name keeps its spelling, and is compared by its components as well
+query II
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/./year=2024//part=9/sales/part=1/data_0.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales') ORDER BY id;
+----
+1	1
+3	1
+
+# so one root serves a list that holds a file name and a pattern, however each of them is spelled
+query II
+SELECT * FROM read_parquet(['{TEST_DIR}/hive_root/./year=2024/part=9/sales/part=0/data_0.parquet', '{TEST_DIR}/hive_root/./year=2024/part=9/sales/part=1/*.parquet'], hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales') ORDER BY id;
+----
+0	0
+1	1
+2	0
+3	1
+
+# relative names: the working directory of the tests holds "data"
+query III
+SELECT id, date, typeof(date) FROM read_parquet('./data/parquet-testing/hive-partitioning/simple/part=a/*/test.parquet', hive_partitioning_root = './data/parquet-testing/hive-partitioning/simple/part=a') ORDER BY id;
+----
+1	2012-01-01	DATE
+
+query III
+SELECT id, part, date FROM read_parquet(['./data/parquet-testing/hive-partitioning/simple/part=a/date=2012-01-01/test.parquet', './data/parquet-testing/hive-partitioning/simple/part=b/*/test.parquet'], hive_partitioning_root = './data/parquet-testing/hive-partitioning/simple') ORDER BY id;
+----
+1	a	2012-01-01
+2	b	2013-01-01
+
+# "." is the working directory: a relative name lies below it
+query III
+SELECT id, part, date FROM read_parquet('data/parquet-testing/hive-partitioning/simple/*/*/test.parquet', hive_partitioning_root = '.') ORDER BY id;
+----
+1	a	2012-01-01
+2	b	2013-01-01
+
+# unless it leaves it: ".." after the components of the root is no directory below the root
+statement error
+SELECT * FROM read_parquet('../' || parse_filename('{WORKING_DIR}') || '/data/parquet-testing/hive-partitioning/simple/*/*/test.parquet', hive_partitioning_root = '.');
+----
+is not below the hive_partitioning_root
+
+# also after the components of a root that has some: the root ".." does not hold a name that starts with "../.."
+statement error
+SELECT * FROM read_parquet('../../' || parse_filename(parse_dirpath('{WORKING_DIR}')) || '/' || parse_filename('{WORKING_DIR}') || '/data/parquet-testing/hive-partitioning/simple/*/*/test.parquet', hive_partitioning_root = '..');
+----
+is not below the hive_partitioning_root
+
+# a root that starts with ".." is the root of the names that start with it
+query III
+SELECT id, part, date FROM read_parquet('../' || parse_filename('{WORKING_DIR}') || '/data/parquet-testing/hive-partitioning/simple/*/*/test.parquet', hive_partitioning_root = '..') ORDER BY id;
+----
+1	a	2012-01-01
+2	b	2013-01-01
+
+query II
+SELECT id, date FROM read_parquet('../' || parse_filename('{WORKING_DIR}') || '/data/parquet-testing/hive-partitioning/simple/*/*/test.parquet', hive_partitioning_root = '../' || parse_filename('{WORKING_DIR}') || '/data/parquet-testing/hive-partitioning/simple/part=a/..') ORDER BY id;
+----
+1	2012-01-01
+2	2013-01-01
+
+# nothing is asked of the file system: a relative root is not the root of an absolute name, nor the reverse
+statement error
+SELECT * FROM read_parquet('{WORKING_DIR}/data/parquet-testing/hive-partitioning/simple/*/*/test.parquet', hive_partitioning_root = 'data/parquet-testing/hive-partitioning/simple');
+----
+is not below the hive_partitioning_root
+
+statement error
+SELECT * FROM read_parquet('data/parquet-testing/hive-partitioning/simple/*/*/test.parquet', hive_partitioning_root = '{WORKING_DIR}/data/parquet-testing/hive-partitioning/simple');
+----
+is not below the hive_partitioning_root
+
+# the comparison is one of directories, not of text: ".." leaves the root
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/part=0/../part=1/data_0.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales/part=0');
+----
+is not below the hive_partitioning_root
+
+query II
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/part=0/../part=1/data_0.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales') ORDER BY id;
+----
+1	1
+3	1
+
+# the root is expanded like a file name: the home directory
+statement ok
+SET home_directory = '{TEST_DIR}/hive_root/year=2024';
+
+query II
+SELECT * FROM read_parquet('~/part=9/sales/*/*.parquet', hive_partitioning_root = '~/part=9/sales') ORDER BY id;
+----
+0	0
+1	1
+2	0
+3	1
+
+query II
+SELECT * FROM read_parquet('~/part=9/sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales') ORDER BY id;
+----
+0	0
+1	1
+2	0
+3	1
+
+statement ok
+RESET home_directory;
+
+# the files of a relative pattern are found below the directories of file_search_path and are named with them: the
+# root is spelled like the files the scan returns, not like the pattern
+statement ok
+COPY (SELECT i + 10 AS id, i % 2 AS part FROM range(4) t(i)) TO '{TEST_DIR}/hive_root/year=2024/sales' (FORMAT parquet, PARTITION_BY (part));
+
+statement ok
+SET file_search_path = '{TEST_DIR}/hive_root/year=2024/part=9';
+
+query III
+SELECT * FROM read_parquet('sales/*/*.parquet') ORDER BY id;
+----
+0	9	2024
+1	9	2024
+2	9	2024
+3	9	2024
+
+query II
+SELECT * FROM read_parquet('sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales') ORDER BY id;
+----
+0	0
+1	1
+2	0
+3	1
+
+query II
+EXPLAIN SELECT * FROM read_parquet('sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales') WHERE part = 1;
+----
+physical_plan	<REGEX>:.*File Filters:.*part = 1.*Scanning Files:.*1\/2.*
+
+query II
+SELECT * FROM read_parquet('sales/part=1/data_0.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales/') ORDER BY id;
+----
+1	1
+3	1
+
+statement error
+SELECT * FROM read_parquet('sales/*/*.parquet', hive_partitioning_root = 'sales');
+----
+<REGEX>:.*is not below the hive_partitioning_root "sales".*
+
+# two search paths: the files of one pattern lie below two directories, and a root that names one of the tables does
+# not hold the files of the other
+statement ok
+SET file_search_path = '{TEST_DIR}/hive_root/year=2024/part=9,{TEST_DIR}/hive_root/year=2024';
+
+query I
+SELECT count(*) FROM read_parquet('sales/*/*.parquet');
+----
+8
+
+statement error
+SELECT * FROM read_parquet('sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales');
+----
+is not below the hive_partitioning_root
+
+statement error
+SELECT * FROM read_parquet('sales/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/sales');
+----
+is not below the hive_partitioning_root
+
+statement error
+SELECT * FROM read_parquet('sales/*/*.parquet', hive_partitioning_root = 'sales');
+----
+is not below the hive_partitioning_root
+
+# a relative root is relative to the working directory, while the files of a relative pattern are named with the
+# search directory. "data/hive_root/p=9" holds a directory "data/hive_root" of its own, so with that search path the
+# root "data/hive_root" names two directories that hold the files: below the outer one "p" is 9 and below the inner
+# one it is the table's key. The names do not tell which one is meant
+statement ok
+SET file_search_path = 'data/hive_root/p=9';
+
+query II
+SELECT id, p FROM read_parquet('data/hive_root/*/f.parquet') ORDER BY id;
+----
+1	9
+2	9
+
+statement error
+SELECT id, p FROM read_parquet('data/hive_root/*/f.parquet', hive_partitioning_root = 'data/hive_root');
+----
+<REGEX>:.*The hive_partitioning_root "data/hive_root" is ambiguous for file.*it lies below "data/hive_root" in the working directory and below "data/hive_root/p=9/data/hive_root" in a directory of file_search_path.*
+
+statement error
+SELECT id FROM read_parquet('data/hive_root/*/f.parquet', hive_partitioning_root = 'data/hive_root') WHERE p = 1;
+----
+is ambiguous for file
+
+statement error
+SELECT id, p FROM read_parquet('data/hive_root/*/f.parquet', hive_partitioning_root = './data/hive_root');
+----
+is ambiguous for file
+
+statement error
+SELECT id, p FROM read_parquet('data/hive_root/p=1/f.parquet', hive_partitioning_root = 'data/hive_root');
+----
+is ambiguous for file
+
+statement error
+SELECT id, p FROM read_csv('data/hive_root/*/f.csv', hive_partitioning_root = 'data/hive_root');
+----
+is ambiguous for file
+
+# "." is the working directory or the search directory
+statement error
+SELECT id, p FROM read_parquet('data/hive_root/*/f.parquet', hive_partitioning_root = '.');
+----
+<REGEX>:.*The hive_partitioning_root "\." is ambiguous for file.*below "data/hive_root/p=9" in a directory of file_search_path.*
+
+# the root named with the search directory is the inner one
+query II
+SELECT id, p FROM read_parquet('data/hive_root/*/f.parquet', hive_partitioning_root = 'data/hive_root/p=9/data/hive_root') ORDER BY id;
+----
+1	1
+2	2
+
+# a root that holds the files in one of the two places only: the search directory holds them, and has no
+# directory "data/hive_root/p=9" of its own that does
+query II
+SELECT id, p FROM read_parquet('data/hive_root/*/f.parquet', hive_partitioning_root = 'data/hive_root/p=9') ORDER BY id;
+----
+1	1
+2	2
+
+statement ok
+SET file_search_path = './data/hive_root/p=9';
+
+statement error
+SELECT id, p FROM read_parquet('data/hive_root/*/f.parquet', hive_partitioning_root = 'data/hive_root');
+----
+is ambiguous for file
+
+# a search directory that the root starts with
+statement ok
+SET file_search_path = 'data/hive_root/p=9/data';
+
+query II
+SELECT id, p FROM read_parquet('hive_root/*/f.parquet', hive_partitioning_root = 'data/hive_root/p=9/data/hive_root') ORDER BY id;
+----
+1	1
+2	2
+
+# the working directory as a search directory: both names of the root are one directory
+statement ok
+SET file_search_path = '.';
+
+query II
+SELECT id, p FROM read_parquet('data/hive_root/p=9/data/hive_root/*/f.parquet', hive_partitioning_root = 'data/hive_root/p=9/data/hive_root') ORDER BY id;
+----
+1	1
+2	2
+
+# absolute names tell the two directories apart
+statement ok
+SET file_search_path = '{WORKING_DIR}/data/hive_root/p=9';
+
+statement error
+SELECT id, p FROM read_parquet('data/hive_root/*/f.parquet', hive_partitioning_root = 'data/hive_root');
+----
+is not below the hive_partitioning_root
+
+query II
+SELECT id, p FROM read_parquet('data/hive_root/*/f.parquet', hive_partitioning_root = '{WORKING_DIR}/data/hive_root') ORDER BY id;
+----
+1	9
+2	9
+
+query II
+SELECT id, p FROM read_parquet('data/hive_root/*/f.parquet', hive_partitioning_root = '{WORKING_DIR}/data/hive_root/p=9/data/hive_root') ORDER BY id;
+----
+1	1
+2	2
+
+statement ok
+RESET file_search_path;
+
+# nothing is detected with a root: two tables with different partitions, below directories that name both, are
+# partitioned alike without the root and are a mismatch with it
+statement ok
+COPY (SELECT 'abc' AS k, 2 AS j, 0 AS other) TO '{TEST_DIR}/hive_root_mixed' (FORMAT csv, PARTITION_BY (k, j));
+
+statement ok
+COPY (SELECT 5 AS k, 10 AS id) TO '{TEST_DIR}/hive_root_mixed/k=abc/j=2/a' (FORMAT parquet, PARTITION_BY (k));
+
+statement ok
+COPY (SELECT 6 AS j, 20 AS id) TO '{TEST_DIR}/hive_root_mixed/k=abc/j=2/b' (FORMAT parquet, PARTITION_BY (j));
+
+query III
+SELECT id, j, k FROM read_parquet('{TEST_DIR}/hive_root_mixed/k=abc/j=2/*/*/*.parquet') ORDER BY id;
+----
+10	2	abc
+20	2	abc
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root_mixed/k=abc/j=2/*/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root_mixed/k=abc/j=2');
+----
+<REGEX>:.*Binder Error.*Hive partition mismatch between file.*
+
+# the type of a partition is detected from its values below the root
+query III
+SELECT id, k, typeof(k) FROM read_parquet('{TEST_DIR}/hive_root_mixed/k=abc/j=2/a/*/*.parquet');
+----
+10	abc	VARCHAR
+
+query III
+SELECT id, k, typeof(k) FROM read_parquet('{TEST_DIR}/hive_root_mixed/k=abc/j=2/a/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root_mixed/k=abc/j=2/a');
+----
+10	5	BIGINT
+
+# CSV
+statement ok
+COPY (SELECT i AS id, i % 2 AS part FROM range(4) t(i)) TO '{TEST_DIR}/hive_root/year=2024/part=9/sales_csv' (FORMAT csv, PARTITION_BY (part));
+
+query III
+SELECT * FROM read_csv('{TEST_DIR}/hive_root/year=2024/part=9/sales_csv/*/*.csv') ORDER BY id;
+----
+0	9	2024
+1	9	2024
+2	9	2024
+3	9	2024
+
+query II
+SELECT * FROM read_csv('{TEST_DIR}/hive_root/year=2024/part=9/sales_csv/*/*.csv', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales_csv') ORDER BY id;
+----
+0	0
+1	1
+2	0
+3	1
+
+statement error
+SELECT * FROM read_csv('{TEST_DIR}/hive_root/year=2024/part=9/sales_csv/*/*.csv', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales');
+----
+is not below the hive_partitioning_root
+
+# COPY ... FROM has no hive partitioning and does not take the option
+statement ok
+CREATE TABLE hive_root_copy (id BIGINT);
+
+statement error
+COPY hive_root_copy FROM '{TEST_DIR}/hive_root/year=2024/part=9/sales_csv/part=1/data_0.csv' (FORMAT csv, HEADER, hive_partitioning_root '{TEST_DIR}/hive_root/year=2024/part=9/sales_csv');
+----
+Unrecognized option "hive_partitioning_root"
+
+statement ok
+DROP TABLE hive_root_copy;
+
+# sniff_csv takes the options of read_csv and reports the columns of the file: the partition options are checked
+# and do not change its answer
+query I
+SELECT Columns FROM sniff_csv('{TEST_DIR}/hive_root/year=2024/part=9/sales_csv/part=1/data_0.csv');
+----
+[{'name': id, 'type': BIGINT}]
+
+query I
+SELECT Columns FROM sniff_csv('{TEST_DIR}/hive_root/year=2024/part=9/sales_csv/part=1/data_0.csv', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales_csv');
+----
+[{'name': id, 'type': BIGINT}]
+
+# a NULL partition below the root
+statement ok
+COPY (SELECT i AS id, CASE WHEN i % 2 = 0 THEN NULL ELSE i END AS k FROM range(4) t(i)) TO '{TEST_DIR}/hive_root/year=2024/part=9/nulls' (FORMAT parquet, PARTITION_BY (k));
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/hive_root/year=2024/part=9/nulls/k=__HIVE_DEFAULT_PARTITION__/*.parquet');
+----
+1
+
+query III
+SELECT id, k, typeof(k) FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/nulls/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/nulls') ORDER BY id;
+----
+0	NULL	BIGINT
+1	1	BIGINT
+2	NULL	BIGINT
+3	3	BIGINT
+
+query II
+EXPLAIN SELECT id FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/nulls/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/nulls') WHERE k IS NULL;
+----
+physical_plan	<REGEX>:.*File Filters:.*Scanning Files:.*1\/3.*
+
+query I
+SELECT id FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/nulls/*/*.parquet', hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/nulls') WHERE k IS NULL ORDER BY id;
+----
+0
+2
+
+# a key that occurs twice below the root: the first value is kept, as without a root
+query III
+SELECT id, value, x FROM read_parquet('{DATA_DIR}/parquet-testing/hive-partitioning/duplicate_names/*/*/test.parquet', hive_partitioning_root = '{DATA_DIR}/parquet-testing/hive-partitioning/duplicate_names') ORDER BY id;
+----
+1	value1	1
+2	value2	2
+
+# with the first of the two in the root the second one is the partition
+query III
+SELECT id, value, x FROM read_parquet('{DATA_DIR}/parquet-testing/hive-partitioning/duplicate_names/x=1/*/test.parquet', hive_partitioning_root = '{DATA_DIR}/parquet-testing/hive-partitioning/duplicate_names/x=1') ORDER BY id;
+----
+1	value1	2
+
+# a list with a file outside the root is an error when the scan is bound, also if a filter would prune that file
+statement error
+SELECT * FROM read_parquet(['{TEST_DIR}/hive_root/year=2024/part=9/sales/part=1/data_0.parquet', '{TEST_DIR}/hive_root/year=2024/part=9/nulls/k=1/data_0.parquet'], hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales');
+----
+is not below the hive_partitioning_root
+
+statement error
+EXPLAIN SELECT * FROM read_parquet(['{TEST_DIR}/hive_root/year=2024/part=9/sales/part=1/data_0.parquet', '{TEST_DIR}/hive_root/year=2024/part=9/nulls/k=1/data_0.parquet'], hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales') WHERE part = 1;
+----
+is not below the hive_partitioning_root
+
+# the options are not settled against each other when there is no file, as for hive_types
+query I
+SELECT column_name FROM (DESCRIBE SELECT * FROM read_parquet([]::VARCHAR[], allow_empty = true, hive_partitioning = false, hive_partitioning_root = '{TEST_DIR}/hive_root'));
+----
+empty
+
+# a declared schema still wants hive_partitioning spelled out, with a root as well
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/hive_root/year=2024/part=9/sales/*/*.parquet', bound_schema = {'id': 'BIGINT', 'part': 'BIGINT'}, hive_types = {'part': 'BIGINT'}, hive_types_autocast = false, hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales');
+----
+'bound_schema' requires explicit hive_partitioning=true or false
+
+# database files
+statement ok
+ATTACH '{TEST_DIR}/hive_root/year=2024/part=9/sales_csv/part=0/t.db' AS hive_root_db;
+
+statement ok
+CREATE TABLE hive_root_db.t AS SELECT i AS id FROM range(4) t(i) WHERE i % 2 = 0;
+
+statement ok
+DETACH hive_root_db;
+
+statement ok
+ATTACH '{TEST_DIR}/hive_root/year=2024/part=9/sales_csv/part=1/t.db' AS hive_root_db;
+
+statement ok
+CREATE TABLE hive_root_db.t AS SELECT i AS id FROM range(4) t(i) WHERE i % 2 = 1;
+
+statement ok
+DETACH hive_root_db;
+
+query III
+SELECT * FROM read_duckdb('{TEST_DIR}/hive_root/year=2024/part=9/sales_csv/*/t.db', hive_partitioning = true) ORDER BY id;
+----
+0	9	2024
+1	9	2024
+2	9	2024
+3	9	2024
+
+query II
+SELECT * FROM read_duckdb('{TEST_DIR}/hive_root/year=2024/part=9/sales_csv/*/t.db', hive_partitioning = true, hive_partitioning_root = '{TEST_DIR}/hive_root/year=2024/part=9/sales_csv') ORDER BY id;
+----
+0	0
+1	1
+2	0
+3	1

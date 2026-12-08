@@ -1,0 +1,83 @@
+# name: test/sql/copy/partitioned/hive_partitioning_root_paths.test
+# description: hive_partitioning_root with file URIs and with names that spell Windows paths
+# group: [partitioned]
+
+require parquet
+
+# a file URI needs an absolute path that starts with "/", and "\" is part of a file name only outside Windows
+require notwindows
+
+# the local file system names the files of a file URI without the scheme, and reads the root the same way
+query III
+SELECT id, date, typeof(date) FROM read_parquet('file://{WORKING_DIR}/data/parquet-testing/hive-partitioning/simple/part=a/*/test.parquet', hive_partitioning_root = 'file://{WORKING_DIR}/data/parquet-testing/hive-partitioning/simple/part=a');
+----
+1	2012-01-01	DATE
+
+query III
+SELECT id, date, typeof(date) FROM read_parquet('file://{WORKING_DIR}/data/parquet-testing/hive-partitioning/simple/part=a/date=2012-01-01/test.parquet', hive_partitioning_root = 'file:///{WORKING_DIR}/data/parquet-testing/hive-partitioning/simple/part=a/');
+----
+1	2012-01-01	DATE
+
+query III
+SELECT id, date, typeof(date) FROM read_parquet('file://{WORKING_DIR}/data/parquet-testing/hive-partitioning/simple/part=a/*/test.parquet', hive_partitioning_root = '{WORKING_DIR}/data/parquet-testing/hive-partitioning/simple/part=a');
+----
+1	2012-01-01	DATE
+
+statement error
+SELECT * FROM read_parquet('file://{WORKING_DIR}/data/parquet-testing/hive-partitioning/simple/part=a/*/test.parquet', hive_partitioning_root = 'file://{WORKING_DIR}/data/parquet-testing/hive-partitioning/simple/part=b');
+----
+is not below the hive_partitioning_root
+
+# a file URI given beside a relative pattern: the files are named absolutely and relatively, and no root names both
+statement error
+SELECT * FROM read_parquet(['file://{WORKING_DIR}/data/parquet-testing/hive-partitioning/simple/part=a/date=2012-01-01/test.parquet', 'data/parquet-testing/hive-partitioning/simple/part=b/*/test.parquet'], hive_partitioning_root = 'file://{WORKING_DIR}/data/parquet-testing/hive-partitioning/simple');
+----
+is not below the hive_partitioning_root
+
+statement error
+SELECT * FROM read_parquet(['file://{WORKING_DIR}/data/parquet-testing/hive-partitioning/simple/part=a/date=2012-01-01/test.parquet', 'data/parquet-testing/hive-partitioning/simple/part=b/*/test.parquet'], hive_partitioning_root = 'data/parquet-testing/hive-partitioning/simple');
+----
+is not below the hive_partitioning_root
+
+# a relative root with the components of an absolute name is another directory
+query I
+SELECT ltrim('{WORKING_DIR}/data', '/') != '{WORKING_DIR}/data';
+----
+true
+
+statement error
+SELECT * FROM read_parquet('{WORKING_DIR}/data/parquet-testing/hive-partitioning/simple/part=a/*/test.parquet', hive_partitioning_root = ltrim('{WORKING_DIR}/data/parquet-testing/hive-partitioning/simple/part=a', '/'));
+----
+is not below the hive_partitioning_root
+
+# one file whose name spells a Windows path: "\" is no separator for the file system here, but the partition scan
+# ends a path component at "\" as at "/" on every platform, and the root follows the scan: the root "data/k=7/sales"
+# holds a file whose name continues with "\p=1\f.parquet"
+statement ok
+COPY (SELECT 42 AS id) TO '{TEST_DIR}/C:\data\k=7\sales\p=1\f.parquet' (FORMAT parquet);
+
+query III
+SELECT id, k, p FROM read_parquet('{TEST_DIR}/C:\data\k=7\sales\p=1\f.parquet', hive_partitioning = true);
+----
+42	7	1
+
+query II
+SELECT id, p FROM read_parquet('{TEST_DIR}/C:\data\k=7\sales\p=1\f.parquet', hive_partitioning_root = '{TEST_DIR}/C:/data/k=7/sales');
+----
+42	1
+
+query III
+SELECT id, k, p FROM read_parquet('{TEST_DIR}/C:\data\k=7\sales\p=1\f.parquet', hive_partitioning_root = '{TEST_DIR}\C:\data');
+----
+42	7	1
+
+# the comparison keeps the case of a component, and compares whole components
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/C:\data\k=7\sales\p=1\f.parquet', hive_partitioning_root = '{TEST_DIR}/c:\data\k=7\sales');
+----
+is not below the hive_partitioning_root
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/C:\data\k=7\sales\p=1\f.parquet', hive_partitioning_root = '{TEST_DIR}/C:\data\k=7\sal');
+----
+is not below the hive_partitioning_root

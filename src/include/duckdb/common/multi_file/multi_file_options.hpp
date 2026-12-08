@@ -61,6 +61,14 @@ struct MultiFileOptions {
 	Value column_statistics;
 
 	case_insensitive_map_t<LogicalType> hive_types_schema;
+	//! (Optional) The directory the partitioned files lie below, given by the "hive_partitioning_root" option:
+	//! partitions are parsed only from the path components that follow it, see HivePartitioning::Parse. It is
+	//! expanded like the name of a file and compared with the names the scan returns. The files of a relative
+	//! pattern found through file_search_path are named with the search directory, so the root is spelled like
+	//! those names and not like the pattern. A relative root that holds a file in the working directory and
+	//! in a search directory is an error. Implies hive_partitioning. Not set when not given: partitions are
+	//! parsed from the whole path
+	HivePartitioningRoot hive_partitioning_root;
 
 	// Default/configurable name of the column containing the file names
 	static constexpr const char *DEFAULT_FILENAME_COLUMN = "filename";
@@ -71,10 +79,11 @@ struct MultiFileOptions {
 	DUCKDB_API void Serialize(Serializer &serializer) const;
 	DUCKDB_API static MultiFileOptions Deserialize(Deserializer &source);
 	DUCKDB_API void AddBatchInfo(BindInfo &bind_info) const;
-	//! Settle the hive partitioning options against each other and against the files: hive_types implies
-	//! hive_partitioning, and the type of a partition key the caller did not give is taken from the values
-	//! in the paths. With detect_partitioning, WHETHER the files are partitioned is taken from the paths
-	//! too; a caller that already knows the scan's schema passes false and asks for partitioning itself
+	//! Settle the hive partitioning options against each other and against the files: hive_types and
+	//! hive_partitioning_root imply hive_partitioning, and the type of a partition key the caller did not give is
+	//! taken from the values in the paths. With detect_partitioning, WHETHER the files are partitioned is taken
+	//! from the paths too; a caller that already knows the scan's schema passes false and asks for partitioning
+	//! itself
 	DUCKDB_API void AutoDetectHivePartitioning(MultiFileList &files, ClientContext &context,
 	                                           bool detect_partitioning = true);
 	DUCKDB_API static bool AutoDetectHivePartitioningInternal(MultiFileList &files, ClientContext &context);
@@ -83,6 +92,9 @@ struct MultiFileOptions {
 	DUCKDB_API LogicalType GetHiveLogicalType(const string &hive_partition_column) const;
 	DUCKDB_API Value GetHivePartitionValue(const string &base, const string &entry, ClientContext &context) const;
 	DUCKDB_API bool AnySet() const;
+	//! Set hive_partitioning_root from the name of a directory. search_directories are those of file_search_path
+	//! when the option is parsed. A deserialized plan has none: its files were compared with them when it was bound
+	DUCKDB_API void SetHivePartitioningRoot(string root, const vector<string> &search_directories = vector<string>());
 	DUCKDB_API void SetBoundSchema(const Value &value, ClientContext &context);
 	//! Validate owned declarations before binding or restoring even an empty file list.
 	DUCKDB_API void ValidateBoundSchema() const;

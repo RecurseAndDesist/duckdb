@@ -34,6 +34,7 @@ bool PushdownInternal(ClientContext &context, const MultiFileOptions &options, M
 		filter_info.column_map.insert({info.column_names[info.column_ids[i]], i});
 	}
 	filter_info.hive_enabled = options.hive_partitioning;
+	filter_info.hive_partitioning_root = options.hive_partitioning_root;
 	filter_info.filename_enabled = options.filename;
 	filter_info.filename_column = Identifier(options.filename_column);
 

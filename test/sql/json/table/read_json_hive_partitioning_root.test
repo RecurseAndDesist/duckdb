@@ -1,0 +1,74 @@
+# name: test/sql/json/table/read_json_hive_partitioning_root.test
+# description: hive_partitioning_root with the JSON readers
+# group: [table]
+
+require json
+
+statement ok
+SET profiling_renderer_settings = MAP {'operator_casing': 'upper'};
+
+# the directories above the table are named like partitions: "year" is no column of the table, "part" is one
+# (a partitioned COPY does not create the parents of its target, the first COPY does)
+statement ok
+COPY (SELECT 2024 AS year, 9 AS part, 0 AS other) TO '{TEST_DIR}/json_hive_root' (FORMAT csv, PARTITION_BY (year, part));
+
+statement ok
+COPY (SELECT i AS id, i % 2 AS part FROM range(4) t(i)) TO '{TEST_DIR}/json_hive_root/year=2024/part=9/sales' (FORMAT json, PARTITION_BY (part));
+
+query III
+SELECT * FROM read_json('{TEST_DIR}/json_hive_root/year=2024/part=9/sales/*/*.json') ORDER BY id;
+----
+0	9	2024
+1	9	2024
+2	9	2024
+3	9	2024
+
+query II
+SELECT * FROM read_json('{TEST_DIR}/json_hive_root/year=2024/part=9/sales/*/*.json', hive_partitioning_root = '{TEST_DIR}/json_hive_root/year=2024/part=9/sales') ORDER BY id;
+----
+0	0
+1	1
+2	0
+3	1
+
+query II
+EXPLAIN SELECT * FROM read_json('{TEST_DIR}/json_hive_root/year=2024/part=9/sales/*/*.json', hive_partitioning_root = '{TEST_DIR}/json_hive_root/year=2024/part=9/sales') WHERE part = 1;
+----
+physical_plan	<REGEX>:.*File Filters:.*part = 1.*Scanning Files:.*1\/2.*
+
+query III
+SELECT * FROM read_json_objects('{TEST_DIR}/json_hive_root/year=2024/part=9/sales/*/*.json', hive_partitioning = true) ORDER BY json;
+----
+{"id":0}	9	2024
+{"id":1}	9	2024
+{"id":2}	9	2024
+{"id":3}	9	2024
+
+query II
+SELECT * FROM read_json_objects('{TEST_DIR}/json_hive_root/year=2024/part=9/sales/*/*.json', hive_partitioning = true, hive_partitioning_root = '{TEST_DIR}/json_hive_root/year=2024/part=9/sales') ORDER BY json;
+----
+{"id":0}	0
+{"id":1}	1
+{"id":2}	0
+{"id":3}	1
+
+statement error
+SELECT * FROM read_json('{TEST_DIR}/json_hive_root/year=2024/part=9/sales/*/*.json', hive_partitioning_root = '{TEST_DIR}/json_hive_root/year=2024/part=9/sal');
+----
+is not below the hive_partitioning_root
+
+# a relative root that names a directory below the working directory and one below the search directory, which
+# both hold the files
+statement ok
+SET file_search_path = 'data/hive_root/p=9';
+
+statement error
+SELECT id, p FROM read_json('data/hive_root/*/f.json', hive_partitioning_root = 'data/hive_root');
+----
+is ambiguous for file
+
+query II
+SELECT id, p FROM read_json('data/hive_root/*/f.json', hive_partitioning_root = 'data/hive_root/p=9/data/hive_root') ORDER BY id;
+----
+1	1
+2	2

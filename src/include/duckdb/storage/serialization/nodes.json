@@ -885,8 +885,19 @@
         "id": 113,
         "name": "bound_schema",
         "type": "vector<MultiFileColumnDefinition>"
+      },
+      {
+        "id": 114,
+        "name": "hive_partitioning_root",
+        "type": "string",
+        "serialize_property": "hive_partitioning_root.ToString()"
       }
     ],
+    "methods": {
+      "SetHivePartitioningRoot": [
+        "hive_partitioning_root"
+      ]
+    },
     "pointer_type": "none"
   },
   {
