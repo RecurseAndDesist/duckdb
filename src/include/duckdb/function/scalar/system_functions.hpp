@@ -38,7 +38,7 @@ struct CombineFun {
 struct ToAggregateStateFun {
 	static constexpr const char *Name = "to_aggregate_state";
 	static constexpr const char *Parameters = "data,name,signature,constant_parameters,order_by";
-	static constexpr const char *Description = "Converts a value into the aggregate state of the aggregate function with the given name and signature. The type of the value must exactly match the state layout of the aggregate function. An optional fourth argument supplies constant parameter values (e.g. string_agg's separator) as a list with one entry per argument, using NULL for arguments that are not bound to a constant.";
+	static constexpr const char *Description = "Converts a value into the aggregate state of the aggregate function with the given name and signature. The type of the value must exactly match the state layout of the aggregate function. An optional fourth argument supplies constant parameter values (e.g. string_agg's separator) as a list with one entry per argument, using NULL for arguments that are not bound to a constant. A constant is cast to the argument type of the signature, except for a VARIANT: it keeps the type it holds, as the type of an aggregate state holds its constants, and has to bind as that argument of a call.";
 	static constexpr const char *Example = "to_aggregate_state({'count': 1, 'value': 42.0}, 'avg', ['DOUBLE'])";
 	static constexpr const char *Categories = "";
 
