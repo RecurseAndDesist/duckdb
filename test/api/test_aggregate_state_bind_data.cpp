@@ -142,7 +142,8 @@ void RegisterOffsetSumWithoutCombine(Connection &con) {
 // - STRICT is PLAIN for what a call binds to a DOUBLE parameter: a number, or the VARCHAR of a constant string. A
 //   constant of any other type is an internal error.
 // - SPECIALIZED is PLAIN and sets the type of every argument but the first to DOUBLE.
-enum class ConstSumKind : uint8_t { PLAIN, STRICT, SPECIALIZED };
+// - RECODED holds a DOUBLE as a DECIMAL(18,3) and every other constant as a DOUBLE: never under the type received.
+enum class ConstSumKind : uint8_t { PLAIN, STRICT, SPECIALIZED, RECODED };
 
 struct ConstSumBindData : public FunctionData {
 	ConstSumBindData(int64_t offset_p, unordered_map<idx_t, Value> held_p) : offset(offset_p), held(std::move(held_p)) {
@@ -199,6 +200,10 @@ unique_ptr<FunctionData> ConstSumBind(BindAggregateFunctionInput &input) {
 		default:
 			offset += 9000;
 			break;
+		}
+		if (KIND == ConstSumKind::RECODED) {
+			constant = constant.DefaultCastAs(type.id() == LogicalTypeId::DOUBLE ? LogicalType::DECIMAL(18, 3)
+			                                                                     : LogicalType::DOUBLE);
 		}
 		held.emplace(arg_idx, std::move(constant));
 	}
@@ -692,4 +697,30 @@ TEST_CASE("An aggregate state keeps the constant of an ANY parameter under the t
 	RequireBinderError(con, ConstSumFromSignature("any_or_varchar_const_sum", "0.5", {{"DOUBLE", "'0.5'"}}),
 	                   "any_or_varchar_const_sum(BIGINT, ANY): any_or_varchar_const_sum(BIGINT, STRING_LITERAL) does "
 	                   "not select it");
+}
+
+// approx_quantile holds a FLOAT and lttb a BIGINT whatever they are handed, so the text of their state types binds and
+// SQL shows this refusal with a pair written by hand only. No aggregate in the tree holds its constant under another
+// type each time it is bound.
+TEST_CASE("The SQL text of a state type is refused where the aggregate does not hold its constant again",
+          "[api][aggregate_function]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	RegisterConstSum(
+	    con, AggregateFunctionSet(ConstSumFunction<ConstSumKind::RECODED>("recoded_const_sum", {LogicalType::DOUBLE})));
+
+	// the call is handed a DECIMAL and its state type holds a DOUBLE, which finalize, combine and combine_aggr hand
+	// the bind callback
+	RequireBigint(con, "SELECT recoded_const_sum(v, 0.5) FROM (VALUES (1), (2), (3)) t(v)", 1011);
+	PackState(con, "recoded_const_sum(v, 0.5)");
+	RequireBigint(con, "SELECT finalize(w.st) FROM packed", 2011);
+	RequireBigint(con, "SELECT finalize(combine(w.st, w.st)) FROM packed", 2017);
+	RequireBigint(con, "SELECT finalize(combine_aggr(w.st)) FROM packed", 2011);
+	// Bound with that DOUBLE, the aggregate holds a DECIMAL(18,3). The signature is not the parameters of the state
+	// type it binds, so the text is refused. A call hands the callback a DOUBLE, so it is refused after the callback
+	const string held =
+	    "the state type of recoded_const_sum holds the DECIMAL(18,3) 0.500 for argument 2, not the DOUBLE 0.5";
+	RequireBinderError(con, ConstSumFromSignature("recoded_const_sum", "0.5", {{"DOUBLE", "0.5::DOUBLE"}}), held);
+	REQUIRE_NO_FAIL(con.Query("SET debug_verify_statement = 'explain_sql_strict'"));
+	RequireBinderError(con, "SELECT finalize((CASE WHEN i > 0 THEN w END).st) FROM packed, range(1, 2) r(i)", held);
 }
