@@ -292,11 +292,12 @@ public:
 	TableFunction function;
 	//! The bind data of the wrapped function for this file
 	shared_ptr<FunctionData> bind_data;
-	//! The names/types the wrapped function bound to for this file - follow any change to the names with
-	//! name_index.Build(names)
+	//! The names/types the wrapped function bound to for this file - a change to the names that keeps their number has
+	//! to be followed by name_index.Build(names) or by a new bind
 	vector<Identifier> names;
 	vector<LogicalType> types;
-	//! The position of each of the names, for the statistics of a column - built with them in BindFunction
+	//! The position of each of the names, for the statistics of a column - GetStatistics fills it on its first call
+	//! for a function that has statistics
 	ColumnNameIndex name_index;
 	//! The cardinality estimate of the wrapped function for this file (if it has one)
 	optional_idx cardinality;
