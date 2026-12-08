@@ -12,12 +12,36 @@
 #include "duckdb/common/types/column/partitioned_column_data.hpp"
 #include "duckdb/execution/chunk_hasher.hpp"
 #include "duckdb/common/open_file_info.hpp"
+#include "duckdb/common/path.hpp"
 #include "duckdb/original/std/sstream.hpp"
 
 #include <iostream>
 
 namespace duckdb {
 struct MultiFilePushdownInfo;
+
+//! The directory given by the "hive_partitioning_root" option, split into its path components once for all files of
+//! a scan. Without a root the whole path of a file is parsed, see HivePartitioning::Parse
+class HivePartitioningRoot {
+public:
+	HivePartitioningRoot() = default;
+	DUCKDB_API explicit HivePartitioningRoot(string root);
+
+	bool IsSet() const {
+		return !root.empty();
+	}
+	//! The name of the directory. Empty without a root
+	const string &ToString() const {
+		return root;
+	}
+	const Path &GetDirectory() const {
+		return directory;
+	}
+
+private:
+	string root;
+	Path directory;
+};
 
 struct HivePartitioningFilterInfo {
 	identifier_map_t<column_t> column_map;
@@ -34,6 +58,19 @@ public:
 public:
 	//! Parse a filename that follows the hive partitioning scheme
 	DUCKDB_API static std::map<string, string> Parse(const string &filename);
+	//! Parse only the path components of the filename below the root directory, so that a "key=value" component of
+	//! the root is not a partition. Both names are split into components by Path::FromString: "." and repeated
+	//! separators are dropped, ".." removes the component before it, "/" and "\" both end a component. The file lies
+	//! below the root if scheme, authority, drive and absoluteness are equal, the components of the root are the
+	//! leading components of the file's directory, and the component that follows them is not "..". Nothing is asked
+	//! of the file system. Throws if the file is not below the root. Without a root the whole filename is parsed
+	static std::map<string, string> Parse(const string &filename, const HivePartitioningRoot &root) {
+		// tested here, at the caller: a scan without a root calls the same function as before
+		if (!root.IsSet()) {
+			return Parse(filename);
+		}
+		return ParseBelowRoot(filename, root);
+	}
 	//! Prunes a list of filenames based on a set of filters, can be used by TableFunctions in the
 	//! pushdown_complex_filter function to skip files with filename-based filters. Also removes the filters that always
 	//! evaluate to true.
@@ -52,6 +89,10 @@ public:
 	DUCKDB_API static string Unescape(const string &input);
 	//! Whether the value is a null marker when detecting Hive partition types
 	DUCKDB_API static bool IsNull(const string &input);
+
+private:
+	//! Parse(filename, root) with a root
+	DUCKDB_API static std::map<string, string> ParseBelowRoot(const string &filename, const HivePartitioningRoot &root);
 };
 
 struct HivePartitionKey {
