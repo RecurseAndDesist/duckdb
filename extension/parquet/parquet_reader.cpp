@@ -705,6 +705,13 @@ static unique_ptr<BaseStatistics> ReadStatisticsInternal(const FileMetaData &fil
 	return ReadColumnStatistics(file_meta_data, root_schema.children[file_col_idx], parquet_options);
 }
 
+unique_ptr<BaseStatistics> ParquetReader::ReadStatistics(idx_t file_col_idx) {
+	if (!can_use_metadata_statistics || file_col_idx >= root_schema->children.size()) {
+		return nullptr;
+	}
+	return ReadStatisticsInternal(*GetFileMetadata(), *root_schema, parquet_options, file_col_idx);
+}
+
 unique_ptr<BaseStatistics> ParquetReader::ReadStatistics(const Identifier &name) {
 	if (!can_use_metadata_statistics) {
 		return nullptr;
@@ -1386,7 +1393,6 @@ void ParquetReader::InitializeSchema(ClientContext &context) {
 		auto &element = root_schema->children[i];
 		columns.push_back(ParseColumnDefinition(*file_meta_data, element));
 	}
-	column_name_index.Build(columns);
 }
 
 void ParquetReader::AddVirtualColumn(column_t virtual_column_id) {

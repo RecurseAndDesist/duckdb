@@ -14,8 +14,7 @@ namespace duckdb {
 struct ReadSingleParquetFileData : public TableFunctionData {
 	OpenFileInfo file;
 	ParquetOptions options;
-	//! The names/types this file is read with
-	vector<Identifier> parquet_names;
+	//! The types this file is read with
 	vector<LogicalType> parquet_types;
 	//! The columns of the file, with their nested structure and field ids
 	vector<MultiFileColumnDefinition> columns;
@@ -42,7 +41,6 @@ struct ReadSingleParquetFileData : public TableFunctionData {
 		auto result = make_uniq<ReadSingleParquetFileData>();
 		result->file = file;
 		result->options = options;
-		result->parquet_names = parquet_names;
 		result->parquet_types = parquet_types;
 		result->columns = columns;
 		result->metadata = metadata;
@@ -142,7 +140,6 @@ static unique_ptr<FunctionData> ReadSingleParquetFileBind(ClientContext &context
 	result->columns = reader->GetColumns();
 	result->metadata = reader->metadata;
 	result->cardinality = reader->NumRows();
-	result->parquet_names = names;
 	result->parquet_types = return_types;
 	if (file_input.expected_bind_data) {
 		// expressions pushed into the scan after the schema was bound are read from this file in the same way
@@ -224,7 +221,6 @@ static unique_ptr<GlobalTableFunctionState> ReadSingleParquetFileInitGlobal(Clie
 		reader.column_ids.push_back(MultiFileLocalColumnId(local_id));
 		column_indexes.push_back(column_index.RemapRootIndex(local_id));
 		reader.columns.emplace_back(virtual_entry->second.name.GetIdentifierName(), virtual_entry->second.type);
-		reader.column_name_index.Build(reader.columns);
 		reader.AddVirtualColumn(virtual_id);
 	}
 	reader.column_indexes = std::move(column_indexes);
@@ -426,10 +422,8 @@ ReadSingleParquetFileStatistics(ClientContext &context, const FunctionData *bind
 		return ParquetReader::ReadVirtualColumnStatistics(context, parquet_data.options, parquet_data.metadata,
 		                                                  column_index);
 	}
-	if (column_index >= parquet_data.parquet_names.size()) {
-		return nullptr;
-	}
-	return parquet_data.GetMetadataReader(context).ReadStatistics(parquet_data.parquet_names[column_index]);
+	// this function binds the columns of the schema of the file, in the order the metadata reader holds them
+	return parquet_data.GetMetadataReader(context).ReadStatistics(column_index);
 }
 
 //! The row groups read from this file. The counts accumulate, so that a scan over several files reports their sum

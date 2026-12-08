@@ -11,6 +11,7 @@ add_subdirectory(cpp)
 
 set(TEST_API_OBJECTS
     test_api.cpp
+    test_file_reader_statistics_lookup.cpp
     test_multi_file_column_mapper.cpp
     test_process_util.cpp
     test_random_after_clone.cpp
