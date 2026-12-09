@@ -1,0 +1,62 @@
+# name: test/sql/copy/csv/overwrite/test_copy_overwrite_in_place.test
+# description: COPY without a temporary file empties the existing file it writes to
+# group: [overwrite]
+
+require parquet
+
+require json
+
+statement ok
+CREATE TABLE long_data AS SELECT i, 'value_' || i AS s FROM range(1000) t(i);
+
+statement ok
+CREATE TABLE short_data AS SELECT i, 'value_' || i AS s FROM range(3) t(i);
+
+foreach format csv parquet json
+
+# what the short data looks like in a file that did not exist
+statement ok
+COPY short_data TO '{TEST_DIR}/overwrite_in_place_fresh.{format}' (FORMAT {format}, USE_TMP_FILE false);
+
+# the file exists and holds more data than is written to it
+statement ok
+COPY long_data TO '{TEST_DIR}/overwrite_in_place.{format}' (FORMAT {format}, USE_TMP_FILE false);
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/overwrite_in_place.{format}';
+----
+1000
+
+query I
+COPY short_data TO '{TEST_DIR}/overwrite_in_place.{format}' (FORMAT {format}, USE_TMP_FILE false);
+----
+3
+
+query II
+SELECT * FROM '{TEST_DIR}/overwrite_in_place.{format}' ORDER BY ALL;
+----
+0	value_0
+1	value_1
+2	value_2
+
+# nothing of the longer file is left behind the new data
+query I
+SELECT (SELECT content FROM read_blob('{TEST_DIR}/overwrite_in_place.{format}')) = (SELECT content FROM read_blob('{TEST_DIR}/overwrite_in_place_fresh.{format}'));
+----
+true
+
+# the same with a temporary file
+statement ok
+COPY long_data TO '{TEST_DIR}/overwrite_in_place.{format}' (FORMAT {format}, USE_TMP_FILE true);
+
+query I
+COPY short_data TO '{TEST_DIR}/overwrite_in_place.{format}' (FORMAT {format}, USE_TMP_FILE true);
+----
+3
+
+query I
+SELECT (SELECT content FROM read_blob('{TEST_DIR}/overwrite_in_place.{format}')) = (SELECT content FROM read_blob('{TEST_DIR}/overwrite_in_place_fresh.{format}'));
+----
+true
+
+endloop

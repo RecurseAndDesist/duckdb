@@ -19,6 +19,7 @@
 #define TEST_HAVE_SYMLINK
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #else
 #include "duckdb/common/windows.hpp"
@@ -1135,6 +1136,114 @@ TEST_CASE("exclusive create fails when the file exists", "[file_system]") {
 			REQUIRE(!fs.FileExists(fname));
 		}
 	}
+}
+
+TEST_CASE("FILE_CREATE_NEW truncates an existing file after it is locked", "[file_system]") {
+	auto &fs = TestLocalFileSystem();
+	auto fname = TestCreatePath("create_new_test_file");
+	string old_payload = "CREATE_NEW_ORIGINAL_CONTENT_THAT_IS_LONGER";
+	string new_payload = "CREATE_NEW_CONTENT";
+	auto create_new = FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW;
+
+	auto write_file = [&](const string &path, string &payload) {
+		auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE);
+		handle->Write(FsTestContext(), payload.data(), payload.size(), 0);
+		handle->Sync();
+	};
+	auto read_file = [&](const string &path) {
+		auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
+		string content(NumericCast<idx_t>(handle->GetFileSize()), '\0');
+		if (!content.empty()) {
+			handle->Read(FsTestContext(), content.data(), content.size(), 0);
+		}
+		return content;
+	};
+
+	// an existing file is emptied by the open, also when nothing is written
+	fs.TryRemoveFile(fname);
+	write_file(fname, old_payload);
+	{ auto handle = fs.OpenFile(fname, create_new); }
+	REQUIRE(read_file(fname).empty());
+
+	// nothing of a longer file is left behind what is written
+	write_file(fname, old_payload);
+	{
+		auto handle = fs.OpenFile(fname, create_new);
+		handle->Write(new_payload.data(), new_payload.size());
+	}
+	REQUIRE(read_file(fname) == new_payload);
+
+#ifndef _WIN32
+	// a private file is created exclusively: an existing file is refused and keeps its data
+	write_file(fname, old_payload);
+	auto create_private = create_new | FileFlags::FILE_FLAGS_PRIVATE;
+	REQUIRE_THROWS_WITH(fs.OpenFile(fname, create_private), Catch::Contains("Cannot open file"));
+	REQUIRE(read_file(fname) == old_payload);
+	fs.RemoveFile(fname);
+	{
+		auto handle = fs.OpenFile(fname, create_private);
+		REQUIRE(handle->GetFileSize() == 0);
+		handle->Write(new_payload.data(), new_payload.size());
+	}
+	REQUIRE(read_file(fname) == new_payload);
+
+#ifndef DEBUG
+	// FileOpenFlags::Verify rejects FILE_CREATE_NEW without WRITE in debug builds only
+	// elsewhere the open fails when it cannot truncate, and the file keeps its data
+	write_file(fname, old_payload);
+	for (auto read_flags :
+	     {FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_FILE_CREATE_NEW,
+	      FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_FILE_CREATE_NEW | FileFlags::FILE_FLAGS_PRIVATE}) {
+		CAPTURE(read_flags.GetFlagsInternal());
+		REQUIRE_THROWS_WITH(fs.OpenFile(fname, read_flags), Catch::Contains("Could not truncate file"));
+		REQUIRE(read_file(fname) == old_payload);
+	}
+#endif
+
+	// the truncate comes after the lock: a file that another process has locked keeps its data when the open fails
+	// locks of one process do not conflict with each other, so the lock is held by a child process
+	write_file(fname, old_payload);
+	int locked[2];
+	int release[2];
+	REQUIRE(pipe(locked) == 0);
+	REQUIRE(pipe(release) == 0);
+	auto child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		// take a write lock, report it, and hold it until the parent closes its end of the pipe
+		close(locked[0]);
+		close(release[1]);
+		struct flock fl;
+		memset(&fl, 0, sizeof(fl));
+		fl.l_type = F_WRLCK;
+		fl.l_whence = SEEK_SET;
+		int fd = open(fname.c_str(), O_RDWR);
+		char status = fd >= 0 && fcntl(fd, F_SETLK, &fl) == 0 ? 'y' : 'n';
+		char ignored;
+		if (write(locked[1], &status, 1) == 1 && read(release[0], &ignored, 1) < 0) {
+			_exit(1);
+		}
+		_exit(0);
+	}
+	close(locked[1]);
+	close(release[0]);
+	char status = 0;
+	REQUIRE(read(locked[0], &status, 1) == 1);
+	REQUIRE(status == 'y');
+	REQUIRE_THROWS_WITH(fs.OpenFile(fname, create_new | FileLockType::WRITE_LOCK),
+	                    Catch::Contains("Could not set lock on file"));
+	REQUIRE(read_file(fname) == old_payload);
+
+	// once the lock is released the same open succeeds and empties the file
+	close(release[1]);
+	close(locked[0]);
+	REQUIRE(waitpid(child, nullptr, 0) == child);
+	{ auto handle = fs.OpenFile(fname, create_new | FileLockType::WRITE_LOCK); }
+	REQUIRE(read_file(fname).empty());
+#endif
+
+	fs.RemoveFile(fname);
+	REQUIRE(!fs.FileExists(fname));
 }
 
 // ------------------------------------------------------------------------------------------------
