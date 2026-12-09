@@ -1137,6 +1137,118 @@ TEST_CASE("exclusive create fails when the file exists", "[file_system]") {
 	}
 }
 
+TEST_CASE("FILE_CREATE_NEW empties an existing file and creates a missing one", "[file_system]") {
+	auto &fs = TestLocalFileSystem();
+	auto fname = TestCreatePath("create_new_test_file");
+	const string old_payload = "CREATE_NEW_ORIGINAL_CONTENT_THAT_IS_LONGER";
+	const string new_payload = "CREATE_NEW_CONTENT";
+
+	auto write_file = [&](const string &path, const string &payload) {
+		auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE);
+		if (!payload.empty()) {
+			handle->Write(FsTestContext(), const_cast<char *>(payload.data()), payload.size(), 0);
+		}
+		handle->Sync();
+	};
+	auto read_file = [&](const string &path) {
+		auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
+		string content(NumericCast<idx_t>(handle->GetFileSize()), '\0');
+		if (!content.empty()) {
+			handle->Read(FsTestContext(), const_cast<char *>(content.data()), content.size(), 0);
+		}
+		return content;
+	};
+
+	// every way to open a file for overwriting that does not ask for an exclusive create
+	vector<FileOpenFlags> overwrite_flags;
+	overwrite_flags.push_back(FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
+	overwrite_flags.push_back(FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_WRITE |
+	                          FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
+	overwrite_flags.push_back(FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW |
+	                          FileFlags::FILE_FLAGS_APPEND);
+	overwrite_flags.push_back(FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW |
+	                          FileLockType::WRITE_LOCK);
+
+	for (auto &flags : overwrite_flags) {
+		// the file is missing, holds data, or exists without data
+		for (auto existing : {"missing", "data", "empty"}) {
+			CAPTURE(flags.GetFlagsInternal(), existing);
+			fs.TryRemoveFile(fname);
+			if (string(existing) == "data") {
+				write_file(fname, old_payload);
+				REQUIRE(read_file(fname) == old_payload);
+			} else if (string(existing) == "empty") {
+				write_file(fname, string());
+			}
+
+			// opening the file leaves it without data, also when nothing is written
+			auto handle = fs.OpenFile(fname, flags);
+			REQUIRE(handle != nullptr);
+			REQUIRE(handle->GetFileSize() == 0);
+			handle.reset();
+			REQUIRE(fs.FileExists(fname));
+			REQUIRE(read_file(fname).empty());
+
+			// the file holds what is written after the open and nothing of what it held before
+			if (string(existing) == "data") {
+				write_file(fname, old_payload);
+			}
+			handle = fs.OpenFile(fname, flags);
+			handle->Write(const_cast<char *>(new_payload.data()), new_payload.size());
+			handle->Sync();
+			handle.reset();
+			REQUIRE(read_file(fname) == new_payload);
+		}
+	}
+
+	// without FILE_CREATE_NEW the existing file keeps its data
+	write_file(fname, old_payload);
+	{ auto handle = fs.OpenFile(fname, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE); }
+	REQUIRE(read_file(fname) == old_payload);
+	{ auto handle = fs.OpenFile(fname, FileFlags::FILE_FLAGS_WRITE); }
+	REQUIRE(read_file(fname) == old_payload);
+
+#ifndef _WIN32
+	// a private file is created exclusively: an existing file is refused and keeps its data
+	auto private_flags =
+	    FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW | FileFlags::FILE_FLAGS_PRIVATE;
+	REQUIRE_THROWS_WITH(fs.OpenFile(fname, private_flags), Catch::Contains("Cannot open file"));
+	REQUIRE(read_file(fname) == old_payload);
+	fs.RemoveFile(fname);
+	{
+		auto handle = fs.OpenFile(fname, private_flags);
+		REQUIRE(handle->GetFileSize() == 0);
+		handle->Write(const_cast<char *>(new_payload.data()), new_payload.size());
+	}
+	REQUIRE(read_file(fname) == new_payload);
+#endif
+
+#ifdef TEST_HAVE_SYMLINK
+	// a symlink is followed: the file it points to is emptied, a missing one is created
+	auto link_name = TestCreatePath("create_new_test_link");
+	fs.TryRemoveFile(link_name);
+	TestCreateSymlink(link_name, fs.JoinPath(FileSystem::GetWorkingDirectory(), fname), false);
+	write_file(fname, old_payload);
+	{ auto handle = fs.OpenFile(link_name, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW); }
+	REQUIRE(read_file(fname).empty());
+	fs.RemoveFile(fname);
+	{
+		auto handle = fs.OpenFile(link_name, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
+		handle->Write(const_cast<char *>(new_payload.data()), new_payload.size());
+	}
+	REQUIRE(read_file(fname) == new_payload);
+	// an exclusive create refuses the symlink and leaves the file behind it alone
+	REQUIRE_THROWS_WITH(fs.OpenFile(link_name, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW |
+	                                               FileFlags::FILE_FLAGS_EXCLUSIVE_CREATE),
+	                    Catch::Contains("Cannot open file"));
+	REQUIRE(read_file(fname) == new_payload);
+	fs.RemoveFile(link_name);
+#endif
+
+	fs.RemoveFile(fname);
+	REQUIRE(!fs.FileExists(fname));
+}
+
 // ------------------------------------------------------------------------------------------------
 // Path struct tests
 // ------------------------------------------------------------------------------------------------

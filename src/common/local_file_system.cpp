@@ -483,8 +483,13 @@ unique_ptr<FileHandle> LocalFileSystem::OpenFile(Context &context, const string 
 	TryAcquireFileLock(*this, fd, path, flags);
 
 	auto file_handle = make_uniq<UnixFileHandle>(*this, path, fd, flags, &context.GetDatabase());
-	if (flags.OverwriteExistingFile() && StatsInternal(fd, path).file_type == FileType::FILE_TYPE_REGULAR) {
-		Truncate(*file_handle, 0);
+	// the truncate empties an existing file that is being overwritten
+	// an exclusive open has created the file, and a file without data has nothing to truncate either
+	if (flags.OverwriteExistingFile() && !(open_flags & O_EXCL)) {
+		auto stats = StatsInternal(fd, path);
+		if (stats.file_type == FileType::FILE_TYPE_REGULAR && stats.file_size > 0) {
+			Truncate(*file_handle, 0);
+		}
 	}
 	file_handle->TryAddLogger(context);
 	DUCKDB_LOG_FILE_SYSTEM_OPEN((*file_handle));
