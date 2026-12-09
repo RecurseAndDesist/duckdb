@@ -1491,6 +1491,12 @@ auto Context::ConnectInTransaction() const -> Connection {
 	return detail::HandleFactory::Make<Connection>(conn, true);
 }
 
+auto Context::GetCurrentTimestamp() const -> timestamp_tz_t {
+	timestamp_tz_t now;
+	CheckedAPICall(duckdb_v2_context_get_current_timestamp, handle(), &now.micros);
+	return now;
+}
+
 auto Context::Log(LogLevel level, std::string_view message, std::string_view log_type) const -> void {
 	auto log_type_str = ToStr(log_type);
 	auto message_str = ToStr(message);

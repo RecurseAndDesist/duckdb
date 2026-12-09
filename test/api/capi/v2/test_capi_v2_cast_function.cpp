@@ -1,7 +1,9 @@
 #include "test_capi_v2.hpp"
 
+#include <chrono>
 #include <cstring>
 #include <string>
+#include <thread>
 
 // ---------------------------------------------------------------------------
 // V2 cast tests: register a custom type TEMPERATURE (an alias of INTEGER) plus
@@ -170,20 +172,25 @@ CAST_ENTRY(TryVarcharToTemp, VarcharToTempImpl, DUCKDB_V2_CAST_MODE_TRY)
 void NoopCast(duckdb_v2_scalar_function_exec_info_handle, duckdb_v2_context_handle, duckdb_v2_error_info_handle *) {
 }
 
-// Registers the TEMPERATURE custom type and hands back a logical type handle for it.
-duckdb_v2_logical_type_handle RegisterTemperatureType(EnvFixture &fx, duckdb_v2_logical_type_handle integer) {
+// Registers a custom type that is an alias of `base` and hands back a logical type handle for it.
+duckdb_v2_logical_type_handle RegisterAliasType(EnvFixture &fx, std::string_view name_str,
+                                                duckdb_v2_logical_type_handle base) {
 	duckdb_v2_custom_type_handle custom = nullptr;
 	REQUIRE(duckdb_v2_custom_type_create(fx.factory, &custom, nullptr) == DUCKDB_V2_ERROR_NONE);
-	std::string_view name_str = "TEMPERATURE";
 	REQUIRE(duckdb_v2_custom_type_set_name(custom, name_str.data(), name_str.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
-	REQUIRE(duckdb_v2_custom_type_set_base_type(custom, integer, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_custom_type_set_base_type(custom, base, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_connection_register_custom_type(fx.conn, custom, nullptr) == DUCKDB_V2_ERROR_NONE);
 	duckdb_v2_custom_type_destroy(&custom);
 
-	duckdb_v2_logical_type_handle temperature = nullptr;
-	REQUIRE(duckdb_v2_factory_create_type_with_alias(fx.factory, integer, name_str.data(), name_str.size(),
-	                                                 &temperature, nullptr) == DUCKDB_V2_ERROR_NONE);
-	return temperature;
+	duckdb_v2_logical_type_handle alias = nullptr;
+	REQUIRE(duckdb_v2_factory_create_type_with_alias(fx.factory, base, name_str.data(), name_str.size(), &alias,
+	                                                 nullptr) == DUCKDB_V2_ERROR_NONE);
+	return alias;
+}
+
+// Registers the TEMPERATURE custom type and hands back a logical type handle for it.
+duckdb_v2_logical_type_handle RegisterTemperatureType(EnvFixture &fx, duckdb_v2_logical_type_handle integer) {
+	return RegisterAliasType(fx, "TEMPERATURE", integer);
 }
 
 // Creates the scalar function of a cast on the connection, configured but not yet registered.
@@ -337,6 +344,59 @@ void RegisterReading(duckdb_v2_connection_handle conn, duckdb_v2_logical_type_ha
 	REQUIRE(duckdb_v2_scalar_function_set_exec_callback(function, IdentityExec, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_connection_register_scalar_function(conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
 	duckdb_v2_scalar_function_destroy(&function);
+}
+
+// What VarcharToMoment read through its context, latched for the test to assert on.
+struct CurrentTimestampProbe {
+	DUCKDB_V2_ERROR rc = DUCKDB_V2_ERROR_NONE;
+	int64_t micros = 0;
+	// the call without an out parameter
+	DUCKDB_V2_ERROR null_out_rc = DUCKDB_V2_ERROR_NONE;
+	// whether a successful call left the error info of an earlier failure in its slot
+	bool kept_error_info = false;
+} current_timestamp_probe;
+
+// VARCHAR -> MOMENT. Every text becomes the current timestamp of the context the cast runs in.
+void VarcharToMoment(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_context_handle context,
+                     duckdb_v2_error_info_handle *err) {
+	auto &probe = current_timestamp_probe;
+	probe.null_out_rc = duckdb_v2_context_get_current_timestamp(context, nullptr, nullptr);
+
+	duckdb_v2_error_info_handle earlier = nullptr;
+	SetErrorInfo(&earlier, DUCKDB_V2_ERROR_IO_GENERAL, "an earlier failure");
+	auto slot = earlier;
+	probe.rc = duckdb_v2_context_get_current_timestamp(context, &probe.micros, &slot);
+	auto code = DUCKDB_V2_ERROR_NONE;
+	duckdb_v2_error_info_get_code(slot, &code);
+	probe.kept_error_info = slot == earlier && code == DUCKDB_V2_ERROR_IO_GENERAL;
+	duckdb_v2_error_info_destroy(&slot);
+	if (probe.rc != DUCKDB_V2_ERROR_NONE) {
+		FailCast(err, probe.rc, "could not read the current timestamp of the context");
+		return;
+	}
+
+	CastArgs args;
+	void *raw = nullptr;
+	if (!ReadCastArgs(info, args, err) ||
+	    duckdb_v2_vector_get_data_mutable(args.output, &raw, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto *out = static_cast<int64_t *>(raw);
+	for (idx_t i = 0; i < args.count; i++) {
+		if (!RowValid(args.view, SelAt(args.view.sel, i))) {
+			if (SetOutputNull(args.output, i, err) != DUCKDB_V2_ERROR_NONE) {
+				return;
+			}
+			continue;
+		}
+		out[i] = probe.micros;
+	}
+}
+
+// The system clock, in microseconds since the epoch
+int64_t SystemClockMicros() {
+	auto now = std::chrono::system_clock::now().time_since_epoch();
+	return std::chrono::duration_cast<std::chrono::microseconds>(now).count();
 }
 
 } // namespace
@@ -577,6 +637,63 @@ TEST_CASE("V2 cast: a scalar function of a cast cannot push collations", "[capi_
 	duckdb_v2_cast_function_destroy(&cast);
 	duckdb_v2_logical_type_destroy(&varchar);
 	duckdb_v2_logical_type_destroy(&integer);
+}
+
+TEST_CASE("V2 context: the current timestamp is the start of the transaction", "[capi_v2][cast_function]") {
+	EnvFixture fx;
+	auto bigint = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
+	auto varchar = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+	// a cast runs its callbacks in a query and, through duckdb_v2_value_cast, outside of any transaction
+	auto moment = RegisterAliasType(fx, "MOMENT", bigint);
+	auto cast = MakeCastFunction(fx.conn, varchar, moment, -1, MakeCast(fx.conn, varchar, moment, VarcharToMoment),
+	                             MakeCast(fx.conn, varchar, moment, VarcharToMoment));
+	REQUIRE(duckdb_v2_connection_register_cast_function(fx.conn, cast, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_cast_function_destroy(&cast);
+
+	// in a query: the instant current_timestamp returns, for a constant and for the rows of a table
+	auto &probe = current_timestamp_probe;
+	probe = CurrentTimestampProbe();
+	const std::string now = "CAST(CAST(s AS MOMENT) AS BIGINT)";
+	const std::string matches = "(" + now + " = epoch_us(get_current_timestamp()))";
+	REQUIRE(CastQueryText(fx.conn, "SELECT " + matches + "::VARCHAR FROM (SELECT 'now' AS s)") == "true");
+	REQUIRE(probe.rc == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(probe.null_out_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(probe.kept_error_info);
+	REQUIRE(RunSql(fx.conn, "CREATE TABLE texts AS SELECT range::VARCHAR AS s FROM range(5000)") ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(CastQueryText(fx.conn, "SELECT bool_and(" + matches + ")::VARCHAR FROM texts") == "true");
+
+	// in a transaction: the same for every statement, however long the transaction runs
+	REQUIRE(RunSql(fx.conn, "BEGIN") == DUCKDB_V2_ERROR_NONE);
+	auto first = CastQueryText(fx.conn, "SELECT max(" + now + ")::VARCHAR FROM texts");
+	std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	REQUIRE(CastQueryText(fx.conn, "SELECT max(" + now + ")::VARCHAR FROM texts") == first);
+	REQUIRE(CastQueryText(fx.conn, "SELECT epoch_us(get_current_timestamp())::VARCHAR") == first);
+	REQUIRE(RunSql(fx.conn, "COMMIT") == DUCKDB_V2_ERROR_NONE);
+
+	// without a transaction there is no start to read: the system clock at the call
+	probe = CurrentTimestampProbe();
+	auto text = MakeVarcharValue(fx.factory, "now");
+	duckdb_v2_value_handle value = nullptr;
+	const auto before = SystemClockMicros();
+	REQUIRE(duckdb_v2_value_cast(fx.factory, text, moment, &value, nullptr) == DUCKDB_V2_ERROR_NONE);
+	const auto after = SystemClockMicros();
+	REQUIRE(probe.rc == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(probe.kept_error_info);
+	REQUIRE(before <= probe.micros);
+	REQUIRE(probe.micros <= after);
+	REQUIRE(Render(value) == std::to_string(probe.micros));
+	duckdb_v2_value_destroy(&value);
+	duckdb_v2_value_destroy(&text);
+
+	// a null context: the out parameter is left alone
+	int64_t micros = 123;
+	REQUIRE(duckdb_v2_context_get_current_timestamp(nullptr, &micros, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(micros == 123);
+
+	duckdb_v2_logical_type_destroy(&moment);
+	duckdb_v2_logical_type_destroy(&varchar);
+	duckdb_v2_logical_type_destroy(&bigint);
 }
 
 TEST_CASE("V2 cast: null arguments and destroy null-safety", "[capi_v2][cast_function]") {

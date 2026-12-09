@@ -2023,6 +2023,8 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_copy_to_statistics_set_footer_size)
 	(duckdb_v2_copy_to_statistics_info_handle info, idx_t footer_size_bytes, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_get_current_timestamp)
+	(duckdb_v2_context_handle context, int64_t *out_micros, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_entry_get_kind)
 	(duckdb_v2_vcatalog_entry_handle entry, DUCKDB_V2_VCATALOG_ENTRY_KIND *kind, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_scan_create)
@@ -2949,6 +2951,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_copy_to_set_file_size_callback = duckdb_v2_copy_to_set_file_size_callback;
 	result.duckdb_v2_copy_to_statistics_set_extra_info = duckdb_v2_copy_to_statistics_set_extra_info;
 	result.duckdb_v2_copy_to_statistics_set_footer_size = duckdb_v2_copy_to_statistics_set_footer_size;
+	result.duckdb_v2_context_get_current_timestamp = duckdb_v2_context_get_current_timestamp;
 	result.duckdb_v2_vcatalog_entry_get_kind = duckdb_v2_vcatalog_entry_get_kind;
 	result.duckdb_v2_vcatalog_scan_create = duckdb_v2_vcatalog_scan_create;
 	result.duckdb_v2_vcatalog_scan_destroy = duckdb_v2_vcatalog_scan_destroy;
