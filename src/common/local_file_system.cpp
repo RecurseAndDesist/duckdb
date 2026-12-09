@@ -483,7 +483,10 @@ unique_ptr<FileHandle> LocalFileSystem::OpenFile(Context &context, const string 
 	TryAcquireFileLock(*this, fd, path, flags);
 
 	auto file_handle = make_uniq<UnixFileHandle>(*this, path, fd, flags, &context.GetDatabase());
-	if (flags.OverwriteExistingFile() && StatsInternal(fd, path).file_type == FileType::FILE_TYPE_REGULAR) {
+	// O_CREAT | O_EXCL only succeeds for a file that this call created: there is nothing to truncate
+	bool created_file = (open_flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL);
+	if (flags.OverwriteExistingFile() && !created_file &&
+	    StatsInternal(fd, path).file_type == FileType::FILE_TYPE_REGULAR) {
 		Truncate(*file_handle, 0);
 	}
 	file_handle->TryAddLogger(context);
