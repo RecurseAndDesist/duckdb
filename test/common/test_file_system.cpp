@@ -969,6 +969,13 @@ TEST_CASE("Test path canonicalization with symlinks", "[file_system]") {
 	test_cases.emplace_back("fake_dir/fake_file", "real_dir/real_file", "follow file symlink");
 	test_cases.emplace_back("real_dir/.././fake_dir/././fake_file", "././real_dir/././real_file",
 	                        "follow file symlink with dots");
+	// files and directories that do not exist
+	test_cases.emplace_back("fake_dir/missing_dir/file", "real_dir/missing_dir/file",
+	                        "follow directory symlink for a missing directory");
+	test_cases.emplace_back("fake_dir/missing_dir/deeper/../file", "real_dir/missing_dir/file",
+	                        "follow directory symlink for missing directories with dots");
+	test_cases.emplace_back("real_dir/missing_dir/../real_file", "fake_dir/fake_file",
+	                        "missing directory with a parent directory before an existing file");
 
 #ifndef _WIN32
 	// dangling symlinks resolve to the (non-existent) file they point to

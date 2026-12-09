@@ -1,0 +1,124 @@
+# name: test/sql/settings/allowed_directories_missing_paths.test
+# description: Test allowed_directories and the reserved extension names for files and directories that do not exist yet
+# group: [settings]
+
+require skip_reload
+
+# enable_external_access = false disables extension loading
+require no_extension_autoloading "EXPECTED: Test disable autoloading"
+
+require parquet
+
+statement ok
+CREATE TABLE integers AS SELECT i, i % 3 AS part FROM range(9) t(i);
+
+# a file that does not exist yet cannot be written or moved into the reserved extension names
+statement error
+COPY integers TO '{TEMP_DIR}/missing_paths_name.duckdb_extension' (FORMAT csv, USE_TMP_FILE true);
+----
+reserved for DuckDB extensions
+
+statement error
+COPY integers TO '{TEMP_DIR}/missing_paths_dir/missing_paths_name.duckdb_extension' (FORMAT csv, USE_TMP_FILE true);
+----
+reserved for DuckDB extensions
+
+statement error
+COPY integers TO '{TEMP_DIR}/missing_paths_name.duckdb_extension' (FORMAT csv, USE_TMP_FILE false);
+----
+reserved for DuckDB extensions
+
+# a partitioned write creates the directory that is allowed below
+statement ok
+COPY integers TO '{TEMP_DIR}/missing_paths_allowed' (FORMAT parquet, PARTITION_BY (part));
+
+statement ok
+SET allowed_directories=['{TEMP_DIR}/missing_paths_allowed']
+
+statement ok
+SET enable_external_access=false
+
+query II
+SELECT count(*), sum(i) FROM read_parquet('{TEMP_DIR}/missing_paths_allowed/*/*.parquet');
+----
+9	36
+
+# a partitioned write inside the allowed directory creates the directories that do not exist yet
+statement ok
+COPY integers TO '{TEMP_DIR}/missing_paths_allowed/partitioned' (FORMAT parquet, PARTITION_BY (part));
+
+query II
+SELECT count(*), sum(i) FROM read_parquet('{TEMP_DIR}/missing_paths_allowed/partitioned/*/*.parquet');
+----
+9	36
+
+# a file that does not exist yet is written in place, or as a temporary file that is moved to its name
+foreach use_tmp_file true false
+
+statement ok
+COPY integers TO '{TEMP_DIR}/missing_paths_allowed/file_{use_tmp_file}.csv' (FORMAT csv, USE_TMP_FILE {use_tmp_file});
+
+query II
+SELECT count(*), sum(i) FROM read_csv('{TEMP_DIR}/missing_paths_allowed/file_{use_tmp_file}.csv');
+----
+9	36
+
+# and written again now that it exists
+statement ok
+COPY integers TO '{TEMP_DIR}/missing_paths_allowed/file_{use_tmp_file}.csv' (FORMAT csv, USE_TMP_FILE {use_tmp_file});
+
+# we can also use "..", as long as we remain inside our directory
+statement ok
+COPY integers TO '{TEMP_DIR}/missing_paths_allowed/partitioned/../dots_{use_tmp_file}.csv' (FORMAT csv, USE_TMP_FILE {use_tmp_file});
+
+query II
+SELECT count(*), sum(i) FROM read_csv('{TEMP_DIR}/missing_paths_allowed/dots_{use_tmp_file}.csv');
+----
+9	36
+
+# but not to other directories
+statement error
+COPY integers TO '{TEMP_DIR}/missing_paths_other_{use_tmp_file}.csv' (FORMAT csv, USE_TMP_FILE {use_tmp_file});
+----
+Permission Error
+
+statement error
+COPY integers TO '{TEMP_DIR}/missing_paths_other/file_{use_tmp_file}.csv' (FORMAT csv, USE_TMP_FILE {use_tmp_file});
+----
+Permission Error
+
+# also not through usage of ".."
+statement error
+COPY integers TO '{TEMP_DIR}/missing_paths_allowed/../missing_paths_other_{use_tmp_file}.csv' (FORMAT csv, USE_TMP_FILE {use_tmp_file});
+----
+Permission Error
+
+statement error
+COPY integers TO '{TEMP_DIR}/missing_paths_allowed/partitioned/../../missing_paths_other_{use_tmp_file}.csv' (FORMAT csv, USE_TMP_FILE {use_tmp_file});
+----
+Permission Error
+
+# the reserved extension names stay refused inside the allowed directory
+statement error
+COPY integers TO '{TEMP_DIR}/missing_paths_allowed/name_{use_tmp_file}.duckdb_extension' (FORMAT csv, USE_TMP_FILE {use_tmp_file});
+----
+reserved for DuckDB extensions
+
+endloop
+
+# nothing was written outside of the allowed directory
+query I
+SELECT count(*) FROM glob('{TEMP_DIR}/missing_paths_allowed/*.csv');
+----
+4
+
+statement error
+SELECT * FROM glob('{TEMP_DIR}/missing_paths_other*');
+----
+Permission Error
+
+# a partitioned write to a directory that does not exist outside of the allowed directory is refused as well
+statement error
+COPY integers TO '{TEMP_DIR}/missing_paths_other/partitioned' (FORMAT parquet, PARTITION_BY (part));
+----
+Permission Error

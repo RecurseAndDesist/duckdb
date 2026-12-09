@@ -894,6 +894,12 @@ std::string LocalFileSystem::GetLastErrorAsString() {
 }
 
 bool LocalFileSystem::TryCanonicalizeExistingPath(string &input) {
+	// nothing exists at the path, not even a dangling symlink: realpath would resolve every component only to fail
+	// at the last one, and the caller resolves the parent directory next
+	struct stat input_stat;
+	if (lstat(input.c_str(), &input_stat) != 0 && errno == ENOENT) {
+		return false;
+	}
 	char resolved[PATH_MAX];
 	if (realpath(input.c_str(), resolved)) {
 		input = resolved;
