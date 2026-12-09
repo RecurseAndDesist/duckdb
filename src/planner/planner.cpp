@@ -12,6 +12,7 @@
 #include "duckdb/main/settings.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_parameter_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/joinside.hpp"
@@ -62,6 +63,21 @@ static bool ContainsDataSource(const LogicalOperator &op) {
 	return false;
 }
 
+// A kept plan is executed by later queries. A function that is consistent within a query only is evaluated by each of
+// them: the optimizer must not derive a constant or statistics from its value in the query that prepares the statement.
+static void MarkExpressionsReusedAcrossQueries(LogicalOperator &op) {
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		ExpressionIterator::EnumerateExpression(*expr, [&](Expression &child) {
+			if (child.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+				child.Cast<BoundFunctionExpression>().SetReusedAcrossQueries();
+			}
+		});
+	});
+	for (auto &child : op.children) {
+		MarkExpressionsReusedAcrossQueries(*child);
+	}
+}
+
 // Planning can embed the current database state in the plan, so a reused plan can miss later changes.
 static void RequireRebindOfDataDependentPrepares(LogicalOperator &op) {
 	if (op.type == LogicalOperatorType::LOGICAL_PREPARE) {
@@ -72,6 +88,7 @@ static void RequireRebindOfDataDependentPrepares(LogicalOperator &op) {
 			op.children.clear();
 			return;
 		}
+		MarkExpressionsReusedAcrossQueries(op);
 	}
 	for (auto &child : op.children) {
 		RequireRebindOfDataDependentPrepares(*child);

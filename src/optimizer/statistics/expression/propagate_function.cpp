@@ -272,7 +272,8 @@ unique_ptr<BaseStatistics> StatisticsPropagator::PropagateExpression(BoundFuncti
 			stats.push_back(stat->Copy());
 		}
 	}
-	if (has_invalidated_parameter) {
+	// neither does a value that belongs to the query that executes a kept plan
+	if (has_invalidated_parameter || func.DependsOnExecutingQuery()) {
 		return nullptr;
 	}
 	if (has_all_null_argument && func.GetReturnType().id() == LogicalTypeId::BOOLEAN &&

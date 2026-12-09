@@ -61,20 +61,34 @@ TEST_CASE("The UTC offset of a TIMETZ is read at the start of the transaction", 
 	}
 
 	// a prepared statement whose only query-dependent expressions are these casts keeps its plan and runs in later
-	// transactions: a cast that stays in the plan has the offset of the transaction that executes it. A cast of a
-	// constant does not. The optimizer folds it when the statement is prepared, and the constant keeps the offset of
-	// that transaction. That limit is not asserted.
+	// transactions. Every cast has the offset of the transaction that executes the statement, also a cast of a
+	// constant: the optimizer does not fold it into a constant of the transaction that prepared the statement
 	begin(july);
-	auto prepared = con.Prepare("SELECT $1::TIME::TIMETZ::VARCHAR, $2::VARCHAR::TIMETZ::VARCHAR, "
-	                            "min((TIME '12:00:00' + to_seconds(range))::TIMETZ)::VARCHAR FROM range(1)");
+	auto prepared = con.Prepare("SELECT TIME '12:00:00'::TIMETZ::VARCHAR, $1::TIME::TIMETZ::VARCHAR, "
+	                            "'12:00:00'::VARCHAR::TIMETZ::VARCHAR, $2::VARCHAR::TIMETZ::VARCHAR, "
+	                            "TRY_CAST(TIME '12:00:00' AS TIMETZ)::VARCHAR, "
+	                            "min((TIME '12:00:00' + to_seconds(range))::TIMETZ)::VARCHAR, "
+	                            "[TIME '12:00:00']::TIMETZ[]::VARCHAR, "
+	                            "list_transform([TIME '12:00:00'], lambda x: x::TIMETZ)::VARCHAR FROM range(1)");
 	REQUIRE(!prepared->HasError());
+	REQUIRE(!prepared->GetStatementProperties().always_require_rebind);
+	// nor does it decide a condition over such a cast: the statistics of the cast are those of the executing query
+	auto condition =
+	    con.Prepare("SELECT count(*) FROM range(3) WHERE TIME '12:00:00'::TIMETZ::VARCHAR = '12:00:00+01'");
+	REQUIRE(!condition->HasError());
+	REQUIRE(!condition->GetStatementProperties().always_require_rebind);
 	REQUIRE_NO_FAIL(con.Query("COMMIT"));
 	for (auto &start : {january, july, january}) {
 		begin(start);
 		auto result = prepared->Execute(Value::TIME(dtime_t(12 * Interval::MICROS_PER_HOUR)), Value("12:00:00"));
-		for (idx_t column = 0; column < 3; column++) {
+		for (idx_t column = 0; column < 6; column++) {
 			REQUIRE(CHECK_COLUMN(result, column, {Value(start.noon)}));
 		}
+		const auto list = Value("['" + string(start.noon) + "']");
+		REQUIRE(CHECK_COLUMN(result, 6, {list}));
+		REQUIRE(CHECK_COLUMN(result, 7, {list}));
+		result = condition->Execute();
+		REQUIRE(CHECK_COLUMN(result, 0, {Value::BIGINT(start.berlin == 3600 ? 3 : 0)}));
 		REQUIRE_NO_FAIL(con.Query("COMMIT"));
 	}
 

@@ -7,6 +7,9 @@ require icu
 statement ok
 CREATE TABLE times AS SELECT TIME '12:00:00' AS t, '12:00:00' AS s, TIMETZ '12:00:00+00' AS z FROM range(3);
 
+statement ok
+CREATE TABLE prepared_casts (a TIMETZ, b TIMETZ, c TIMETZ);
+
 # current_time has the offset of the session's time zone at the start of the transaction.
 # The casts of a TIME and of a text without an offset agree with it: as constants, and for the rows of a table
 foreach zone UTC Europe/Berlin America/New_York America/St_Johns Asia/Kolkata Asia/Kathmandu Australia/Lord_Howe Pacific/Chatham Pacific/Kiritimati Etc/GMT+12
@@ -43,7 +46,39 @@ SELECT '12:00:00+05:30'::VARCHAR::TIMETZ, (s || '-08')::TIMETZ FROM times LIMIT 
 statement ok
 COMMIT;
 
+# a prepared statement with these casts only keeps its plan. A later transaction executes it: its casts of constants
+# have the offset of that transaction as well
+statement ok
+PREPARE constant_casts AS INSERT INTO prepared_casts VALUES (TIME '12:00:00', '12:00:00'::VARCHAR::TIMETZ, $1::TIME);
+
+statement ok
+BEGIN;
+
+statement ok
+EXECUTE constant_casts(TIME '12:00:00');
+
+query III
+SELECT timezone(a) = timezone(current_time), timezone(b) = timezone(current_time), timezone(c) = timezone(current_time)
+FROM prepared_casts;
+----
+true	true	true
+
+statement ok
+ROLLBACK;
+
+statement ok
+DEALLOCATE constant_casts;
+
 endloop
+
+# a statement that is planned for one execution folds the cast of a constant
+statement ok
+SET TimeZone = 'UTC';
+
+query II
+EXPLAIN SELECT TIME '12:00:00'::TIMETZ;
+----
+physical_plan	<!REGEX>:.*CAST.*
 
 # every zone of a statement is read at one instant, the one current_timestamp returns: the offset that
 # timezone(zone, TIMETZ) gives a zone is the distance of the local time of current_timestamp in it

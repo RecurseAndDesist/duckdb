@@ -50,6 +50,14 @@ public:
 		return is_operator;
 	}
 	bool RequiresOrderedExecution() const;
+	//! Marks the expression as part of a plan that is kept and executed by later queries
+	void SetReusedAcrossQueries() {
+		reused_across_queries = true;
+	}
+	//! Whether the value belongs to the query that executes the plan and not to the one that plans it: the function, or
+	//! the body of its lambda, is consistent within a query only, and the plan is executed by later queries.
+	//! Such a value is not a constant of the plan and has no statistics
+	bool DependsOnExecutingQuery() const;
 
 	bool IsVolatile() const override;
 	bool IsConsistent() const override;
@@ -81,6 +89,8 @@ private:
 	cow_ptr<FunctionData> bind_info;
 	//! Whether or not the function is an operator, only used for rendering
 	bool is_operator;
+	//! Whether the plan of the expression is kept and executed by later queries
+	bool reused_across_queries = false;
 };
 
 } // namespace duckdb

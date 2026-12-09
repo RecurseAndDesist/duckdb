@@ -69,7 +69,20 @@ bool BoundFunctionExpression::IsFoldable() const {
 	if (lambda_expr && lambda_expr->IsVolatile()) {
 		return false;
 	}
+	if (DependsOnExecutingQuery()) {
+		// folded into a kept plan, the value of the query that planned it would be returned to every later query
+		return false;
+	}
 	return function.GetStability() == FunctionStability::VOLATILE ? false : Expression::IsFoldable();
+}
+
+bool BoundFunctionExpression::DependsOnExecutingQuery() const {
+	if (!reused_across_queries) {
+		return false;
+	}
+	auto lambda_expr = GetLambdaExpression(*this);
+	return function.GetStability() == FunctionStability::CONSISTENT_WITHIN_QUERY ||
+	       (lambda_expr && lambda_expr->RequiresRebind());
 }
 
 bool BoundFunctionExpression::CanThrow() const {
@@ -154,6 +167,7 @@ unique_ptr<Expression> BoundFunctionExpression::Copy() const {
 	auto copy =
 	    make_uniq<BoundFunctionExpression>(function, std::move(new_children), std::move(new_bind_info), is_operator);
 	copy->CopyProperties(*this);
+	copy->reused_across_queries = reused_across_queries;
 	return std::move(copy);
 }
 
