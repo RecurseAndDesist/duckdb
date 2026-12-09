@@ -25,6 +25,7 @@
 #endif
 
 #include <atomic>
+#include <climits>
 #include <thread>
 
 using namespace duckdb;
@@ -969,6 +970,8 @@ TEST_CASE("Test path canonicalization with symlinks", "[file_system]") {
 	test_cases.emplace_back("fake_dir/fake_file", "real_dir/real_file", "follow file symlink");
 	test_cases.emplace_back("real_dir/.././fake_dir/././fake_file", "././real_dir/././real_file",
 	                        "follow file symlink with dots");
+	test_cases.emplace_back("fake_dir/missing_dir/file", "real_dir/missing_dir/file",
+	                        "follow directory symlink for a missing directory");
 
 #ifndef _WIN32
 	// dangling symlinks resolve to the (non-existent) file they point to
@@ -1000,6 +1003,23 @@ TEST_CASE("Test path canonicalization with symlinks", "[file_system]") {
 	                        absolute_test_dir + "/real_dir/real_file", "follow a symlink before the parent directory");
 	test_cases.emplace_back(absolute_test_dir + "/nested/to_real/../missing_file", absolute_test_dir + "/missing_file",
 	                        "follow a symlink before the parent directory of a missing file");
+	// the same for directories that do not exist
+	test_cases.emplace_back(absolute_test_dir + "/fake_dir/missing_dir/deeper/../file",
+	                        absolute_test_dir + "/real_dir/missing_dir/file",
+	                        "follow directory symlink for missing directories with dots");
+	test_cases.emplace_back(absolute_test_dir + "/real_dir/missing_dir/../real_file",
+	                        absolute_test_dir + "/fake_dir/fake_file",
+	                        "missing directory with a parent directory before an existing file");
+#ifdef __GLIBC__
+	// glibc resolves an existing path that is longer than PATH_MAX, for which lstat fails with ENAMETOOLONG
+	auto long_path = absolute_test_dir;
+	while (long_path.size() <= PATH_MAX) {
+		long_path += "/.";
+	}
+	test_cases.emplace_back(long_path + "/nested/to_real/../real_dir/real_file",
+	                        absolute_test_dir + "/real_dir/real_file",
+	                        "follow symlinks in an existing path that is longer than PATH_MAX");
+#endif
 #endif
 
 	CanonicalizationTest::Test(test_cases);
