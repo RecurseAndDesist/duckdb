@@ -1,6 +1,7 @@
 #include "duckdb/planner/sql_export/logical_plan_sql_exporter_internal.hpp"
 #include "duckdb/planner/sql_export/bound_expression_sql_exporter_internal.hpp"
 #include "duckdb/function/scalar/compressed_materialization_utils.hpp"
+#include "duckdb/parser/expression/collate_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -38,6 +39,10 @@ static idx_t ExpressionSize(const ParsedExpression &expression) {
 }
 
 static bool IsLeaf(const ParsedExpression &expression) {
+	if (expression.GetExpressionClass() == ExpressionClass::COLLATE) {
+		// COLLATE states a type and evaluates nothing
+		return IsLeaf(expression.Cast<CollateExpression>().Child());
+	}
 	// Bare integers would become positional references in GROUP BY and ORDER BY.
 	return expression.GetExpressionClass() == ExpressionClass::COLUMN_REF ||
 	       (expression.GetExpressionClass() == ExpressionClass::CONSTANT &&
