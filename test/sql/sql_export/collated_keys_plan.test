@@ -121,6 +121,24 @@ EXPLAIN (SQL) SELECT v, row_number() OVER (PARTITION BY b, p ORDER BY v) AS rn F
 ----
 sql	<REGEX>:[\s\S]*PARTITION BY r0\.column2, r0\.column3\s[\s\S]*
 
+# Composition: COLLATE over a column reference is a leaf. A parent that reads it more than once repeats it
+query II
+EXPLAIN (SQL) SELECT k, k FROM (SELECT p COLLATE nocase AS k FROM words);
+----
+sql	<REGEX>:SELECT r0\.column3 COLLATE nocase AS k, r0\.column3 COLLATE nocase AS k\s+FROM \S+\.main\.words AS r0\([^)]*\)
+
+# COLLATE over anything else is no leaf: a parent that reads it more than once keeps the projection that computes it.
+# The columns beside it keep the composed text from growing, which alone would refuse the composition
+query II
+EXPLAIN (SQL) SELECT k, k, v, p, b FROM (SELECT upper(p) COLLATE nocase AS k, v, p, b FROM words);
+----
+sql	<REGEX>:SELECT r2\.c0 AS k, r2\.c0 AS k, r2\.c1 AS v, r2\.c2 AS p, r2\.c3 AS b\s+FROM \(\s+SELECT\s+"system"\.main\.upper\(r0\.column3\) COLLATE nocase AS c0,[\s\S]*\) AS r2\(c0, c1, c2, c3\)
+
+query II
+EXPLAIN (SQL) SELECT k, k, v, p, b FROM (SELECT p COLLATE nocase AS k, v, p, b FROM words);
+----
+sql	<REGEX>:SELECT\s+r0\.column3 COLLATE nocase AS k,\s+r0\.column3 COLLATE nocase AS k,\s+r0\.column4 AS v,\s+r0\.column3 AS p,\s+r0\.column2 AS b\s+FROM \S+\.main\.words AS r0\([^)]*\)
+
 # Without the rewrites of the optimizer grouping sets reach the text: the sets and GROUPING() name the same key
 statement ok
 PRAGMA disable_optimizer;
@@ -129,3 +147,14 @@ query II
 EXPLAIN (SQL) SELECT s, GROUPING(s) AS g, count(*) AS n FROM words GROUP BY ROLLUP (s);
 ----
 sql	<REGEX>:[\s\S]*r2\.c1 COLLATE C COLLATE nocase AS c0,[\s\S]*GROUPING\(r2\.c1 COLLATE C\) AS c3[\s\S]*GROUP BY GROUPING SETS \(\(\), \(r2\.c1 COLLATE C\)\)[\s\S]*
+
+# A COLLATE item no parent reads: over a column reference it is dropped, over anything else it stays
+query II
+EXPLAIN (SQL) SELECT v FROM (SELECT p COLLATE nocase AS k, v FROM words);
+----
+sql	<REGEX>:SELECT r0\.column4 AS v\s+FROM \S+\.main\.words AS r0\([^)]*\)
+
+query II
+EXPLAIN (SQL) SELECT v FROM (SELECT upper(p) COLLATE nocase AS k, v FROM words);
+----
+sql	<REGEX>:SELECT r2\.c1 AS v\s+FROM \(\s+SELECT "system"\.main\.upper\(r0\.column3\) COLLATE nocase AS c0, r0\.column4 AS c1\s+FROM \S+\.main\.words AS r0\([^)]*\)\s+\) AS r2\(c0, c1\)
