@@ -29,6 +29,14 @@ public:
 	static bool IsEmptySliceBound(const string &rendered_bound) {
 		return rendered_bound == "list_value()" || rendered_bound == "[]";
 	}
+	//! The operand of a subscript or slice. Both bind tighter than COLLATE, which is written without parentheses.
+	template <class BASE>
+	static string SubscriptOperandToString(const BASE &operand) {
+		if (operand.GetExpressionClass() == ExpressionClass::COLLATE) {
+			return "(" + operand.ToString() + ")";
+		}
+		return operand.ToString();
+	}
 
 public:
 	const vector<unique_ptr<ParsedExpression>> &GetChildren() const {
@@ -106,7 +114,7 @@ public:
 		case ExpressionType::OPERATOR_IS_NOT_NULL:
 			return "(" + children[0]->ToString() + " IS NOT NULL)";
 		case ExpressionType::ARRAY_EXTRACT:
-			return children[0]->ToString() + "[" + children[1]->ToString() + "]";
+			return SubscriptOperandToString(*children[0]) + "[" + children[1]->ToString() + "]";
 		case ExpressionType::ARRAY_SLICE: {
 			string begin = children[1]->ToString();
 			if (IsEmptySliceBound(begin)) {
@@ -120,10 +128,11 @@ public:
 					end = "";
 				}
 			}
+			auto slice = SubscriptOperandToString(*children[0]) + "[" + begin + ":" + end;
 			if (children.size() == 4) {
-				return children[0]->ToString() + "[" + begin + ":" + end + ":" + children[3]->ToString() + "]";
+				slice += ":" + children[3]->ToString();
 			}
-			return children[0]->ToString() + "[" + begin + ":" + end + "]";
+			return slice + "]";
 		}
 		case ExpressionType::STRUCT_EXTRACT: {
 			if (children[1]->GetExpressionType() != ExpressionType::VALUE_CONSTANT) {

@@ -1,0 +1,86 @@
+# name: test/sql/collate/collate_subscript_rendering.test
+# description: A subscript or slice over a COLLATE operand is rendered with the operand in parentheses
+# group: [collate]
+
+statement ok
+CREATE TABLE words(p VARCHAR, v INTEGER);
+
+statement ok
+INSERT INTO words VALUES ('aBc', 1), ('Abd', 2), (NULL, 3), ('b', 4);
+
+# A subscript binds tighter than COLLATE: without the parentheses the text names another expression
+statement error
+SELECT p COLLATE nocase[1:2] FROM words;
+----
+collate
+
+# The name of a column is its rendered expression. The bounds are columns: a literal is rendered as a parameter when
+# the statement is verified as a prepared statement
+query I
+SELECT column_name FROM (DESCRIBE SELECT (p COLLATE nocase)[v:v], (p COLLATE nocase)[v:], (p COLLATE nocase)[:v], (p COLLATE nocase)[v], ([p COLLATE nocase])[v:v:v], (p COLLATE nocase COLLATE noaccent)[v:v] FROM words);
+----
+(p COLLATE nocase)[v:v]
+(p COLLATE nocase)[v:]
+(p COLLATE nocase)[:v]
+(p COLLATE nocase)[v]
+list_value(p COLLATE nocase)[v:v:v]
+(p COLLATE nocase COLLATE noaccent)[v:v]
+
+# An operand that is not a COLLATE expression is rendered as before, also with COLLATE over the subscript
+query I
+SELECT column_name FROM (DESCRIBE SELECT p[v:v], p[v], p[v:v] COLLATE nocase, (p[v:v] COLLATE nocase)[v], [p][v], upper(p)[v:v] FROM words);
+----
+p[v:v]
+p[v]
+p[v:v] COLLATE nocase
+(p[v:v] COLLATE nocase)[v]
+list_value(p)[v]
+upper(p)[v:v]
+
+# The definition of a view is rendered text
+statement ok
+CREATE VIEW heads AS SELECT (p COLLATE nocase)[1:2] AS x, (p COLLATE nocase)[1] AS y, ([p COLLATE nocase, p])[2:] AS z, v FROM words;
+
+query I
+SELECT sql FROM duckdb_views() WHERE view_name = 'heads';
+----
+CREATE VIEW heads AS SELECT (p COLLATE nocase)[1:2] AS x, (p COLLATE nocase)[1] AS y, list_value(p COLLATE nocase, p)[2:] AS z, v FROM words;
+
+query TTTTT
+SELECT x, typeof(x), y, typeof(y), z FROM heads ORDER BY v;
+----
+aB	VARCHAR('nocase')	a	VARCHAR('nocase')	[aBc]
+Ab	VARCHAR('nocase')	A	VARCHAR('nocase')	[Abd]
+NULL	VARCHAR('nocase')	NULL	VARCHAR('nocase')	[NULL]
+b	VARCHAR('nocase')	b	VARCHAR('nocase')	[b]
+
+query I
+SELECT count(*) FROM heads WHERE x = 'AB';
+----
+2
+
+# The exported schema holds that text: it is read back
+statement ok
+EXPORT DATABASE '{TEST_DIR}/collate_subscript_rendering';
+
+statement ok
+DROP VIEW heads;
+
+statement ok
+DROP TABLE words;
+
+statement ok
+IMPORT DATABASE '{TEST_DIR}/collate_subscript_rendering';
+
+query TTTTT
+SELECT x, typeof(x), y, typeof(y), z FROM heads ORDER BY v;
+----
+aB	VARCHAR('nocase')	a	VARCHAR('nocase')	[aBc]
+Ab	VARCHAR('nocase')	A	VARCHAR('nocase')	[Abd]
+NULL	VARCHAR('nocase')	NULL	VARCHAR('nocase')	[NULL]
+b	VARCHAR('nocase')	b	VARCHAR('nocase')	[b]
+
+query I
+SELECT count(*) FROM heads WHERE x = 'AB';
+----
+2
