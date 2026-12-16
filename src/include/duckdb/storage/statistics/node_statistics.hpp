@@ -8,9 +8,17 @@
 
 #pragma once
 
-#include "duckdb/common/typedefs.hpp"
+#include "duckdb/common/vector.hpp"
 
 namespace duckdb {
+
+//! The distinct count includes tuples with NULL components, as in GROUP BY.
+struct ColumnSetDistinctCount {
+	//! Distinct top-level scan column indexes in increasing order.
+	vector<idx_t> columns;
+	idx_t distinct_count;
+	bool all_non_null;
+};
 
 class NodeStatistics {
 public:
@@ -32,6 +40,8 @@ public:
 	bool has_max_cardinality;
 	//! The max possible cardinality at the specified node
 	idx_t max_cardinality;
+	//! Column indexes in the scan schema. These estimates describe the complete input.
+	vector<ColumnSetDistinctCount> column_sets;
 };
 
 } // namespace duckdb

@@ -476,6 +476,20 @@ optional<RelationStats> RelationStatisticsHelper::ExtractProjectionStats(Logical
 			result.columns.back().value_bounds = child_column->value_bounds;
 		}
 	}
+	if (!child_stats.column_sets.empty()) {
+		vector<optional_idx> ids;
+		for (auto &expr : projection.expressions) {
+			optional_idx id;
+			if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+				auto &ref = expr->Cast<BoundColumnRefExpression>();
+				if (ref.Depth() == 0) {
+					id = child_stats.ColumnSetSourceId(child_stats.FindColumn(ref.Binding()));
+				}
+			}
+			ids.push_back(id);
+		}
+		result.ProjectColumnSets(child_stats.column_sets, std::move(ids));
+	}
 	result.Verify(bindings);
 	return result;
 }
@@ -776,6 +790,8 @@ optional<RelationStats> RelationStatisticsHelper::ExtractLimitStats(LogicalLimit
 	if (!result) {
 		return {};
 	}
+	result->column_sets.clear();
+	result->column_set_source_ids.clear();
 	auto available_cardinality = child_stats.cardinality;
 	if (limit.offset_val.Type() == LimitNodeType::CONSTANT_VALUE) {
 		auto offset = limit.offset_val.GetConstantValue();
@@ -860,6 +876,13 @@ optional<RelationStats> RelationStatisticsHelper::ProjectOutputStats(const Relat
 			return {};
 		}
 		result.columns.push_back(*column);
+	}
+	if (!stats.column_sets.empty()) {
+		vector<optional_idx> ids;
+		for (auto &binding : bindings) {
+			ids.push_back(stats.ColumnSetSourceId(stats.FindColumn(binding)));
+		}
+		result.ProjectColumnSets(stats.column_sets, std::move(ids));
 	}
 	result.Verify(bindings);
 	return result;

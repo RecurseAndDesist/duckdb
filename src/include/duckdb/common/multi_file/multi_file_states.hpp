@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "duckdb/storage/statistics/node_statistics.hpp"
+
 #include "duckdb/common/multi_file/multi_file_data.hpp"
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/common/condition_variable.hpp"
@@ -93,6 +95,8 @@ struct MultiFileBindData : public TableFunctionData {
 	//! Bound file descriptions, retained independently of consumable readers.
 	//! Contains the first file or all files opened for schema discovery.
 	vector<shared_ptr<BaseUnionData>> union_readers;
+	//! Tuple NDVs resolved against the unpruned scan output schema.
+	vector<ColumnSetDistinctCount> column_sets;
 
 	void Initialize(shared_ptr<BaseFileReader> reader) {
 		initial_reader = std::move(reader);

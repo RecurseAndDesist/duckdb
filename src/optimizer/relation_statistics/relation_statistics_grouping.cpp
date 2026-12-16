@@ -63,6 +63,12 @@ CardinalityValue RelationStatisticsHelper::EstimateGroupCardinality(LogicalOpera
                                                                     const RelationStats &input_stats,
                                                                     vector<idx_t> groups,
                                                                     RelationStatsExtractor &extractor) {
+	if (!input_stats.column_sets.empty()) {
+		auto measured = input_stats.FindColumnSet(groups);
+		if (measured) {
+			return MinValue(input_stats.cardinality, CardinalityValue(measured->distinct_count));
+		}
+	}
 	vector<ColumnAlias> aliases;
 	if (groups.size() > 1) {
 		RelationProperties properties(DistinctnessPropagation::UNARY_OPERATORS_AND_JOINS, extractor.GetContext(),

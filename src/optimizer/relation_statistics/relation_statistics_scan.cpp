@@ -27,6 +27,7 @@
 #include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace duckdb {
@@ -746,6 +747,29 @@ RelationStats RelationStatisticsHelper::ExtractGetStats(LogicalGet &get, ClientC
 		}
 	}
 	result.columns = std::move(output_columns);
+	if (!source_stats.column_sets.empty() && !get.GetColumnIds().empty() && get.children.empty() &&
+	    !get.table_filters.HasFilters() && get.scan_partition_indices.empty()) {
+		vector<optional_idx> ids;
+		for (auto binding : get.GetColumnBindings()) {
+			if (binding.table_index == get.table_index) {
+				auto &id = get.GetColumnIndex(binding);
+				ids.push_back(!id.HasPrimaryIndex() || id.IsVirtualColumn() || id.HasChildren() || id.HasType()
+				                  ? optional_idx()
+				                  : optional_idx(id.GetPrimaryIndex()));
+			}
+		}
+		result.ProjectColumnSets(source_stats.column_sets, std::move(ids));
+		// HLLs estimated independently on the same rows can put a tuple below one of its subsets.
+		for (auto &set : result.column_sets) {
+			for (const auto &subset : result.column_sets) {
+				if (subset.columns.size() < set.columns.size() &&
+				    std::includes(set.columns.begin(), set.columns.end(), subset.columns.begin(),
+				                  subset.columns.end())) {
+					set.distinct_count = MaxValue(set.distinct_count, subset.distinct_count);
+				}
+			}
+		}
+	}
 	result.stats_initialized = true;
 	D_ASSERT(base_table_cardinality == 0 || base_table_cardinality >= result.cardinality);
 	return result;
@@ -783,6 +807,10 @@ template <class T>
 static RelationStats ConditionFilterStatsInternal(const RelationStats &child_stats, const vector<T> &expressions,
                                                   const vector<ColumnBinding> &bindings) {
 	auto result = child_stats;
+	if (!expressions.empty()) {
+		result.column_sets.clear();
+		result.column_set_source_ids.clear();
+	}
 	RelationColumnStatsLookup columns(child_stats);
 	FilterEstimate estimate {child_stats.cardinality, true};
 	for (auto &expression : expressions) {

@@ -551,6 +551,8 @@ private:
 	//! Exact key coverage stays pair-specific; statistical support can be shared across factors.
 	bool CoversUniqueKey(RelationIndex relation, const column_binding_set_t &bindings) const;
 	CardinalityValue GetUniqueKeyDomain(JoinRelationSet &join_pair, const vector<EqualitySelectivityTerm> &terms);
+	optional<CardinalityValue> GetMeasuredGroupDomain(JoinRelationSet &join_pair,
+	                                                  const vector<EqualitySelectivityTerm> &terms);
 	optional<CardinalityValue> GetSharedGroupDomain(JoinRelationSet &join_pair,
 	                                                const vector<EqualitySelectivityTerm> &terms);
 	CardinalityValue GetJointDomain(JoinRelationSet &join_pair, const vector<EqualitySelectivityTerm> &terms,
@@ -607,6 +609,40 @@ CardinalityEstimation::EqualityEstimates::GetUniqueKeyDomain(JoinRelationSet &jo
 		if (CoversUniqueKey(relation, bindings)) {
 			domain = MaxValue(domain, estimation.GetNumerator(estimation.set_manager.GetJoinRelation(relation)));
 		}
+	}
+	return domain;
+}
+
+optional<CardinalityValue>
+CardinalityEstimation::EqualityEstimates::GetMeasuredGroupDomain(JoinRelationSet &join_pair,
+                                                                 const vector<EqualitySelectivityTerm> &terms) {
+	// Marginals alone cannot supply the unmeasured side of a composite equality.
+	// Use both complete tuple populations only when ordinary and NULL-safe equality agree.
+	CardinalityValue domain(1);
+	for (auto relation : {join_pair.relations[0], join_pair.relations[1]}) {
+		auto &leaf = estimation.leaves.at(relation.index);
+		if (leaf.column_sets.empty()) {
+			return {};
+		}
+		vector<idx_t> columns;
+		for (auto &term : terms) {
+			auto lhs = equalities.GetColumnBinding(term.left_value);
+			auto rhs = equalities.GetColumnBinding(term.right_value);
+			if (!lhs || !rhs || lhs->table_index == rhs->table_index) {
+				return {};
+			}
+			auto column = lhs->table_index.index == relation.index ? lhs : rhs;
+			if (column->table_index.index != relation.index) {
+				return {};
+			}
+			columns.push_back(column->column_index.GetIndex());
+		}
+		auto measured = leaf.FindColumnSet(std::move(columns));
+		// Every equality must pair a distinct coordinate on each side.
+		if (!measured || !measured->all_non_null || measured->columns.size() != terms.size()) {
+			return {};
+		}
+		domain = MaxValue(domain, MinValue(leaf.cardinality, CardinalityValue(measured->distinct_count)));
 	}
 	return domain;
 }
@@ -742,6 +778,13 @@ CardinalityValue CardinalityEstimation::EqualityEstimates::GetSelectivity(JoinRe
 	// Only the original complete factor can use the producer's tuple count.
 	optional<CardinalityValue> group_domain;
 	if (combination == DomainCombination::JOINT && factor.terms.size() > 1) {
+		// A two-input factor has no preceding intersection or fallback coordinate to reapply.
+		if (estimation.leaves.size() == 2 && estimation.leaf_filters.empty() && factor.implied.empty()) {
+			auto measured = GetMeasuredGroupDomain(join_pair, factor.terms);
+			if (measured) {
+				return CardinalityValue(1) / MaxValue(*measured, GetUniqueKeyDomain(join_pair, factor.terms));
+			}
+		}
 		group_domain = GetSharedGroupDomain(join_pair, factor.terms);
 	}
 	auto result = EstimateFactor(join_pair, factor, combination, group_domain);

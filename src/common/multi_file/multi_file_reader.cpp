@@ -71,6 +71,7 @@ unique_ptr<FunctionData> MultiFileBindData::Copy() const {
 	result->columns = columns;
 	result->reader_bind = reader_bind;
 	result->file_options = file_options;
+	result->column_sets = column_sets;
 	result->types = types;
 	result->names = names;
 	result->virtual_columns = virtual_columns;
@@ -1536,7 +1537,9 @@ void MultiFileOptions::SetColumnStatistics(Context &context, const Identifier &k
 // A key of the column_statistics option names a column of the scan - the way RETURN_STATS names what it wrote: every
 // component of the path quoted, "s"."x" for field x of struct column s, "l"."element" for the elements of list or
 // array column l, "m"."key" / "m"."value" for a map. A key without quotes is a plain top-level column name.
-static vector<string> ParseColumnStatisticsKey(const string &key) {
+static vector<string> ParseColumnStatisticsKey(const string &key, bool &is_set) {
+	is_set = false;
+	char delimiter = 0;
 	vector<string> path;
 	if (key.find('"') == string::npos) {
 		path.push_back(key);
@@ -1567,11 +1570,13 @@ static vector<string> ParseColumnStatisticsKey(const string &key) {
 		}
 		path.push_back(std::move(component));
 		if (pos < key.size()) {
-			if (key[pos] != '.') {
+			if ((!delimiter || delimiter == ',') && key[pos] == ',' && pos + 1 < key.size()) {
+				is_set = true;
+			} else if (is_set || key[pos] != '.') {
 				throw InvalidInputException("column_statistics: key '%s' has '%c' where a '.' or the end was expected",
 				                            key, key[pos]);
 			}
-			pos++;
+			delimiter = key[pos++];
 		}
 	}
 	return path;
@@ -1675,8 +1680,86 @@ static optional_ptr<BaseStatistics> DescendColumnStatistics(BaseStatistics &stat
 	}
 }
 
+void MultiFileOptions::DropColumnSetStatistics() {
+	if (column_statistics.IsNull()) {
+		return;
+	}
+	auto &entries = MapValue::GetChildren(column_statistics);
+	vector<Value> retained;
+	for (auto &entry : entries) {
+		auto &key = StructValue::GetChildren(entry)[0];
+		bool is_set = false;
+		if (!key.IsNull() && StringValue::Get(key).find(',') != string::npos) {
+			ParseColumnStatisticsKey(StringValue::Get(key), is_set);
+		}
+		if (!is_set) {
+			retained.push_back(entry);
+		}
+	}
+	if (retained.size() != entries.size()) {
+		column_statistics = Value::MAP(ListType::GetChildType(column_statistics.type()), std::move(retained));
+	}
+}
+
+static void BindColumnSetStatistics(Context &context, const vector<Identifier> &names, const string &key,
+                                    const vector<string> &parts, const Value &given,
+                                    vector<ColumnSetDistinctCount> &result) {
+	vector<idx_t> indices;
+	for (auto &part : parts) {
+		auto it = std::find(names.begin(), names.end(), Identifier(part));
+		if (it == names.end()) {
+			throw InvalidInputException("column_statistics: unknown column '%s' in set '%s'", part, key);
+		}
+		indices.push_back(NumericCast<idx_t>(it - names.begin()));
+	}
+	std::sort(indices.begin(), indices.end());
+	if (std::adjacent_find(indices.begin(), indices.end()) != indices.end()) {
+		throw InvalidInputException("column_statistics: duplicate column in set '%s'", key);
+	}
+	for (auto &known : result) {
+		if (known.columns == indices) {
+			throw InvalidInputException("column_statistics: duplicate statistics for column set '%s'", key);
+		}
+	}
+	optional<idx_t> distinct, count, null_count;
+	for (auto &stat : MapValue::GetChildren(given)) {
+		auto &kv = StructValue::GetChildren(stat);
+		if (kv[0].IsNull() || kv[1].IsNull()) {
+			continue;
+		}
+		auto field = StringUtil::Lower(StringValue::Get(kv[0]));
+		if (field != "distinct_count" && field != "count" && field != "null_count") {
+			continue;
+		}
+		auto value = kv[1].TryCastAs(context, LogicalType::UBIGINT);
+		if (!value) {
+			throw InvalidInputException("column_statistics: invalid %s for column set '%s'", field, key);
+		}
+		auto n = UBigIntValue::Get(*value);
+		if (field == "distinct_count") {
+			distinct = n;
+		} else if (field == "count") {
+			count = n;
+		} else {
+			null_count = n;
+		}
+	}
+	if (!distinct || (*distinct == 0 && (!count || *count != 0)) ||
+	    (count && (*distinct > *count || (null_count && *null_count > *count)))) {
+		throw InvalidInputException("column_statistics: invalid counts for column set '%s'", key);
+	}
+	result.push_back({std::move(indices), *distinct, null_count && *null_count == 0});
+}
+
 void MultiFileOptions::VerifyColumnStatistics(Context &context, const vector<Identifier> &names,
                                               const vector<LogicalType> &types) const {
+	vector<ColumnSetDistinctCount> sets;
+	BindColumnStatistics(context, names, types, sets);
+}
+
+void MultiFileOptions::BindColumnStatistics(Context &context, const vector<Identifier> &names,
+                                            const vector<LogicalType> &types,
+                                            vector<ColumnSetDistinctCount> &sets) const {
 	if (column_statistics.IsNull()) {
 		return;
 	}
@@ -1686,7 +1769,12 @@ void MultiFileOptions::VerifyColumnStatistics(Context &context, const vector<Ide
 			continue;
 		}
 		auto &key = StringValue::Get(key_value[0]);
-		auto path = ParseColumnStatisticsKey(key);
+		bool is_set;
+		auto path = ParseColumnStatisticsKey(key, is_set);
+		if (is_set) {
+			BindColumnSetStatistics(context, names, key, path, key_value[1], sets);
+			continue;
+		}
 		optional_idx column;
 		for (idx_t i = 0; i < names.size(); i++) {
 			if (names[i] == Identifier(path[0])) {
@@ -1721,7 +1809,11 @@ unique_ptr<BaseStatistics> MultiFileOptions::GetColumnStatistics(Context &contex
 			continue;
 		}
 		auto &key = StringValue::Get(key_value[0]);
-		auto path = ParseColumnStatisticsKey(key);
+		bool is_set;
+		auto path = ParseColumnStatisticsKey(key, is_set);
+		if (is_set) {
+			continue;
+		}
 		if (Identifier(path[0]) != column_name) {
 			continue;
 		}

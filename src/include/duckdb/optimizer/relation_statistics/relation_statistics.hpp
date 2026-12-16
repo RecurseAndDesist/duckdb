@@ -13,6 +13,7 @@
 #include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/types.hpp"
+#include "duckdb/storage/statistics/node_statistics.hpp"
 #include "duckdb/planner/column_binding.hpp"
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/optimizer/relation_statistics/cardinality_value.hpp"
@@ -98,6 +99,10 @@ public:
 public:
 	optional_idx FindColumn(ColumnBinding binding) const;
 	optional_ptr<const RelationColumnStats> GetColumnStats(ColumnBinding binding) const;
+	//! Remap complete tuple evidence to direct output references, dropping unavailable keys.
+	void ProjectColumnSets(const vector<ColumnSetDistinctCount> &source, vector<optional_idx> source_ids);
+	optional_idx ColumnSetSourceId(optional_idx output) const;
+	optional_ptr<const ColumnSetDistinctCount> FindColumnSet(vector<idx_t> indices) const;
 	bool MatchesBindings(const vector<ColumnBinding> &bindings) const;
 	//! Reconcile the point with its structural upper bound, then cap current column domains.
 	void CapCurrentDomainsToCardinality();
@@ -110,6 +115,10 @@ public:
 
 public:
 	vector<RelationColumnStats> columns;
+	//! Complete tuple NDVs in source coordinates, valid only at this row population.
+	vector<ColumnSetDistinctCount> column_sets;
+	//! Direct aliases of one column retain the same source coordinate.
+	vector<optional_idx> column_set_source_ids;
 	CardinalityValue cardinality;
 	//! A provider or structural upper bound, never inferred from the point estimate.
 	optional_idx max_cardinality;

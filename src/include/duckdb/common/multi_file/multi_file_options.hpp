@@ -17,6 +17,7 @@ namespace duckdb {
 class BaseStatistics;
 struct BindInfo;
 class MultiFileList;
+struct ColumnSetDistinctCount;
 
 enum class MultiFileColumnMappingMode : uint8_t { BY_NAME, BY_FIELD_ID };
 
@@ -51,7 +52,8 @@ struct MultiFileOptions {
 	//! name to its value as text - "min", "max", "count", "null_count" and "distinct_count" - the shape
 	//! COPY ... (RETURN_STATS) reports them in, keys included: a quoted column path, "s"."x" for a struct field,
 	//! "l"."element" for the elements of a list or an array, "m"."key" / "m"."value" for a map (an unquoted key
-	//! is a plain column name).
+	//! is a plain column name). A comma-separated set of quoted top-level names ("a","b") carries the number of
+	//! distinct tuples including NULL combinations. Its null_count counts rows with any NULL key component.
 	//! The keys name the columns OF THE SCAN - what it produces after union_by_name, schema mapping or renames
 	//! across its files - not the columns of any one file. They stand in for the statistics the files would be
 	//! opened for, which lets a caller that knows the data (a catalog, a query coordinator) hand them to the
@@ -97,6 +99,11 @@ struct MultiFileOptions {
 	//! nothing about it. The bounds are cast to the column's type; a value that does not cast is an error.
 	DUCKDB_API unique_ptr<BaseStatistics> GetColumnStatistics(Context &context, const Identifier &column_name,
 	                                                          const LogicalType &type) const;
+	//! Forget tuple estimates after pruning the files that supplied them.
+	DUCKDB_API void DropColumnSetStatistics();
+	//! Verify the option and bind tuple NDVs to positions in this scan's schema.
+	DUCKDB_API void BindColumnStatistics(Context &context, const vector<Identifier> &names,
+	                                     const vector<LogicalType> &types, vector<ColumnSetDistinctCount> &sets) const;
 	//! Set "maximum_sample_files" from an option value - a positive count, or -1 for all files
 	DUCKDB_API void SetMaximumSampleFiles(Context &context, const Identifier &key, const Value &val);
 	//! Set "maximum_sample_files" from an option value, returning false if it is not a valid count
