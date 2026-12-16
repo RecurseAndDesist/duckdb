@@ -35,6 +35,8 @@ struct EqualitySelectivityInput {
 	reference<JoinPredicate> predicate;
 	DistinctCount left_domain;
 	DistinctCount right_domain;
+	optional<CardinalityValue> left_observed;
+	optional<CardinalityValue> right_observed;
 };
 
 struct EqualityFallbackSupport {
@@ -72,9 +74,11 @@ private:
 		//! Opaque expressions provide accounting identity, never a column/key proof.
 		ColumnBinding key_binding;
 		CardinalityValue domain;
+		optional<CardinalityValue> observed_domain;
 	};
 
 	struct EqualityClass {
+		bool use_observed_domains = true;
 		unordered_map<RelationIndex, vector<idx_t>> values;
 	};
 
