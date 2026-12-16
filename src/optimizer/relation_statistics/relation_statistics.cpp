@@ -101,6 +101,65 @@ optional_ptr<const RelationColumnStats> RelationStats::GetColumnStats(ColumnBind
 	return columns[column_idx.GetIndex()];
 }
 
+void RelationStats::ProjectColumnSets(const vector<ColumnSetDistinctCount> &source, vector<optional_idx> source_ids) {
+	D_ASSERT(source_ids.size() == columns.size());
+	unordered_map<idx_t, idx_t> marginals;
+	for (idx_t i = 0; i < source_ids.size(); i++) {
+		if (!source_ids[i].IsValid()) {
+			continue;
+		}
+		auto &lower = marginals[source_ids[i].GetIndex()];
+		auto &domain = columns[i].current_domain;
+		if (domain.IsObserved()) {
+			lower = MaxValue(lower, domain.distinct_count.GetIndex());
+		}
+	}
+	for (auto &set : source) {
+		auto count = set.distinct_count;
+		bool complete = true;
+		for (auto id : set.columns) {
+			auto it = marginals.find(id);
+			if (it == marginals.end()) {
+				complete = false;
+				break;
+			}
+			// Independent sketches can disagree. Every observed marginal is a lower bound on the tuple NDV.
+			count = MaxValue(count, it->second);
+		}
+		if (complete) {
+			column_sets.push_back({set.columns, count, set.all_non_null});
+		}
+	}
+	if (!column_sets.empty()) {
+		column_set_source_ids = std::move(source_ids);
+	}
+}
+
+optional_idx RelationStats::ColumnSetSourceId(optional_idx output) const {
+	if (!output.IsValid() || output.GetIndex() >= column_set_source_ids.size()) {
+		return {};
+	}
+	return column_set_source_ids[output.GetIndex()];
+}
+
+optional_ptr<const ColumnSetDistinctCount> RelationStats::FindColumnSet(vector<idx_t> indices) const {
+	for (auto &index : indices) {
+		auto id = ColumnSetSourceId(index);
+		if (!id.IsValid()) {
+			return nullptr;
+		}
+		index = id.GetIndex();
+	}
+	std::sort(indices.begin(), indices.end());
+	indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
+	for (auto &set : column_sets) {
+		if (set.columns == indices) {
+			return &set;
+		}
+	}
+	return nullptr;
+}
+
 bool RelationStats::MatchesBindings(const vector<ColumnBinding> &bindings) const {
 	if (columns.size() != bindings.size()) {
 		return false;

@@ -1,0 +1,337 @@
+# name: test/sql/optimizer/column_set_distinct_counts.test
+# description: Exact top-level column sets supply tuple NDVs to grouping and equality joins
+# group: [optimizer]
+
+require parquet
+
+statement ok
+COPY (SELECT (i%16)::DOUBLE a, (i%16)::DOUBLE b, (i%2)::DOUBLE c FROM range(1024) t(i)) TO '{TEST_DIR}/tuples.parquet';
+
+statement ok
+CREATE VIEW pairs AS FROM read_parquet('{TEST_DIR}/tuples.parquet', column_statistics := MAP {'"b","a"': MAP {'distinct_count':'16', 'count':'1024', 'null_count':'0'}});
+
+statement ok
+CREATE VIEW marginals AS FROM read_parquet('{TEST_DIR}/tuples.parquet', column_statistics := MAP {'a': MAP {'distinct_count':'16'}, 'b': MAP {'distinct_count':'16'}});
+
+statement ok
+CREATE VIEW pair_marginals AS FROM read_parquet('{TEST_DIR}/tuples.parquet', column_statistics := MAP {'"b","a"': MAP {'distinct_count':'16', 'count':'1024', 'null_count':'0'}, 'a': MAP {'distinct_count':'16'}, 'b': MAP {'distinct_count':'16'}});
+
+# Identical marginals can describe a diagonal or a full grid. Only the complete set has 16 groups.
+query II
+EXPLAIN (FORMAT compact) SELECT b,a,count(*) FROM pairs GROUP BY b,a;
+----
+physical_plan	<REGEX>:(?s).*HASH_GROUP_BY \(est=16\).*
+
+query II
+EXPLAIN (FORMAT compact) SELECT a,b,count(*) FROM marginals GROUP BY a,b;
+----
+physical_plan	<!REGEX>:(?s).*HASH_GROUP_BY \(est=16\).*
+
+query I
+SELECT count(*) FROM (SELECT b AS x,a AS y FROM pairs GROUP BY x,y);
+----
+16
+
+# Both input tuple populations are required. The tuple estimate works without scalar NDVs.
+query II
+EXPLAIN (FORMAT compact) SELECT l.a FROM pair_marginals l JOIN pair_marginals r ON l.a=r.b AND r.a=l.b;
+----
+physical_plan	<REGEX>:(?s).*HASH_JOIN \(est=65536\).*
+
+query I
+SELECT count(*) FROM (SELECT l.a FROM pair_marginals l JOIN pair_marginals r ON l.a=r.b AND r.a=l.b);
+----
+65536
+
+query II
+EXPLAIN (FORMAT compact) SELECT l.a FROM pairs l JOIN pairs r ON l.a=r.b AND r.a=l.b;
+----
+physical_plan	<REGEX>:(?s).*HASH_JOIN \(est=65536\).*
+
+query I
+SELECT count(*) FROM (SELECT l.a FROM pairs l JOIN pairs r ON l.a=r.b AND r.a=l.b);
+----
+65536
+
+query II
+EXPLAIN (FORMAT compact) SELECT l.a FROM pair_marginals l JOIN marginals r USING(a,b);
+----
+physical_plan	<!REGEX>:(?s).*HASH_JOIN \(est=65536\).*
+
+# Adding a key, dropping a key, filtering rows or truncating the input changes the evidence.
+query II
+EXPLAIN (FORMAT compact) SELECT a,b,c,count(*) FROM pair_marginals GROUP BY a,b,c;
+----
+physical_plan	<!REGEX>:(?s).*HASH_GROUP_BY \(est=16\).*
+
+query II
+EXPLAIN (FORMAT compact) SELECT c,count(*) FROM pairs GROUP BY c;
+----
+physical_plan	<!REGEX>:(?s).*HASH_GROUP_BY \(est=16\).*
+
+query II
+EXPLAIN (FORMAT compact) SELECT a,b,count(*) FROM pair_marginals WHERE a>7 GROUP BY a,b;
+----
+physical_plan	<!REGEX>:(?s).*HASH_GROUP_BY \(est=16\).*
+
+query I
+SELECT count(*) FROM (SELECT a,b FROM pair_marginals WHERE a>7 GROUP BY a,b);
+----
+8
+
+query II
+EXPLAIN (FORMAT compact) SELECT a,b,count(*) FROM (FROM pair_marginals LIMIT 128) t GROUP BY a,b;
+----
+physical_plan	<!REGEX>:(?s).*HASH_GROUP_BY \(est=16\).*
+
+# Both aliases of the same coordinate carry its NDV through the CTE.
+foreach col x z
+
+query II
+EXPLAIN (FORMAT compact) WITH p AS MATERIALIZED (SELECT a x,a z,b y FROM pairs) SELECT {col},y,max(x),max(z) FROM p GROUP BY {col},y;
+----
+physical_plan	<REGEX>:(?s).*HASH_GROUP_BY \(est=16\).*
+
+query II
+EXPLAIN (FORMAT compact) WITH p AS MATERIALIZED (SELECT a x,a z,b y FROM pairs) SELECT p.x,p.z FROM p JOIN pairs s ON p.{col}=s.a AND p.y=s.b;
+----
+physical_plan	<REGEX>:(?s).*HASH_JOIN \(est=65536\).*
+
+endloop
+
+# Grouping by two aliases of the same coordinate still groups by one value.
+query II
+EXPLAIN (FORMAT compact) WITH p AS MATERIALIZED (SELECT a x,a z,b y FROM pairs) SELECT x,y,max(z) FROM p GROUP BY x,y,z;
+----
+physical_plan	<REGEX>:(?s).*HASH_GROUP_BY \(est=16\).*
+
+query I
+WITH p AS MATERIALIZED (SELECT a x,a z,b y FROM pairs) SELECT count(*) FROM (SELECT x,y,max(z) FROM p GROUP BY x,y,z);
+----
+16
+
+# Repeated coordinates in a join can add a new equality across the two sides.
+statement ok
+COPY (SELECT (i%16)::DOUBLE a, ((i%16)+1)::DOUBLE b FROM range(1024) t(i)) TO '{TEST_DIR}/shifted.parquet';
+
+statement ok
+CREATE VIEW shifted AS FROM read_parquet('{TEST_DIR}/shifted.parquet', column_statistics := MAP {'a': MAP {'distinct_count':'16'}, 'b': MAP {'distinct_count':'16'}, '"a","b"': MAP {'distinct_count':'16','null_count':'0'}});
+
+statement ok
+CREATE VIEW extra_equality AS WITH p AS MATERIALIZED (SELECT a x,a z,b y FROM shifted), q AS MATERIALIZED (SELECT a u,b v,b w FROM shifted) SELECT p.x FROM p JOIN q ON p.x=q.u AND p.y=q.w AND p.z=q.v;
+
+query II
+EXPLAIN (FORMAT compact) SELECT * FROM extra_equality;
+----
+physical_plan	<!REGEX>:(?s).*HASH_JOIN \(est=65536\).*
+
+query I
+SELECT count(*) FROM extra_equality;
+----
+0
+
+# Independent sketches can put a tuple below an observed scalar NDV.
+statement ok
+CREATE VIEW noisy AS FROM read_parquet('{TEST_DIR}/tuples.parquet', column_statistics := MAP {'a': MAP {'distinct_count':'16'},'b': MAP {'distinct_count':'16'},'"a","b"': MAP {'distinct_count':'14','null_count':'0'}});
+
+query II
+EXPLAIN (FORMAT compact) SELECT a,b,count(*) FROM noisy GROUP BY a,b;
+----
+physical_plan	<REGEX>:(?s).*HASH_GROUP_BY \(est=16\).*
+
+query II
+EXPLAIN (FORMAT compact) SELECT l.a FROM noisy l JOIN noisy r USING(a,b);
+----
+physical_plan	<REGEX>:(?s).*HASH_JOIN \(est=65536\).*
+
+# A measured pair bounds a measured triple, in either input order.
+statement ok
+CREATE VIEW pair_first AS FROM read_parquet('{TEST_DIR}/tuples.parquet', column_statistics := MAP {'"a","b"': MAP {'distinct_count':'16','null_count':'0'}, '"a","b","c"': MAP {'distinct_count':'14','null_count':'0'}});
+
+statement ok
+CREATE VIEW triple_first AS FROM read_parquet('{TEST_DIR}/tuples.parquet', column_statistics := MAP {'"c","a","b"': MAP {'distinct_count':'14','null_count':'0'}, '"b","a"': MAP {'distinct_count':'16','null_count':'0'}});
+
+foreach view pair_first triple_first
+
+query II
+EXPLAIN (FORMAT compact) SELECT a,b,c,count(*) FROM {view} GROUP BY a,b,c;
+----
+physical_plan	<REGEX>:(?s).*HASH_GROUP_BY \(est=16\).*
+
+query II
+EXPLAIN (FORMAT compact) SELECT l.a FROM {view} l JOIN {view} r USING(a,b,c);
+----
+physical_plan	<REGEX>:(?s).*HASH_JOIN \(est=65536\).*
+
+endloop
+
+query II
+SELECT (SELECT count(*) FROM (SELECT a,b,c FROM pair_first GROUP BY ALL)), (SELECT count(*) FROM pair_first l JOIN triple_first r USING(a,b,c));
+----
+16	65536
+
+# A NULL-bearing tuple is a group. Ordinary and NULL-safe equality have different result sizes.
+statement ok
+COPY (SELECT CASE WHEN i%16=0 THEN NULL ELSE (i%16)::DOUBLE END a, (i%16)::DOUBLE b FROM range(1024) t(i)) TO '{TEST_DIR}/nullable_tuples.parquet';
+
+statement ok
+CREATE VIEW nullable_pairs AS FROM read_parquet('{TEST_DIR}/nullable_tuples.parquet', column_statistics := MAP {'"b","a"': MAP {'distinct_count':'16', 'count':'1024', 'null_count':'64'}, 'a': MAP {'distinct_count':'15'}, 'b': MAP {'distinct_count':'16'}});
+
+query II
+EXPLAIN (FORMAT compact) SELECT b,a,count(*) FROM nullable_pairs GROUP BY a,b;
+----
+physical_plan	<REGEX>:(?s).*HASH_GROUP_BY \(est=16\).*
+
+query I
+SELECT count(*) FROM (SELECT a,b FROM nullable_pairs GROUP BY a,b);
+----
+16
+
+query II
+EXPLAIN (FORMAT compact) SELECT l.a FROM nullable_pairs l JOIN nullable_pairs r ON l.a=r.a AND l.b=r.b;
+----
+physical_plan	<!REGEX>:(?s).*HASH_JOIN \(est=65536\).*
+
+query I
+SELECT count(*) FROM (SELECT l.a FROM nullable_pairs l JOIN nullable_pairs r ON l.a=r.a AND l.b=r.b);
+----
+61440
+
+query II
+EXPLAIN (FORMAT compact) SELECT l.a FROM nullable_pairs l JOIN nullable_pairs r ON l.a IS NOT DISTINCT FROM r.a AND l.b IS NOT DISTINCT FROM r.b;
+----
+physical_plan	<!REGEX>:(?s).*HASH_JOIN \(est=65536\).*
+
+query I
+SELECT count(*) FROM (SELECT l.a FROM nullable_pairs l JOIN nullable_pairs r ON l.a IS NOT DISTINCT FROM r.a AND l.b IS NOT DISTINCT FROM r.b);
+----
+65536
+
+# File pruning can remove the partition filter from the remaining scan. Its input tuple count is stale.
+statement ok
+COPY (SELECT (i%16)::DOUBLE a, (i%16)::DOUBLE b, i%2 p FROM range(1024) t(i)) TO '{TEST_DIR}/hive_tuples' (FORMAT parquet, PARTITION_BY(p));
+
+statement ok
+CREATE VIEW part AS FROM read_parquet('{TEST_DIR}/hive_tuples/*/*.parquet', column_statistics := MAP {'"b","a"': MAP {'distinct_count':'16', 'count':'1024', 'null_count':'0'}, 'a': MAP {'distinct_count':'16'}, 'b': MAP {'distinct_count':'16'}});
+
+query II
+EXPLAIN (FORMAT compact) SELECT a,b,count(*) FROM part GROUP BY a,b;
+----
+physical_plan	<REGEX>:(?s).*HASH_GROUP_BY \(est=16\).*
+
+query II
+EXPLAIN (FORMAT compact) SELECT a,b,count(*) FROM part WHERE p=1 GROUP BY b,a;
+----
+physical_plan	<!REGEX>:(?s).*HASH_GROUP_BY \(est=16\).*
+
+query I
+SELECT count(*) FROM (SELECT a,b FROM part WHERE p=1 GROUP BY b,a);
+----
+8
+
+# A comma inside one identifier still denotes an ordinary scalar column. A dot introduces a nested path.
+statement ok
+COPY (SELECT 1 AS "a,b", {'x':2} AS s, 3 AS "b""c") TO '{TEST_DIR}/quoted_sets.parquet' ;
+
+query I
+SELECT "a,b" FROM read_parquet('{TEST_DIR}/quoted_sets.parquet', column_statistics := MAP {'"a,b"': MAP {'min':'1'}, '"s"."x"': MAP {'min':'2'}, '"a,b","b""c"': MAP {'distinct_count':'1'}});
+----
+1
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/tuples.parquet', column_statistics := MAP {'"a","q"': MAP {'distinct_count':'1'}});
+----
+unknown column
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/tuples.parquet', column_statistics := MAP {'"a","A"': MAP {'distinct_count':'1'}});
+----
+duplicate column
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/tuples.parquet', column_statistics := MAP {'"a","b"': MAP {'distinct_count':'1'}, '"b","a"': MAP {'distinct_count':'2'}});
+----
+duplicate statistics
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/tuples.parquet', column_statistics := MAP {'"a","b"': MAP {'count':'2'}});
+----
+invalid counts
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/tuples.parquet', column_statistics := MAP {'"a","b"': MAP {'distinct_count':'-1'}});
+----
+invalid distinct_count
+
+# Exact counts supplied on different sets describe the same scan.
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/tuples.parquet', column_statistics := MAP {'"a","b"': MAP {'distinct_count':'2','count':'2'}, '"b","c"': MAP {'distinct_count':'1','count':'1'}});
+----
+inconsistent row counts
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/tuples.parquet', column_statistics := MAP {'"a","b"': MAP {'distinct_count':'1','count':'1','null_count':'2'}});
+----
+invalid counts
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/tuples.parquet', column_statistics := MAP {'"a","b"."c"': MAP {'distinct_count':'1'}});
+----
+column_statistics: key
+
+# Supply the row count once for the whole input. The scan has only the file size and schema
+# for its own estimate. Marginals, pairs and triples can each overshoot the supplied population.
+statement ok
+COPY (SELECT i::DOUBLE a,(13*i+32)::DOUBLE b,(3*i)::DOUBLE c FROM range(32) t(i)) TO '{TEST_DIR}/small_keys.parquet';
+
+statement ok
+SET VARIABLE key_files = (SELECT list({filename:filename,file_size:octet_length(content)}) FROM read_blob('{TEST_DIR}/small_keys.parquet'));
+
+statement ok
+SET VARIABLE key_schema = MAP {'a':{name:'a',type:'DOUBLE',default_value:NULL::VARCHAR},'b':{name:'b',type:'DOUBLE',default_value:NULL::VARCHAR},'c':{name:'c',type:'DOUBLE',default_value:NULL::VARCHAR}};
+
+statement ok
+CREATE VIEW keys AS FROM read_parquet(getvariable('key_files'), schema=getvariable('key_schema'), column_statistics := MAP {'a': MAP {'distinct_count':'34'}, '"a","b"': MAP {'distinct_count':'33'}, '"a","b","c"': MAP {'distinct_count':'35','count':'32'}});
+
+foreach keys a a,b a,b,c
+
+query II
+EXPLAIN (FORMAT compact) SELECT {keys} FROM keys GROUP BY ALL;
+----
+physical_plan	<REGEX>:(?s).*HASH_GROUP_BY \(est=32\).*
+
+query I
+SELECT count(*) FROM (SELECT {keys} FROM keys GROUP BY ALL);
+----
+32
+
+endloop
+
+# A second set can supply the shared row count, regardless of its position in the map.
+statement ok
+COPY (SELECT 0::DOUBLE a,0::DOUBLE b,0::DOUBLE c WHERE false) TO '{TEST_DIR}/empty_keys.parquet';
+
+statement ok
+SET VARIABLE empty_sets = MAP {'"a","b"': MAP {'distinct_count':'0','count':'0'}, '"b","c"': MAP {'distinct_count':'0'}};
+
+statement ok
+SET VARIABLE invalid_sets = MAP {'"a","b"': MAP {'distinct_count':'32','count':'32'}, '"b","c"': MAP {'distinct_count':'32','null_count':'33'}};
+
+foreach rev false true
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/empty_keys.parquet', column_statistics := CASE WHEN {rev} THEN map_from_entries(list_reverse(map_entries(getvariable('empty_sets')))) ELSE getvariable('empty_sets') END);
+----
+0
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/small_keys.parquet', column_statistics := CASE WHEN {rev} THEN map_from_entries(list_reverse(map_entries(getvariable('invalid_sets')))) ELSE getvariable('invalid_sets') END);
+----
+invalid counts
+
+endloop
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/small_keys.parquet', column_statistics := MAP {'"a","b"': MAP {'distinct_count':'0'}});
+----
+zero distinct_count

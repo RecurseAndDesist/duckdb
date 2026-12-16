@@ -249,7 +249,8 @@ public:
 			result->table_columns = IdentifiersToStrings(names);
 		}
 		result->columns = MultiFileColumnDefinition::ColumnsFromNamesAndTypes(result->names, result->types);
-		result->file_options.VerifyColumnStatistics(context.GetContext(), result->names, result->types);
+		result->file_options.BindColumnStatistics(context.GetContext(), result->names, result->types,
+		                                          result->column_sets);
 		return std::move(result);
 	}
 
@@ -1411,6 +1412,16 @@ public:
 	}
 
 	static unique_ptr<NodeStatistics> MultiFileCardinality(ClientContext &context, const FunctionData *bind_data) {
+		auto result = MultiFileCardinalityInternal(context, bind_data);
+		auto &data = bind_data->Cast<MultiFileBindData>();
+		if (result && !data.column_sets.distinct_counts.empty()) {
+			result->column_sets = data.column_sets;
+		}
+		return result;
+	}
+
+	static unique_ptr<NodeStatistics> MultiFileCardinalityInternal(ClientContext &context,
+	                                                               const FunctionData *bind_data) {
 		auto &data = bind_data->Cast<MultiFileBindData>();
 		if (IsEmptyResult(data)) {
 			return make_uniq<NodeStatistics>(idx_t(0), idx_t(0));
@@ -1468,6 +1479,10 @@ public:
 		    data.multi_file_reader->ComplexFilterPushdown(context, *data.file_list, data.file_options, info, filters);
 
 		if (new_list) {
+			if (!data.column_sets.distinct_counts.empty()) {
+				data.column_sets = {};
+				data.file_options.DropColumnSetStatistics();
+			}
 			data.file_list = std::move(new_list);
 			MultiFileReader::PruneReaders(data, *data.file_list);
 		}
