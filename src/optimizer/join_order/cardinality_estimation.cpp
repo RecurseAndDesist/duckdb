@@ -830,7 +830,24 @@ CardinalityValue CardinalityEstimation::GetSelectivity(JoinRelationSet &set) {
 			selectivity = CalculateInnerJoinSelectivity(selectivity, edge);
 			return;
 		}
-		equality_terms.push_back({*pair, edge.GetPredicate(), edge.left_domain, edge.right_domain});
+		auto &predicate = edge.GetPredicate();
+		auto observed_domain = [&](bool left, const DistinctCount &class_domain) -> optional<CardinalityValue> {
+			if (!predicate.IsEquivalencePredicate() || !class_domain.IsObserved()) {
+				return {};
+			}
+			auto &binding = predicate.GetEqualityBinding(left);
+			auto &columns = leaves.at(binding.table_index.index).columns;
+			if (binding.column_index.GetIndex() >= columns.size()) {
+				return {};
+			}
+			auto &local = columns[binding.column_index.GetIndex()].total_domain;
+			// A class-wide filter bound still applies to each observed input.
+			return local.IsObserved()
+			           ? optional<CardinalityValue>(MinValue(local.distinct_count, class_domain.distinct_count))
+			           : optional<CardinalityValue>();
+		};
+		equality_terms.push_back({*pair, predicate, edge.left_domain, edge.right_domain,
+		                          observed_domain(true, edge.left_domain), observed_domain(false, edge.right_domain)});
 		if (seen_pairs.insert(*pair).second) {
 			pairs.push_back(*pair);
 		}

@@ -1,0 +1,58 @@
+# name: test/sql/optimizer/equality_class_observed_domains.test
+# description: An equality chain uses the distinct count of each participating key
+# group: [optimizer]
+
+require parquet
+
+statement ok
+COPY (SELECT i::DOUBLE AS k FROM range(4096) t(i)) TO '{TEST_DIR}/eq_wide.parquet';
+
+statement ok
+COPY (SELECT i::DOUBLE AS k FROM range(1024) t(i)) TO '{TEST_DIR}/eq_small.parquet';
+
+statement ok
+CREATE VIEW w AS FROM read_parquet('{TEST_DIR}/eq_wide.parquet', column_statistics := MAP {'k': MAP {'distinct_count':'4096','null_count':'0'}});
+
+statement ok
+CREATE VIEW s AS FROM read_parquet('{TEST_DIR}/eq_small.parquet', column_statistics := MAP {'k': MAP {'distinct_count':'1024','null_count':'0'}});
+
+# The first dimension restricts the wide input to 1024 keys. Matching the same
+# keys again preserves those rows. The inferred join between the dimensions
+# also has 1024 rows when the wide input is outside the candidate subplan.
+query II
+EXPLAIN (FORMAT compact) SELECT w.k FROM w JOIN s a ON w.k=a.k JOIN s b ON w.k=b.k;
+----
+physical_plan	<REGEX>:(?s).*HASH_JOIN \(est=1024\).*HASH_JOIN \(est=1024\).*
+
+query I
+SELECT count(*) FROM w JOIN s a ON w.k=a.k JOIN s b ON w.k=b.k;
+----
+1024
+
+query II
+EXPLAIN (FORMAT compact) SELECT w.k FROM s b JOIN s a ON b.k=a.k JOIN w ON a.k=w.k AND b.k=w.k;
+----
+physical_plan	<REGEX>:(?s).*HASH_JOIN \(est=1024\).*HASH_JOIN \(est=1024\).*
+
+# A second dimension on an independent key still has its own selectivity.
+statement ok
+COPY (SELECT (i%64)::DOUBLE a, (i//64)::DOUBLE b FROM range(4096) t(i)) TO '{TEST_DIR}/eq_grid.parquet';
+
+statement ok
+CREATE VIEW grid AS FROM read_parquet('{TEST_DIR}/eq_grid.parquet', column_statistics := MAP {'a': MAP {'distinct_count':'64'}, 'b': MAP {'distinct_count':'64'}});
+
+statement ok
+COPY (SELECT i::DOUBLE AS k FROM range(16) t(i)) TO '{TEST_DIR}/eq_16.parquet';
+
+statement ok
+CREATE VIEW d AS FROM read_parquet('{TEST_DIR}/eq_16.parquet', column_statistics := MAP {'k': MAP {'distinct_count':'16'}});
+
+query II
+EXPLAIN (FORMAT compact) SELECT g.a FROM grid g JOIN d x ON g.a=x.k JOIN d y ON g.b=y.k;
+----
+physical_plan	<REGEX>:(?s).*HASH_JOIN \(est=256\).*HASH_JOIN \(est=1024\).*
+
+query I
+SELECT count(*) FROM grid g JOIN d x ON g.a=x.k JOIN d y ON g.b=y.k;
+----
+256

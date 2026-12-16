@@ -18,12 +18,13 @@ void EqualitySelectivity::AddValue(idx_t group, idx_t value) {
 EqualitySelectivity::EqualitySelectivity(const vector<EqualitySelectivityInput> &equalities) {
 	column_binding_map_t<idx_t> column_values;
 	expression_map_t<idx_t> expression_values;
-	auto resolve_value = [&](const JoinPredicate &predicate, bool left, const DistinctCount &domain) {
+	auto resolve_value = [&](const JoinPredicate &predicate, bool left, const DistinctCount &domain,
+	                         optional<CardinalityValue> observed) {
 		auto binding = predicate.GetEqualityBinding(left);
 		if (binding.table_index.IsValid()) {
 			auto entry = column_values.emplace(binding, values.size());
 			if (entry.second) {
-				values.push_back({RelationIndex(binding.table_index.index), binding, domain.distinct_count});
+				values.push_back({RelationIndex(binding.table_index.index), binding, domain.distinct_count, observed});
 			} else {
 				auto &value = values[entry.first->second];
 				value.domain = MaxValue(value.domain, domain.distinct_count);
@@ -37,7 +38,7 @@ EqualitySelectivity::EqualitySelectivity(const vector<EqualitySelectivityInput> 
 		if (entry.second) {
 			auto &relations = left ? predicate.GetLeftSet() : predicate.GetRightSet();
 			D_ASSERT(relations.count == 1);
-			values.push_back({relations.relations[0], ColumnBinding(), domain.distinct_count});
+			values.push_back({relations.relations[0], ColumnBinding(), domain.distinct_count, {}});
 		} else {
 			auto &value = values[entry.first->second];
 			value.domain = MaxValue(value.domain, domain.distinct_count);
@@ -48,8 +49,8 @@ EqualitySelectivity::EqualitySelectivity(const vector<EqualitySelectivityInput> 
 	vector<EqualitySelectivityTerm> terms;
 	terms.reserve(equalities.size());
 	for (auto &input : equalities) {
-		auto left = resolve_value(input.predicate, true, input.left_domain);
-		auto right = resolve_value(input.predicate, false, input.right_domain);
+		auto left = resolve_value(input.predicate, true, input.left_domain, input.left_observed);
+		auto right = resolve_value(input.predicate, false, input.right_domain, input.right_observed);
 		terms.push_back({left, right, CardinalityValue(1)});
 		available.Connect(left, right);
 	}
@@ -57,6 +58,8 @@ EqualitySelectivity::EqualitySelectivity(const vector<EqualitySelectivityInput> 
 		auto &equality = terms[i];
 		auto group = available.GetGroup(equality.left_value);
 		equality.equality_class = group;
+		classes[group].all_observed &=
+		    equalities[i].left_observed.has_value() && equalities[i].right_observed.has_value();
 		direct_terms[equalities[i].relations].push_back(equality);
 		AddValue(group, equality.left_value);
 		AddValue(group, equality.right_value);
@@ -64,6 +67,11 @@ EqualitySelectivity::EqualitySelectivity(const vector<EqualitySelectivityInput> 
 	for (auto &entry : classes) {
 		for (auto &relation : entry.second.values) {
 			auto &members = relation.second;
+			if (entry.second.all_observed) {
+				for (auto value : members) {
+					values[value].domain = *values[value].observed_domain;
+				}
+			}
 			std::sort(members.begin(), members.end(), [&](idx_t a, idx_t b) {
 				auto &left = values[a].key_binding;
 				auto &right = values[b].key_binding;
@@ -182,21 +190,26 @@ void EqualitySelectivity::ConnectTerm(EqualitySelectivityFactor &factor, Connect
 	auto weighted = term;
 	auto left_domain = values[term.left_value].domain;
 	auto right_domain = values[term.right_value].domain;
-	weighted.domain = MinValue(left_domain.IsZero() ? CardinalityValue(1) : left_domain,
-	                           right_domain.IsZero() ? CardinalityValue(1) : right_domain);
+	const auto observed = classes.at(term.equality_class).all_observed;
+	left_domain = left_domain.IsZero() ? CardinalityValue(1) : left_domain;
+	right_domain = right_domain.IsZero() ? CardinalityValue(1) : right_domain;
+	weighted.domain = observed ? MaxValue(left_domain, right_domain) : MinValue(left_domain, right_domain);
 	factor.terms.push_back(weighted);
 	if (!accounted.Connect(left, right)) {
 		factor.implied.push_back(weighted);
 	} else {
-		// Product(binding domains) / largest domain is independent of the chosen spanning connections.
-		auto component_domain = MinValue(component_domains[left], component_domains[right]);
+		// With observed NDVs, an equality divides by the larger input domain. Under containment,
+		// the joined component retains the smaller domain for the next equality.
+		auto smaller = MinValue(component_domains[left], component_domains[right]);
+		auto larger = MaxValue(component_domains[left], component_domains[right]);
+		auto component_domain = observed ? larger : smaller;
 		if (!weighted.domain.HasSameRepresentation(component_domain)) {
 			factor.scalar_adjustment *= weighted.domain / component_domain;
 			if (!GetFallbackSupport(term.equality_class).IsValid()) {
 				factor.supported_adjustment *= weighted.domain / component_domain;
 			}
 		}
-		component_domains[accounted.GetGroup(left)] = MaxValue(component_domains[left], component_domains[right]);
+		component_domains[accounted.GetGroup(left)] = observed ? smaller : larger;
 	}
 }
 
