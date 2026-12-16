@@ -1702,8 +1702,8 @@ void MultiFileOptions::DropColumnSetStatistics() {
 }
 
 static void BindColumnSetStatistics(Context &context, const vector<Identifier> &names, const string &key,
-                                    const vector<string> &parts, const Value &given,
-                                    vector<ColumnSetDistinctCount> &result) {
+                                    const vector<string> &parts, const Value &given, ColumnSetStatistics &result,
+                                    idx_t &max_null_count) {
 	vector<idx_t> indices;
 	for (auto &part : parts) {
 		auto it = std::find(names.begin(), names.end(), Identifier(part));
@@ -1716,7 +1716,7 @@ static void BindColumnSetStatistics(Context &context, const vector<Identifier> &
 	if (std::adjacent_find(indices.begin(), indices.end()) != indices.end()) {
 		throw InvalidInputException("column_statistics: duplicate column in set '%s'", key);
 	}
-	for (auto &known : result) {
+	for (auto &known : result.distinct_counts) {
 		if (known.columns == indices) {
 			throw InvalidInputException("column_statistics: duplicate statistics for column set '%s'", key);
 		}
@@ -1744,25 +1744,33 @@ static void BindColumnSetStatistics(Context &context, const vector<Identifier> &
 			null_count = n;
 		}
 	}
-	if (!distinct || (*distinct == 0 && (!count || *count != 0)) ||
-	    (count && (*distinct > *count || (null_count && *null_count > *count)))) {
+	if (!distinct) {
 		throw InvalidInputException("column_statistics: invalid counts for column set '%s'", key);
 	}
-	result.push_back({std::move(indices), *distinct, null_count && *null_count == 0});
+	if (count) {
+		if (result.row_count && *result.row_count != *count) {
+			throw InvalidInputException("column_statistics: inconsistent row counts for column set '%s'", key);
+		}
+		result.row_count = count;
+	}
+	if (null_count) {
+		max_null_count = MaxValue(max_null_count, *null_count);
+	}
+	result.distinct_counts.push_back({std::move(indices), *distinct, null_count && *null_count == 0});
 }
 
 void MultiFileOptions::VerifyColumnStatistics(Context &context, const vector<Identifier> &names,
                                               const vector<LogicalType> &types) const {
-	vector<ColumnSetDistinctCount> sets;
+	ColumnSetStatistics sets;
 	BindColumnStatistics(context, names, types, sets);
 }
 
 void MultiFileOptions::BindColumnStatistics(Context &context, const vector<Identifier> &names,
-                                            const vector<LogicalType> &types,
-                                            vector<ColumnSetDistinctCount> &sets) const {
+                                            const vector<LogicalType> &types, ColumnSetStatistics &sets) const {
 	if (column_statistics.IsNull()) {
 		return;
 	}
+	idx_t max_null_count = 0;
 	for (auto &entry : MapValue::GetChildren(column_statistics)) {
 		auto &key_value = StructValue::GetChildren(entry);
 		if (key_value[0].IsNull() || key_value[1].IsNull()) {
@@ -1772,7 +1780,7 @@ void MultiFileOptions::BindColumnStatistics(Context &context, const vector<Ident
 		bool is_set;
 		auto path = ParseColumnStatisticsKey(key, is_set);
 		if (is_set) {
-			BindColumnSetStatistics(context, names, key, path, key_value[1], sets);
+			BindColumnSetStatistics(context, names, key, path, key_value[1], sets, max_null_count);
 			continue;
 		}
 		optional_idx column;
@@ -1794,6 +1802,16 @@ void MultiFileOptions::BindColumnStatistics(Context &context, const vector<Ident
 			                            path[0], types[column.GetIndex()].ToString());
 		}
 		ApplyColumnStatistics(context, *target, key_value[1], key);
+	}
+	// A count supplied on any set describes the same input, independent of map order.
+	if (sets.row_count && max_null_count > *sets.row_count) {
+		throw InvalidInputException("column_statistics: invalid counts: tuple null_count exceeds row count");
+	}
+	for (auto &set : sets.distinct_counts) {
+		if (set.distinct_count == 0 && (!sets.row_count || *sets.row_count != 0)) {
+			throw InvalidInputException(
+			    "column_statistics: invalid counts: zero distinct_count requires an empty input");
+		}
 	}
 }
 

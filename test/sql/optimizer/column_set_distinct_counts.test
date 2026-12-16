@@ -263,10 +263,11 @@ SELECT * FROM read_parquet('{TEST_DIR}/tuples.parquet', column_statistics := MAP
 ----
 invalid distinct_count
 
+# Exact counts supplied on different sets describe the same scan.
 statement error
-SELECT * FROM read_parquet('{TEST_DIR}/tuples.parquet', column_statistics := MAP {'"a","b"': MAP {'distinct_count':'2','count':'1'}});
+SELECT * FROM read_parquet('{TEST_DIR}/tuples.parquet', column_statistics := MAP {'"a","b"': MAP {'distinct_count':'2','count':'2'}, '"b","c"': MAP {'distinct_count':'1','count':'1'}});
 ----
-invalid counts
+inconsistent row counts
 
 statement error
 SELECT * FROM read_parquet('{TEST_DIR}/tuples.parquet', column_statistics := MAP {'"a","b"': MAP {'distinct_count':'1','count':'1','null_count':'2'}});
@@ -277,3 +278,60 @@ statement error
 SELECT * FROM read_parquet('{TEST_DIR}/tuples.parquet', column_statistics := MAP {'"a","b"."c"': MAP {'distinct_count':'1'}});
 ----
 column_statistics: key
+
+# Supply the row count once for the whole input. The scan has only the file size and schema
+# for its own estimate. Marginals, pairs and triples can each overshoot the supplied population.
+statement ok
+COPY (SELECT i::DOUBLE a,(13*i+32)::DOUBLE b,(3*i)::DOUBLE c FROM range(32) t(i)) TO '{TEST_DIR}/small_keys.parquet';
+
+statement ok
+SET VARIABLE key_files = (SELECT list({filename:filename,file_size:octet_length(content)}) FROM read_blob('{TEST_DIR}/small_keys.parquet'));
+
+statement ok
+SET VARIABLE key_schema = MAP {'a':{name:'a',type:'DOUBLE',default_value:NULL::VARCHAR},'b':{name:'b',type:'DOUBLE',default_value:NULL::VARCHAR},'c':{name:'c',type:'DOUBLE',default_value:NULL::VARCHAR}};
+
+statement ok
+CREATE VIEW keys AS FROM read_parquet(getvariable('key_files'), schema=getvariable('key_schema'), column_statistics := MAP {'a': MAP {'distinct_count':'34'}, '"a","b"': MAP {'distinct_count':'33'}, '"a","b","c"': MAP {'distinct_count':'35','count':'32'}});
+
+foreach keys a a,b a,b,c
+
+query II
+EXPLAIN (FORMAT compact) SELECT {keys} FROM keys GROUP BY ALL;
+----
+physical_plan	<REGEX>:(?s).*HASH_GROUP_BY \(est=32\).*
+
+query I
+SELECT count(*) FROM (SELECT {keys} FROM keys GROUP BY ALL);
+----
+32
+
+endloop
+
+# A second set can supply the shared row count, regardless of its position in the map.
+statement ok
+COPY (SELECT 0::DOUBLE a,0::DOUBLE b,0::DOUBLE c WHERE false) TO '{TEST_DIR}/empty_keys.parquet';
+
+statement ok
+SET VARIABLE empty_sets = MAP {'"a","b"': MAP {'distinct_count':'0','count':'0'}, '"b","c"': MAP {'distinct_count':'0'}};
+
+statement ok
+SET VARIABLE invalid_sets = MAP {'"a","b"': MAP {'distinct_count':'32','count':'32'}, '"b","c"': MAP {'distinct_count':'32','null_count':'33'}};
+
+foreach rev false true
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/empty_keys.parquet', column_statistics := CASE WHEN {rev} THEN map_from_entries(list_reverse(map_entries(getvariable('empty_sets')))) ELSE getvariable('empty_sets') END);
+----
+0
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/small_keys.parquet', column_statistics := CASE WHEN {rev} THEN map_from_entries(list_reverse(map_entries(getvariable('invalid_sets')))) ELSE getvariable('invalid_sets') END);
+----
+invalid counts
+
+endloop
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/small_keys.parquet', column_statistics := MAP {'"a","b"': MAP {'distinct_count':'0'}});
+----
+zero distinct_count

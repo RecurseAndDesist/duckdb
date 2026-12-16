@@ -96,7 +96,7 @@ struct MultiFileBindData : public TableFunctionData {
 	//! Contains the first file or all files opened for schema discovery.
 	vector<shared_ptr<BaseUnionData>> union_readers;
 	//! Tuple NDVs resolved against the unpruned scan output schema.
-	vector<ColumnSetDistinctCount> column_sets;
+	ColumnSetStatistics column_sets;
 
 	void Initialize(shared_ptr<BaseFileReader> reader) {
 		initial_reader = std::move(reader);

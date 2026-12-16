@@ -631,6 +631,10 @@ RelationStats RelationStatisticsHelper::ExtractGetStats(LogicalGet &get, ClientC
 		if (total_domain.distinct_count == 0) {
 			total_domain = DistinctCount(base_table_cardinality, DistinctCountSource::CARDINALITY);
 		}
+		if (total_domain.IsObserved() && source_stats.column_sets.row_count) {
+			total_domain.distinct_count =
+			    MinValue(total_domain.distinct_count, CardinalityValue(*source_stats.column_sets.row_count));
+		}
 		result.columns.emplace_back(binding, total_domain,
 		                            Identifier(get.GetName() + "." + get.GetColumnName(column_id)));
 		if (column_statistics && column_statistics->GetType().EqualsIncludingCollation(get.GetColumnType(column_id))) {
@@ -747,7 +751,7 @@ RelationStats RelationStatisticsHelper::ExtractGetStats(LogicalGet &get, ClientC
 		}
 	}
 	result.columns = std::move(output_columns);
-	if (!source_stats.column_sets.empty() && !get.GetColumnIds().empty() && get.children.empty() &&
+	if (!source_stats.column_sets.distinct_counts.empty() && !get.GetColumnIds().empty() && get.children.empty() &&
 	    !get.table_filters.HasFilters() && get.scan_partition_indices.empty()) {
 		vector<optional_idx> ids;
 		for (auto binding : get.GetColumnBindings()) {
@@ -758,7 +762,13 @@ RelationStats RelationStatisticsHelper::ExtractGetStats(LogicalGet &get, ClientC
 				                  : optional_idx(id.GetPrimaryIndex()));
 			}
 		}
-		result.ProjectColumnSets(source_stats.column_sets, std::move(ids));
+		result.ProjectColumnSets(source_stats.column_sets.distinct_counts, std::move(ids));
+		// All sketches describe the same population, even if projection dropped the set that supplied its count.
+		if (source_stats.column_sets.row_count) {
+			for (auto &set : result.column_sets) {
+				set.distinct_count = MinValue(set.distinct_count, *source_stats.column_sets.row_count);
+			}
+		}
 		// HLLs estimated independently on the same rows can put a tuple below one of its subsets.
 		for (auto &set : result.column_sets) {
 			for (const auto &subset : result.column_sets) {

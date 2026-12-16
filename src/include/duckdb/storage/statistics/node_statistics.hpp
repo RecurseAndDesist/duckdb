@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "duckdb/common/optional.hpp"
 #include "duckdb/common/vector.hpp"
 
 namespace duckdb {
@@ -18,6 +19,12 @@ struct ColumnSetDistinctCount {
 	vector<idx_t> columns;
 	idx_t distinct_count;
 	bool all_non_null;
+};
+
+//! All supplied column sets describe the same scan input.
+struct ColumnSetStatistics {
+	vector<ColumnSetDistinctCount> distinct_counts;
+	optional<idx_t> row_count;
 };
 
 class NodeStatistics {
@@ -41,7 +48,7 @@ public:
 	//! The max possible cardinality at the specified node
 	idx_t max_cardinality;
 	//! Column indexes in the scan schema. These estimates describe the complete input.
-	vector<ColumnSetDistinctCount> column_sets;
+	ColumnSetStatistics column_sets;
 };
 
 } // namespace duckdb
