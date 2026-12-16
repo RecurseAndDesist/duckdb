@@ -78,7 +78,7 @@ private:
 	};
 
 	struct EqualityClass {
-		bool all_observed = true;
+		bool use_observed_domains = true;
 		unordered_map<RelationIndex, vector<idx_t>> values;
 	};
 

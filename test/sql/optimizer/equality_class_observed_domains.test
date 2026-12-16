@@ -56,3 +56,40 @@ query I
 SELECT count(*) FROM grid g JOIN d x ON g.a=x.k JOIN d y ON g.b=y.k;
 ----
 256
+
+# Both coordinates belong to a composite factor. A single-column intersection
+# must not independently adjust each coordinate after the joint factor is costed.
+statement ok
+CREATE TABLE wide_pair (x INTEGER PRIMARY KEY, y INTEGER);
+
+statement ok
+CREATE TABLE small_pair (x INTEGER PRIMARY KEY, y INTEGER);
+
+statement ok
+INSERT INTO wide_pair SELECT i,i FROM range(4096) t(i);
+
+statement ok
+INSERT INTO small_pair SELECT i,i FROM range(64) t(i);
+
+statement ok
+ANALYZE;
+
+statement ok
+CREATE OR REPLACE VIEW wide_first AS SELECT x FROM wide_pair JOIN small_pair a USING (x,y) JOIN small_pair b USING (x,y);
+
+statement ok
+CREATE OR REPLACE VIEW small_first AS SELECT x FROM small_pair a JOIN small_pair b USING (x,y) JOIN wide_pair USING (x,y);
+
+foreach order wide_first small_first
+
+query II
+EXPLAIN (FORMAT compact) SELECT * FROM {order};
+----
+physical_plan	<REGEX>:(?s).*?HASH_JOIN \(est=([1-9]|[1-5][0-9]|6[0-4])\).*?HASH_JOIN \(est=([1-9]|[1-5][0-9]|6[0-4])\).*
+
+query I
+SELECT count(*) FROM {order};
+----
+64
+
+endloop

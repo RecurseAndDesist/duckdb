@@ -58,7 +58,7 @@ EqualitySelectivity::EqualitySelectivity(const vector<EqualitySelectivityInput> 
 		auto &equality = terms[i];
 		auto group = available.GetGroup(equality.left_value);
 		equality.equality_class = group;
-		classes[group].all_observed &=
+		classes[group].use_observed_domains &=
 		    equalities[i].left_observed.has_value() && equalities[i].right_observed.has_value();
 		direct_terms[equalities[i].relations].push_back(equality);
 		AddValue(group, equality.left_value);
@@ -67,11 +67,6 @@ EqualitySelectivity::EqualitySelectivity(const vector<EqualitySelectivityInput> 
 	for (auto &entry : classes) {
 		for (auto &relation : entry.second.values) {
 			auto &members = relation.second;
-			if (entry.second.all_observed) {
-				for (auto value : members) {
-					values[value].domain = *values[value].observed_domain;
-				}
-			}
 			std::sort(members.begin(), members.end(), [&](idx_t a, idx_t b) {
 				auto &left = values[a].key_binding;
 				auto &right = values[b].key_binding;
@@ -84,10 +79,41 @@ EqualitySelectivity::EqualitySelectivity(const vector<EqualitySelectivityInput> 
 				return a < b;
 			});
 			members.erase(std::unique(members.begin(), members.end()), members.end());
+			// Equality between different columns of one row needs their joint distribution.
+			entry.second.use_observed_domains &= members.size() == 1;
 		}
 	}
 	for (auto &entry : relation_classes) {
 		std::sort(entry.second.begin(), entry.second.end());
+	}
+	// Applying independent intersection sizes to the coordinates of a composite factor would
+	// apply its joint selectivity twice. Retain its original joint-domain estimate.
+	for (auto &entry : direct_terms) {
+		auto &pair = entry.first.get();
+		auto &left = relation_classes.at(pair.relations[0]);
+		auto &right = relation_classes.at(pair.relations[1]);
+		optional_idx first;
+		for (auto group : left) {
+			if (!std::binary_search(right.begin(), right.end(), group)) {
+				continue;
+			}
+			if (first.IsValid()) {
+				classes.at(first.GetIndex()).use_observed_domains = false;
+				classes.at(group).use_observed_domains = false;
+			} else {
+				first = group;
+			}
+		}
+	}
+	for (auto &entry : classes) {
+		if (!entry.second.use_observed_domains) {
+			continue;
+		}
+		for (auto &relation : entry.second.values) {
+			for (auto value : relation.second) {
+				values[value].domain = *values[value].observed_domain;
+			}
+		}
 	}
 	for (auto &value : values) {
 		component_domains.push_back(value.domain.IsZero() ? CardinalityValue(1) : value.domain);
@@ -190,7 +216,7 @@ void EqualitySelectivity::ConnectTerm(EqualitySelectivityFactor &factor, Connect
 	auto weighted = term;
 	auto left_domain = values[term.left_value].domain;
 	auto right_domain = values[term.right_value].domain;
-	const auto observed = classes.at(term.equality_class).all_observed;
+	const auto observed = classes.at(term.equality_class).use_observed_domains;
 	left_domain = left_domain.IsZero() ? CardinalityValue(1) : left_domain;
 	right_domain = right_domain.IsZero() ? CardinalityValue(1) : right_domain;
 	weighted.domain = observed ? MaxValue(left_domain, right_domain) : MinValue(left_domain, right_domain);
