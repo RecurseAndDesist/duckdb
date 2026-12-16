@@ -93,3 +93,23 @@ SELECT count(*) FROM {order};
 64
 
 endloop
+
+# A primary key permits one match per row even when the key's HLL underestimates.
+statement ok
+CREATE TABLE pk64 (k INTEGER PRIMARY KEY);
+
+statement ok
+INSERT INTO pk64 FROM range(64);
+
+statement ok
+ANALYZE pk64;
+
+query II
+EXPLAIN (FORMAT compact) SELECT a.k FROM pk64 a JOIN pk64 b USING(k) JOIN pk64 c USING(k) JOIN pk64 d USING(k);
+----
+physical_plan	<REGEX>:(?s).*HASH_JOIN \(est=64\).*HASH_JOIN \(est=64\).*HASH_JOIN \(est=64\).*
+
+query I
+SELECT count(*) FROM pk64 a JOIN pk64 b USING(k) JOIN pk64 c USING(k) JOIN pk64 d USING(k);
+----
+64

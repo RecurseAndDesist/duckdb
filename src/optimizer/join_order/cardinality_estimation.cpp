@@ -836,15 +836,23 @@ CardinalityValue CardinalityEstimation::GetSelectivity(JoinRelationSet &set) {
 				return {};
 			}
 			auto &binding = predicate.GetEqualityBinding(left);
-			auto &columns = leaves.at(binding.table_index.index).columns;
-			if (binding.column_index.GetIndex() >= columns.size()) {
+			auto &leaf = leaves.at(binding.table_index.index);
+			auto index = binding.column_index.GetIndex();
+			if (index >= leaf.columns.size()) {
 				return {};
 			}
-			auto &local = columns[binding.column_index.GetIndex()].total_domain;
-			// A class-wide filter bound still applies to each observed input.
-			return local.IsObserved()
-			           ? optional<CardinalityValue>(MinValue(local.distinct_count, class_domain.distinct_count))
-			           : optional<CardinalityValue>();
+			auto &local = leaf.columns[index].total_domain;
+			if (!local.IsObserved()) {
+				return {};
+			}
+			auto domain = MinValue(local.distinct_count, class_domain.distinct_count);
+			for (const auto &key : leaf.unique_keys) {
+				if (key.size() == 1 && key.front() == index) {
+					// Each surviving key can match at most once, even when its HLL underestimates.
+					return MaxValue(domain, leaf.cardinality);
+				}
+			}
+			return domain;
 		};
 		equality_terms.push_back({*pair, predicate, edge.left_domain, edge.right_domain,
 		                          observed_domain(true, edge.left_domain), observed_domain(false, edge.right_domain)});
