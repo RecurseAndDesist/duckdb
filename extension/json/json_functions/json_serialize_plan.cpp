@@ -246,7 +246,19 @@ ScalarFunctionSet JSONFunctions::GetSerializePlanFunction() {
 //-----------------------------------------------------------------------------
 // json_deserialize_plan
 //-----------------------------------------------------------------------------
-static string DeserializePlanToSQL(ClientContext &context, string_t input, yyjson_alc *alc) {
+static LogicalType DeserializePlanFieldType() {
+	return LogicalType::STRUCT({{"table_index", LogicalType::UBIGINT},
+	                            {"column_index", LogicalType::UBIGINT},
+	                            {"type", LogicalType::VARCHAR},
+	                            {"optimizer_type", LogicalType::VARCHAR}});
+}
+
+static LogicalType DeserializePlanReturnType() {
+	return LogicalType::STRUCT(
+	    {{"sql", LogicalType::VARCHAR}, {"fields", LogicalType::LIST(DeserializePlanFieldType())}});
+}
+
+static Value DeserializePlanToSQL(ClientContext &context, string_t input, yyjson_alc *alc) {
 	auto doc = yyjson_doc_ptr(JSONCommon::ReadDocument(input, JSONCommon::READ_FLAG, alc));
 	if (!doc) {
 		throw ParserException("Could not parse json");
@@ -266,39 +278,44 @@ static string DeserializePlanToSQL(ClientContext &context, string_t input, yyjso
 	if (!plans || !yyjson_is_arr(plans)) {
 		throw ParserException("Error parsing json: no plans array");
 	}
-	if (yyjson_arr_size(plans) == 0) {
-		throw ParserException("Error parsing json: no plans");
+	// the fields describe the columns of one query
+	if (yyjson_arr_size(plans) != 1) {
+		throw ParserException("Error parsing json: expected one plan, found %llu", idx_t(yyjson_arr_size(plans)));
 	}
 
 	DeserializationPolicy policy;
 	policy.Disallow(LogicalTypeId::POINTER);
 	policy.Disallow(LiteralKind::POINTER);
 
-	string result;
-	idx_t idx;
-	idx_t max;
-	yyjson_val *plan_json;
-	yyjson_arr_foreach(plans, idx, max, plan_json) {
-		bound_parameter_map_t parameters;
-		JsonDeserializer deserializer(plan_json, doc);
-		deserializer.SetPolicy(policy);
-		deserializer.Set<ClientContext &>(context);
-		deserializer.Set<bound_parameter_map_t &>(parameters);
-		auto plan = LogicalOperator::Deserialize(deserializer);
-		if (!plan) {
-			throw ParserException("Error parsing json: no plan found in json");
-		}
-		// the exporter verifies the plan, a document with resolved bindings is refused there
-		auto exported = LogicalPlanSQLExporter::Export(context, *plan);
-		if (exported.HasError()) {
-			throw InvalidInputException("json_deserialize_plan: %s", exported.GetIssues()[0].message);
-		}
-		if (idx > 0) {
-			result += "; ";
-		}
-		result += exported.GetValue().query->ToString();
+	bound_parameter_map_t parameters;
+	JsonDeserializer deserializer(yyjson_arr_get_first(plans), doc);
+	deserializer.SetPolicy(policy);
+	deserializer.Set<ClientContext &>(context);
+	deserializer.Set<bound_parameter_map_t &>(parameters);
+	auto plan = LogicalOperator::Deserialize(deserializer);
+	if (!plan) {
+		throw ParserException("Error parsing json: no plan found in json");
 	}
-	return result;
+	// the exporter verifies the plan, a document with resolved bindings is refused there
+	auto exported = LogicalPlanSQLExporter::Export(context, *plan);
+	if (exported.HasError()) {
+		throw InvalidInputException("json_deserialize_plan: %s", exported.GetIssues()[0].message);
+	}
+	auto &relation = exported.GetValue();
+	vector<Value> fields;
+	for (auto &field : relation.fields) {
+		child_list_t<Value> entry;
+		entry.emplace_back("table_index", Value::UBIGINT(field.source_binding.table_index.index));
+		entry.emplace_back("column_index", Value::UBIGINT(field.source_binding.column_index.GetIndex()));
+		entry.emplace_back("type", Value(field.type.ToString()));
+		entry.emplace_back("optimizer_type", field.optimizer_type ? Value(field.optimizer_type->ToString())
+		                                                          : Value(LogicalType::VARCHAR));
+		fields.push_back(Value::STRUCT(std::move(entry)));
+	}
+	child_list_t<Value> result;
+	result.emplace_back("sql", Value(relation.query->ToString()));
+	result.emplace_back("fields", Value::LIST(DeserializePlanFieldType(), std::move(fields)));
+	return Value::STRUCT(std::move(result));
 }
 
 static void JsonDeserializePlanFunction(DataChunk &args, ExpressionState &state, Vector &result) {
@@ -308,15 +325,23 @@ static void JsonDeserializePlanFunction(DataChunk &args, ExpressionState &state,
 		throw InvalidInputException("json_deserialize_plan: No client context available");
 	}
 	auto &context = state.GetClientContext();
-	auto &heap = StringVector::GetStringHeap(result);
-	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, [&](string_t input) {
-		return heap.AddString(DeserializePlanToSQL(context, input, alc));
-	});
+	auto inputs = args.data[0].Values<string_t>();
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	for (auto entry : inputs) {
+		if (!entry.IsValid()) {
+			result.SetValue(entry.GetIndex(), Value(result.GetType()));
+			continue;
+		}
+		result.SetValue(entry.GetIndex(), DeserializePlanToSQL(context, entry.GetValue(), alc));
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
 }
 
 ScalarFunctionSet JSONFunctions::GetDeserializePlanFunction() {
 	ScalarFunctionSet set("json_deserialize_plan");
-	auto function = ScalarFunction({}, LogicalType::VARCHAR, JsonDeserializePlanFunction, nullptr, nullptr,
+	auto function = ScalarFunction({}, DeserializePlanReturnType(), JsonDeserializePlanFunction, nullptr, nullptr,
 	                               JSONFunctionLocalState::Init);
 	function.GetSignature().AddParameter("json", LogicalType::JSON());
 	// table functions and catalog entries named by the plan are looked up again
