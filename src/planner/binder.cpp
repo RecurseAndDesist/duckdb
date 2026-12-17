@@ -82,9 +82,12 @@ Binder::Binder(ClientContext &context, shared_ptr<Binder> parent_p, BinderType b
 BoundStatement Binder::Bind(SQLStatement &statement) {
 	if (remote_binding_enabled) {
 		remote_binding_enabled = false;
-		remote_statement = TryRemoteStatement(statement);
-		if (remote_statement) {
-			return Bind(*remote_statement);
+		// asked here, after the pre-bind planner extensions, which can disable the pushdown for this statement
+		if (!RemotePushdownDisabled()) {
+			remote_statement = TryRemoteStatement(statement);
+			if (remote_statement) {
+				return Bind(*remote_statement);
+			}
 		}
 	}
 	switch (statement.type) {

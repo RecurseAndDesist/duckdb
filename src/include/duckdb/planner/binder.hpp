@@ -371,6 +371,10 @@ public:
 	//! Remote binding: a statement that refers to a remote catalog is
 	//! pushed down into it. Called by the planner for the statement the binder is about to bind
 	void EnableRemoteBinding(const SQLStatement &statement);
+	//! Records REMOTE_PUSHDOWN as used by the query of this binder: DisableOptimizer refuses it from then on.
+	//! Called by the RemoteBindAnalyzer when it hands a statement or a part of one to a remote catalog, and not
+	//! for a statement that it only looks at
+	void RecordRemotePushdown();
 	//! The remote catalog a table reference resolves to using the binder's own name resolution, or nullptr
 	optional_ptr<Catalog> ResolveRemoteTable(BaseTableRef &ref);
 	//! Whether a remote resolves an unqualified name in this schema: its top-level default schema
@@ -489,6 +493,10 @@ public:
 	//!   answer is recorded when it is given, whether or not the rewrite that asked changes the plan afterwards.
 	//!   It includes the questions of a statement nested in this one (PREPARE, EXECUTE), which is planned before
 	//!   the post-bind planner extensions of the outer statement are called.
+	//!   REMOTE_PUSHDOWN is the exception: the pushdown is asked about when the statement is bound, after the
+	//!   pre-bind planner extensions, and is recorded only once the statement or a part of it is handed to a
+	//!   remote catalog (RecordRemotePushdown). A pre-bind planner extension can disable it, and a later call is
+	//!   refused only for a query that was pushed.
 	//! - for every optimizer once this binder has bound a LogicalPlanStatement: its plan was planned elsewhere
 	//!   and may depend on any of them. A call before that bind succeeds, and the bind then throws in its place.
 	//!   A planner extension that disables optimizers has to leave such statements alone
@@ -630,6 +638,9 @@ private:
 	//! The statement that executes a fully remote statement remotely, or nullptr if the statement is bound as is.
 	//! Statements that are only partially remote are rewritten in place
 	unique_ptr<SQLStatement> TryRemoteStatement(SQLStatement &statement);
+	//! Whether REMOTE_PUSHDOWN is disabled for the query of this binder: by DisableOptimizer or by the settings.
+	//! Asked when the statement is bound. Unlike OptimizerDisabled this does not record an answer of "enabled"
+	bool RemotePushdownDisabled() const;
 	BoundStatement Bind(InsertStatement &stmt);
 	BoundStatement Bind(CopyStatement &stmt, CopyToType copy_to_type);
 	BoundStatement Bind(DeleteStatement &stmt);
