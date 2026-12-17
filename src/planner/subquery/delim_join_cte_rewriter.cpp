@@ -10,9 +10,7 @@
 
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/enums/optimizer_type.hpp"
-#include "duckdb/main/config.hpp"
 #include "duckdb/main/query_profiler.hpp"
-#include "duckdb/main/settings.hpp"
 #include "duckdb/optimizer/column_binding_replacer.hpp"
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -2201,9 +2199,10 @@ static bool CanRestrictCorrelationDomain(LogicalOperator &op, unordered_set<Tabl
 }
 
 DelimJoinCTERewriter::DelimJoinCTERewriter(Binder &binder) : binder(binder) {
-	auto &config = DBConfig::GetConfig(binder.context);
-	cte_deliminator_enabled = Settings::Get<EnableOptimizerSetting>(binder.context) &&
-	                          !config.IsOptimizerDisabled(OptimizerType::DELIMINATOR);
+}
+
+bool DelimJoinCTERewriter::CTEDeliminatorEnabled() {
+	return !binder.OptimizerDisabled(OptimizerType::DELIMINATOR);
 }
 
 static void RetargetDomainRefs(LogicalOperator &op, TableIndex original, TableIndex shared) {
@@ -2238,7 +2237,7 @@ DelimJoinCTERewriter::MaterializeDelimJoinAsCTE(unique_ptr<LogicalOperator> &pla
 
 	auto dedup_cte_index = binder.GenerateTableIndex();
 	auto dedup_ref_count = RewriteDelimScanReferences(plan->children[1], dedup_cte_index);
-	if (cte_deliminator_enabled) {
+	if (CTEDeliminatorEnabled()) {
 		auto cte_deliminator_timer =
 		    QueryProfiler::Get(binder.context).StartTimerInternal(CTE_DELIMINATOR_PROFILER_KEY);
 		auto preservation =
@@ -2439,7 +2438,7 @@ DelimJoinCTERewriter::RewriteResult DelimJoinCTERewriter::RewriteDelimJoinsToCTE
 	optional_ptr<LogicalMaterializedCTE> input_domain;
 	if (plan->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
 		auto &join = plan->Cast<LogicalComparisonJoin>();
-		share_mark_domain = cte_deliminator_enabled && CanShareMarkDomain(join, preserve_marker_indexes);
+		share_mark_domain = CanShareMarkDomain(join, preserve_marker_indexes) && CTEDeliminatorEnabled();
 		preserve_nested_evidence_side =
 		    NestedDelimJoinUsesAdditionalCorrelation(*join.children[0], join.duplicate_eliminated_columns);
 		has_non_subquery_selection =
@@ -2509,7 +2508,7 @@ void DelimJoinCTERewriter::Rewrite(unique_ptr<LogicalOperator> &plan) {
 		filters_pushed = PushEligibleFiltersIntoDelimJoinInputs(plan);
 	} while (filters_pushed);
 	RewriteDelimJoinsToCTEs(plan, *plan);
-	if (cte_deliminator_enabled) {
+	if (!generated_dedup_cte_indexes.empty() && CTEDeliminatorEnabled()) {
 		auto cte_deliminator_timer =
 		    QueryProfiler::Get(binder.context).StartTimerInternal(CTE_DELIMINATOR_PROFILER_KEY);
 		GeneratedDomainJoinEliminator generated_domain_join_eliminator(binder, plan, generated_dedup_cte_indexes,

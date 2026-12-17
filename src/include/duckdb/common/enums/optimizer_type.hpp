@@ -77,7 +77,13 @@ enum class OptimizerType : uint32_t {
 	CONSTANT_PROPAGATION = 60
 };
 
+//! An exclusive upper bound of the values of the optimizers, for a set that is indexed by OptimizerType
+//! (QueryOptimizers). Asserted against the list of optimizers in optimizer_type.cpp
+static constexpr idx_t OPTIMIZER_TYPE_CAPACITY = 128;
+
 string OptimizerTypeToString(OptimizerType type);
+//! Whether the value is an optimizer: OptimizerType::INVALID and values outside of the enum are not
+bool OptimizerTypeIsValid(OptimizerType type);
 OptimizerType OptimizerTypeFromString(const string &str);
 vector<string> ListAllOptimizers();
 

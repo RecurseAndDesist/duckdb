@@ -1332,6 +1332,7 @@ CatalogPushdownResult RemoteBindAnalyzer::Rewrite(unique_ptr<ParsedExpression> &
 
 unique_ptr<TableRef> RemoteBindAnalyzer::CreateRemoteFunctionRef(CatalogPushdownResult &result,
                                                                  unique_ptr<QueryNode> node) {
+	binder.RecordRemotePushdown();
 	return result.catalog->RemoteExecute(binder.context, std::move(node));
 }
 
@@ -1381,6 +1382,7 @@ void RemoteBindAnalyzer::FinishPushdown(unique_ptr<SQLStatement> &statement, Cat
 		return;
 	}
 	// a statement that is not built around a query node (DDL) is shipped to the remote as a whole
+	binder.RecordRemotePushdown();
 	statement = WrapRemoteRef(result.catalog->RemoteExecute(binder.context, std::move(statement)));
 }
 

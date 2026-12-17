@@ -5,10 +5,14 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/parsed_data/attach_info.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/emptytableref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/planner.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/storage/storage_extension.hpp"
 #include "duckdb/transaction/duck_transaction_manager.hpp"
 
@@ -95,6 +99,15 @@ string PushedNode(Connection &con, const string &sql) {
 	REQUIRE(CHECK_COLUMN(result, 0, {"pushed"}));
 	REQUIRE(pushed_nodes.size() == 1);
 	return pushed_nodes[0];
+}
+
+//! Whether the pre-bind hook disables the remote pushdown for the statements it sees
+bool disable_pushdown_before_bind = false;
+
+void DisablePushdownPreBind(PlannerExtensionInput &input, SQLStatement &) {
+	if (disable_pushdown_before_bind) {
+		input.binder.DisableOptimizer(OptimizerType::REMOTE_PUSHDOWN);
+	}
 }
 
 } // namespace
@@ -191,6 +204,112 @@ TEST_CASE("LIMIT BY is kept in the query node that is pushed into a remote catal
 	// a set operation over a remote and a local table is not pushed per child when it has a LIMIT BY
 	result = con.Query("SELECT i FROM s.tbl UNION ALL SELECT i FROM local_tbl ORDER BY i LIMIT 1 BY i % 2");
 	REQUIRE(CHECK_COLUMN(result, 0, {0, 1}));
+	REQUIRE(pushed_nodes.empty());
+}
+
+// C++ because Binder::DisableOptimizer has no SQL surface, a planner extension is registered through DBConfig, and
+// the remote catalog is defined here
+TEST_CASE("A statement whose binder has the remote pushdown disabled is not pushed", "[api]") {
+	DBConfig config;
+	StorageExtension::Register(config, "test_pushdown", make_shared_ptr<TestPushdownStorageExtension>());
+	PlannerExtension extension;
+	extension.pre_bind_function = DisablePushdownPreBind;
+	PlannerExtension::Register(config, extension);
+	DuckDB db(nullptr, &config);
+	Connection con(db);
+
+	REQUIRE_NO_FAIL(con.Query("ATTACH 'test' AS s (TYPE test_pushdown)"));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE s.tbl AS SELECT range AS i FROM range(5)"));
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE local_tbl AS SELECT range AS i FROM range(5)"));
+	const string query = "SELECT 1, 2, 3, (SELECT count(*) FROM s.tbl)";
+	const auto pushdown = OptimizerType::REMOTE_PUSHDOWN;
+	const auto pushdown_index = static_cast<idx_t>(pushdown);
+
+	//! Plans the statement with a Planner of its own. Returns whether the query has used the pushdown, and
+	//! whether a call to disable it is refused afterwards
+	struct Planned {
+		bool used;
+		bool refused;
+	};
+	auto plan_statement = [&](const string &statement, bool disable_pushdown) {
+		Parser parser(*con.context);
+		parser.ParseQuery(statement);
+		Planner planner(*con.context);
+		if (disable_pushdown) {
+			planner.binder->DisableOptimizer(pushdown);
+		}
+		pushed_nodes.clear();
+		planner.CreatePlan(std::move(parser.statements[0]));
+		Planned result;
+		result.used = planner.binder->GetQueryOptimizers().used.test(pushdown_index);
+		try {
+			planner.binder->DisableOptimizer(pushdown);
+			result.refused = false;
+		} catch (std::exception &ex) {
+			REQUIRE(StringUtil::Contains(ex.what(), "can no longer be disabled for this query"));
+			result.refused = true;
+		}
+		return result;
+	};
+
+	con.BeginTransaction();
+	// a statement that is pushed as a whole, the statement of a PREPARE (planned by the Planner nested in it), the
+	// statement of an EXPLAIN, and a branch of a set operation that is pushed on its own beside a local one
+	for (auto &statement : {query, "PREPARE prepared AS " + query, "EXPLAIN " + query,
+	                        string("SELECT * FROM s.tbl UNION ALL SELECT * FROM local_tbl")}) {
+		INFO(statement);
+		// pushed: the query has used the pushdown, which can no longer be disabled for it
+		auto planned = plan_statement(statement, false);
+		REQUIRE(pushed_nodes.size() == 1);
+		REQUIRE(planned.used);
+		REQUIRE(planned.refused);
+		// disabled on the binder: bound locally, and the pushdown is not recorded
+		planned = plan_statement(statement, true);
+		REQUIRE(pushed_nodes.empty());
+		REQUIRE(!planned.used);
+		REQUIRE(!planned.refused);
+		// the setting is untouched, and the next statement is pushed
+		REQUIRE(DBConfig::GetConfig(*con.context).GetDisabledOptimizers().empty());
+		plan_statement(statement, false);
+		REQUIRE(pushed_nodes.size() == 1);
+	}
+	// a statement that the analyzer looks at without pushing anything has not used the pushdown: a late call is
+	// accepted. That holds for local statements and for a remote table that is joined with a local one
+	for (string statement :
+	     {"SELECT 42", "SELECT count(*) FROM local_tbl", "INSERT INTO local_tbl VALUES (7)",
+	      "DELETE FROM local_tbl WHERE i = 7", "CREATE TABLE other_tbl(i BIGINT)", "DROP TABLE local_tbl",
+	      "ALTER TABLE local_tbl ADD COLUMN j INTEGER", "SELECT count(*) FROM local_tbl, s.tbl", "SET threads = 1"}) {
+		INFO(statement);
+		auto planned = plan_statement(statement, false);
+		REQUIRE(pushed_nodes.empty());
+		REQUIRE(!planned.used);
+		REQUIRE(!planned.refused);
+	}
+	con.Rollback();
+
+	// a pre-bind planner extension is called before the pushdown: its call is accepted, and the statement is bound
+	// locally. The same for the statement of an EXPLAIN and of a PREPARE
+	pushed_nodes.clear();
+	disable_pushdown_before_bind = true;
+	auto result = con.Query(query);
+	REQUIRE(CHECK_COLUMN(result, 3, {5}));
+	REQUIRE_NO_FAIL(con.Query("EXPLAIN " + query));
+	REQUIRE_NO_FAIL(con.Query("PREPARE not_pushed AS " + query));
+	result = con.Query("EXECUTE not_pushed");
+	REQUIRE(CHECK_COLUMN(result, 3, {5}));
+	disable_pushdown_before_bind = false;
+	REQUIRE(pushed_nodes.empty());
+	// without the extension's call the statement is pushed again
+	result = con.Query(query);
+	REQUIRE(CHECK_COLUMN(result, 0, {"pushed"}));
+	REQUIRE(pushed_nodes.size() == 1);
+
+	// under the setting the statement is not pushed
+	pushed_nodes.clear();
+	REQUIRE_NO_FAIL(con.Query("SET disabled_optimizers = 'remote_pushdown'"));
+	result = con.Query(query);
+	REQUIRE(CHECK_COLUMN(result, 3, {5}));
+	REQUIRE_NO_FAIL(con.Query("SET disabled_optimizers = ''"));
 	REQUIRE(pushed_nodes.empty());
 }
 

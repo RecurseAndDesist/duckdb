@@ -43,8 +43,7 @@ static unique_ptr<Expression> CreateInputFilter(unique_ptr<Expression> predicate
 
 AggregateFilterExtractor::AggregateFilterExtractor(Optimizer &optimizer, LogicalAggregate &aggr)
     : optimizer(optimizer), aggr(aggr) {
-	if (optimizer.OptimizerDisabled(OptimizerType::FILTER_PUSHDOWN) || !aggr.groups.empty() ||
-	    aggr.grouping_sets.size() > 1) {
+	if (!aggr.groups.empty() || aggr.grouping_sets.size() > 1) {
 		can_filter_input = false;
 	}
 }
@@ -72,6 +71,17 @@ unique_ptr<Expression> AggregateFilterExtractor::Extract(const vector<idx_t> &ag
 			predicates.push_back(filter->Copy());
 		}
 	}
+	if (!can_filter_input.has_value()) {
+		RemovedSubtreeEffects effects(*aggr.children[0]);
+		can_filter_input = !effects.HasEffect(*aggr.children[0]);
+	}
+	if (!can_filter_input.value()) {
+		return nullptr;
+	}
+	// the optimizers are asked about last, once there are filters to extract from an input that can be filtered
+	if (optimizer.OptimizerDisabled(OptimizerType::FILTER_PUSHDOWN)) {
+		return nullptr;
+	}
 	const bool shared_filter = predicates.size() == 1;
 	LogicalFilter rewritten;
 	rewritten.expressions.push_back(
@@ -90,13 +100,6 @@ unique_ptr<Expression> AggregateFilterExtractor::Extract(const vector<idx_t> &ag
 		rewritten.expressions = std::move(input_filters);
 	}
 	if (rewritten.expressions.empty()) {
-		return nullptr;
-	}
-	if (!can_filter_input.has_value()) {
-		RemovedSubtreeEffects effects(*aggr.children[0]);
-		can_filter_input = !effects.HasEffect(*aggr.children[0]);
-	}
-	if (!can_filter_input.value()) {
 		return nullptr;
 	}
 	if (shared_filter) {

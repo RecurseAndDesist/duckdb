@@ -1,0 +1,100 @@
+# name: test/sql/optimizer/disabled_optimizers_while_planning.test
+# description: Statements whose planning asks about an optimizer give the same rows with the optimizer disabled
+# group: [optimizer]
+
+statement ok
+CREATE TABLE guarded(id INTEGER, s VARCHAR);
+
+statement ok
+INSERT INTO guarded VALUES (1, '[1, 2]'), (2, 'not a list');
+
+statement ok
+CREATE TABLE t AS SELECT i::BIGINT a, (i % 7)::BIGINT b FROM range(40) r(i);
+
+statement ok
+CREATE TABLE u AS SELECT (i * 3)::BIGINT a, (i % 2)::BIGINT b FROM range(8) r(i);
+
+statement ok
+CREATE TABLE l AS SELECT i::BIGINT a, [i, i + 1, NULL]::BIGINT[] xs FROM range(9) r(i);
+
+# the rewrites that are applied while a statement is planned ask about the optimizer they rely on once they know
+# that they apply. The rows are the same with and without the optimizer
+foreach disabled none filter_pushdown unnest_rewriter deliminator build_side_probe_side filter_pushdown,unnest_rewriter
+
+statement ok
+SET disabled_optimizers = replace('{disabled}', 'none', '')
+
+# the filter guards the cast of the lateral unnest
+query II
+SELECT id, v FROM guarded, UNNEST(CAST(s AS INTEGER[])) AS u(v) WHERE s LIKE '[%' ORDER BY ALL
+----
+1	1
+1	2
+
+# an inner lateral join without an unnest
+query III nosort lateral_plain
+SELECT * FROM t, LATERAL (SELECT t.a + 1) s WHERE t.b = 3 ORDER BY ALL
+----
+
+# a lateral unnest that is planned over its left rows, and one that is not
+query II nosort lateral_unnest
+SELECT l.a, x FROM l, LATERAL (SELECT unnest(l.xs) AS x) WHERE l.a > 5 ORDER BY ALL
+----
+
+query II nosort lateral_unnest_limit
+SELECT l.a, x FROM l, LATERAL (SELECT unnest(l.xs) AS x LIMIT 2) WHERE l.a > 5 ORDER BY ALL
+----
+
+# with and without a delim join
+query I nosort exists
+SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a) ORDER BY ALL
+----
+
+query I nosort no_delim_join
+SELECT a FROM t WHERE b = 3 ORDER BY ALL
+----
+
+query II nosort right_join
+SELECT t.a, u.b FROM u RIGHT JOIN t ON t.a = u.a ORDER BY ALL
+----
+
+endloop
+
+# the plan follows the setting: a RIGHT join is bound as a LEFT join with swapped children unless the optimizer that
+# chooses the build side is disabled
+statement ok
+SET explain_output = 'optimized_only'
+
+query II
+EXPLAIN (FORMAT JSON) SELECT t.a, u.b FROM u RIGHT JOIN t ON t.a = u.a
+----
+logical_opt	<REGEX>:.*"Join Type":\s*"LEFT".*
+
+statement ok
+SET disabled_optimizers = 'build_side_probe_side'
+
+query II
+EXPLAIN (FORMAT JSON) SELECT t.a, u.b FROM u RIGHT JOIN t ON t.a = u.a
+----
+logical_opt	<REGEX>:.*"Join Type":\s*"RIGHT".*
+
+statement ok
+SET disabled_optimizers = ''
+
+# the generated domain of a correlated subquery is eliminated unless the deliminator is disabled: where its delim
+# join is rewritten, and for the domains that are left after that
+query II
+EXPLAIN (FORMAT JSON) SELECT a, (SELECT sum(u.b) FROM u WHERE u.a = t.a) FROM t WHERE a < 20
+----
+logical_opt	<!REGEX>:.*__duckdb_delim_dedup.*
+
+statement ok
+SET disabled_optimizers = 'deliminator'
+
+query II
+EXPLAIN (FORMAT JSON) SELECT a, (SELECT sum(u.b) FROM u WHERE u.a = t.a) FROM t WHERE a < 20
+----
+logical_opt	<REGEX>:.*__duckdb_delim_dedup.*
+
+statement ok
+SET disabled_optimizers = ''

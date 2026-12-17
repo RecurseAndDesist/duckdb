@@ -31,9 +31,19 @@ static bool CanBindRemotely(const SQLStatement &statement) {
 }
 
 void Binder::EnableRemoteBinding(const SQLStatement &statement) {
-	// without remote catalogs there is nothing to push down. Disabling the optimizers disables the pushdown
-	remote_binding_enabled = CanBindRemotely(statement) && DatabaseManager::Get(context).GetRemoteCatalogCount() > 0 &&
-	                         !Optimizer::OptimizerDisabled(context, OptimizerType::REMOTE_PUSHDOWN);
+	// without remote catalogs there is nothing to push down. Whether the pushdown is disabled is asked when the
+	// statement is bound (RemotePushdownDisabled): a pre-bind planner extension can still disable it until then
+	remote_binding_enabled = CanBindRemotely(statement) && DatabaseManager::Get(context).GetRemoteCatalogCount() > 0;
+}
+
+bool Binder::RemotePushdownDisabled() const {
+	// the answer is not recorded: the analyzer records the pushdown as used once it pushes (RecordRemotePushdown)
+	return GetQueryOptimizers().disabled.test(static_cast<idx_t>(OptimizerType::REMOTE_PUSHDOWN)) ||
+	       Optimizer::OptimizerDisabled(context, OptimizerType::REMOTE_PUSHDOWN);
+}
+
+void Binder::RecordRemotePushdown() {
+	GetQueryOptimizersMutable().used.set(static_cast<idx_t>(OptimizerType::REMOTE_PUSHDOWN));
 }
 
 //===--------------------------------------------------------------------===//
