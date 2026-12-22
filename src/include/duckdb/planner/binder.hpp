@@ -427,6 +427,9 @@ public:
 	vector<reference<ExpressionBinder>> SaveScopesAfter(idx_t count);
 	//! Restore scopes previously removed by SaveScopesAfter
 	void RestoreScopes(const vector<reference<ExpressionBinder>> &scopes);
+	//! Bind on the stack of the expression that the given binder is nested in: the expression depth continues from
+	//! there
+	void ContinueExpressionDepth(Binder &referencing_binder);
 
 	void MergeCorrelatedColumns(CorrelatedColumns &other);
 	//! Add a correlated column to this binder (if it does not exist)
@@ -568,10 +571,18 @@ private:
 	idx_t from_clause_lateral_scopes = 0;
 	//! Binder depth
 	idx_t depth;
+	//! The expression depth that the expressions of this binder start at, if it is above the depth of the innermost
+	//! enclosing scope: a view does not see the scopes around its reference and a common table expression sees the
+	//! scopes around its definition, but both are bound on the stack of the expression that references them
+	idx_t initial_expression_depth = 0;
 
 private:
 	//! Determine the depth of the binder
 	idx_t GetBinderDepth() const;
+	//! The depth of the expression that is being bound around this binder
+	idx_t GetExpressionDepth();
+	//! The depth of the expression that a table reference of this binder is nested in
+	idx_t GetReferenceExpressionDepth();
 	//! Increase the depth of the binder
 	void IncreaseDepth();
 	//! Bind the expressions of generated columns to check for errors

@@ -161,7 +161,7 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 			                      "AT clause cannot be applied to the CTE %s, apply it to the tables inside the CTE",
 			                      ref.Table());
 		}
-		ctebinding->Reference();
+		ctebinding->Reference(*this);
 
 		// There is a CTE binding in the BindContext.
 		// This can only be the case if there is a recursive CTE,

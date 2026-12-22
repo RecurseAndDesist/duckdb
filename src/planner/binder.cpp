@@ -46,6 +46,29 @@ idx_t Binder::GetBinderDepth() const {
 	return depth;
 }
 
+idx_t Binder::GetExpressionDepth() {
+	if (!HasEnclosingScope()) {
+		return initial_expression_depth;
+	}
+	return MaxValue<idx_t>(initial_expression_depth, GetInnermostScope().GetStackDepth());
+}
+
+idx_t Binder::GetReferenceExpressionDepth() {
+	// the scope that a join puts around its right side is not an expression: a reference on the right side of a join
+	// is nested in the expression around the join
+	for (idx_t i = active_binders.size(); i > 0; i--) {
+		auto &scope = active_binders[i - 1].get();
+		if (!scope.IsLateralBinder()) {
+			return MaxValue<idx_t>(initial_expression_depth, scope.GetStackDepth());
+		}
+	}
+	return initial_expression_depth;
+}
+
+void Binder::ContinueExpressionDepth(Binder &referencing_binder) {
+	initial_expression_depth = referencing_binder.GetReferenceExpressionDepth();
+}
+
 void Binder::IncreaseDepth() {
 	depth++;
 	auto max_expression_depth = Settings::Get<MaxExpressionDepthSetting>(context);
@@ -75,6 +98,10 @@ Binder::Binder(ClientContext &context, shared_ptr<Binder> parent_p, BinderType b
 		if (binder_type != BinderType::VIEW_BINDER) {
 			// inherit expression binders from parent
 			active_binders = parent->active_binders;
+			initial_expression_depth = parent->initial_expression_depth;
+		} else {
+			// a view does not see the scopes around its reference, but it is bound inside the expression they bind
+			ContinueExpressionDepth(*parent);
 		}
 	}
 }
