@@ -9,7 +9,9 @@
 #pragma once
 
 #include "duckdb/planner/bound_expression_sql_exporter.hpp"
+#include "duckdb/common/reference_map.hpp"
 #include "duckdb/planner/column_binding_map.hpp"
+#include "duckdb/planner/sql_export/operand_collations.hpp"
 #include "duckdb/planner/sql_export_helpers.hpp"
 #include "duckdb/function/function.hpp"
 #include "duckdb/parser/qualified_name.hpp"
@@ -101,6 +103,10 @@ public:
 	                                            const LogicalPlanVerificationPath &path);
 	BoundAggregateSQLExportResult ExportAggregateCall(const BoundAggregateExpression &expression,
 	                                                  const LogicalPlanVerificationPath &path);
+	//! The two sides of a join condition are the operands of one comparison: where binding it would collate them
+	//! once more, this state writes them as the operands of any other comparison are written. The sides have to
+	//! outlive the state.
+	void StateComparison(const Expression &left, const Expression &right);
 
 private:
 	struct ChildExpression {
@@ -112,6 +118,9 @@ private:
 		optional_ptr<const Expression> expression;
 		optional<LogicalType> expected_type;
 	};
+	//! Export for an expression whose text states the type
+	BoundExpressionSQLExportResult ExportTyped(const Expression &expression, const LogicalType &type,
+	                                           const LogicalPlanVerificationPath &path);
 	BoundExpressionSQLExportResult ExportInternal(const Expression &expression,
 	                                              const LogicalPlanVerificationPath &path);
 	template <class FUNCTION>
@@ -171,6 +180,10 @@ private:
 	                    vector<unique_ptr<ParsedExpression>> &result, vector<LogicalPlanVerificationIssue> &issues);
 	const BoundExpressionSQLExportContext &context;
 	vector<vector<unique_ptr<ParsedExpression>>> lambda_reference_scopes;
+	//! Decides which operands of the expressions this state writes are stated under another type than their own
+	OperandCollations operand_collations;
+	//! The type each of those operands is written under, while the expression it is an operand of is written
+	reference_map_t<const Expression, LogicalType> stated_types;
 };
 
 } // namespace duckdb

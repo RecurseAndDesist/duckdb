@@ -8,6 +8,7 @@
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/sql_export/bound_expression_sql_exporter_internal.hpp"
 #include "duckdb/planner/sql_export_helpers.hpp"
 
 namespace duckdb {
@@ -67,6 +68,26 @@ static bool RequiresMarkGroupMetadata(const LogicalComparisonJoin &join) {
 	return (comparison_count > 1 || tuple_comparison) && all_equal;
 }
 
+//! Whether the condition is the inequality of an ASOF join. The physical plan of an ASOF join is chosen from the type
+//! of that key: the loop join orders its matches with an aggregate, which takes no key whose type names a collation
+//! (PlanAsOfLoopJoin). Stated under the binary collation, the text of a collated inequality would be planned as that
+//! loop join where the plan it was written from is not, and the two pick different rows among equal keys. The
+//! inequality is written under the type it has: its text binds to the key of the key, and to the same operator.
+static bool IsAsOfInequality(const LogicalJoin &op, const JoinCondition &condition) {
+	if (op.type != LogicalOperatorType::LOGICAL_ASOF_JOIN) {
+		return false;
+	}
+	switch (condition.GetComparisonType()) {
+	case ExpressionType::COMPARE_LESSTHAN:
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+	case ExpressionType::COMPARE_GREATERTHAN:
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static LogicalPlanVerificationResult<unique_ptr<ParsedExpression>>
 ExportJoinCondition(LogicalJoin &op, LogicalPlanSQLExportContext &context,
                     const BoundExpressionSQLExportContext &expression_context,
@@ -101,15 +122,21 @@ ExportJoinCondition(LogicalJoin &op, LogicalPlanSQLExportContext &context,
 				    path, "mark_group_null_semantics", "The MARK join requires its group-specific NULL semantics")});
 			}
 		}
+		BoundExpressionSQLExportState state(expression_context);
 		idx_t ordinal = 0;
 		for (auto &condition : comparison.conditions) {
-			auto lhs = context.ExportExpression(op, expressions, ordinal++, expression_context, path);
+			if (condition.IsComparison() && !IsAsOfInequality(op, condition)) {
+				// The two sides of a condition are the operands of one comparison: where binding it again would
+				// collate them once more, they are stated as the operands of any other comparison are.
+				state.StateComparison(expressions[ordinal], expressions[ordinal + 1]);
+			}
+			auto lhs = context.ExportExpression(op, expressions, ordinal++, expression_context, path, &state);
 			if (lhs.HasError()) {
 				return Result::Failure(lhs);
 			}
 			auto conjunct = std::move(lhs.GetValue());
 			if (condition.IsComparison()) {
-				auto rhs = context.ExportExpression(op, expressions, ordinal++, expression_context, path);
+				auto rhs = context.ExportExpression(op, expressions, ordinal++, expression_context, path, &state);
 				if (rhs.HasError()) {
 					return Result::Failure(rhs);
 				}
@@ -171,8 +198,8 @@ static LogicalPlanSQLExportResult ExportJoin(LogicalOperator &op, LogicalPlanSQL
 			}
 		}
 	}
-	auto expression_context = LogicalPlanSQLExportHelpers::CreateBindingContext(context.GetClientContext(), children,
-	                                                                            {left_plain, right_plain});
+	auto expression_context =
+	    LogicalPlanSQLExportHelpers::CreateBindingContext(context, children, {left_plain, right_plain});
 	auto join = make_uniq<JoinRef>();
 	optional_ptr<LogicalJoin> logical_join;
 	if (op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
