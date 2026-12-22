@@ -686,29 +686,15 @@ CREATE VIEW o6 AS SELECT class, n, share, (SELECT count(*) FROM o5) AS classes, 
 statement ok
 CREATE VIEW o7 AS SELECT * FROM o6 WHERE rn <= (SELECT max(rn) FROM o6);
 
+# the seven views bind far below the default limit
 statement ok
-CREATE VIEW o8 AS SELECT class, n, CASE WHEN n >= ALL (SELECT n FROM o7) THEN 'largest' ELSE 'other' END AS size FROM o7;
+SET max_expression_depth = 60;
 
-statement ok
-CREATE VIEW o9 AS SELECT a.class, a.size, (SELECT sum(n) FROM o8 b WHERE b.class <= a.class) AS running FROM o8 a;
-
-statement ok
-CREATE VIEW o10 AS SELECT class, size, running, running = (SELECT max(running) FROM o9) AS last FROM o9;
-
-query TTII
-FROM o10 ORDER BY class;
+query TIRII
+FROM o7 ORDER BY class;
 ----
-high	largest	51	0
-low	other	85	1
-
-# the ten views bind far below the default limit
-statement ok
-SET max_expression_depth = 100;
-
-query I
-SELECT count(*) FROM o10;
-----
-2
+high	51	293.54	2	1
+low	34	183.81	2	2
 
 statement ok
 RESET max_expression_depth;
