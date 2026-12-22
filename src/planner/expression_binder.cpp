@@ -39,11 +39,7 @@ InaccessibleLambdaBindings::~InaccessibleLambdaBindings() {
 
 void ExpressionBinder::InitializeStackCheck() {
 	static constexpr idx_t INITIAL_DEPTH = 5;
-	if (binder.HasEnclosingScope()) {
-		stack_depth = binder.GetInnermostScope().stack_depth + INITIAL_DEPTH;
-	} else {
-		stack_depth = INITIAL_DEPTH;
-	}
+	stack_depth = binder.GetExpressionDepth() + INITIAL_DEPTH;
 }
 
 void ExpressionBinder::ContinueStackDepth(const ExpressionBinder &parent) {

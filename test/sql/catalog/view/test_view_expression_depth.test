@@ -1,0 +1,490 @@
+# name: test/sql/catalog/view/test_view_expression_depth.test
+# description: A view is bound inside the expression that reads it, so the expression depth continues into the view
+# group: [view]
+
+# Without the continued depth every view starts at the bottom again and each "statement error" below is a statement
+# that binds. No statement here nests deeper than 1000 levels in total, so such a build fails this test and does not
+# exhaust the stack.
+
+statement ok
+CREATE TABLE t AS SELECT 42 AS i;
+
+# a chain of views, each reads the next one from inside 20 levels of expression nesting
+statement ok
+CREATE VIEW v5 AS SELECT * FROM t;
+
+statement ok
+CREATE VIEW v4 AS SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM v5))))))))))))))))))))) AS i;
+
+statement ok
+CREATE VIEW v3 AS SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM v4))))))))))))))))))))) AS i;
+
+statement ok
+CREATE VIEW v2 AS SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM v3))))))))))))))))))))) AS i;
+
+# the same chain as table macros: a table macro is bound as a subquery of the statement that calls it
+statement ok
+CREATE MACRO m5() AS TABLE SELECT * FROM t;
+
+statement ok
+CREATE MACRO m4() AS TABLE SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM m5()))))))))))))))))))))) AS i;
+
+statement ok
+CREATE MACRO m3() AS TABLE SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM m4()))))))))))))))))))))) AS i;
+
+statement ok
+CREATE MACRO m2() AS TABLE SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM m3()))))))))))))))))))))) AS i;
+
+statement ok
+CREATE MACRO m1() AS TABLE SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM m2()))))))))))))))))))))) AS i;
+
+# one view fits into a limit of 60, the views below it do not: CREATE VIEW binds the chain
+statement ok
+SET max_expression_depth = 60;
+
+query I
+FROM v4;
+----
+42
+
+statement error
+CREATE VIEW v1 AS SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM v2))))))))))))))))))))) AS i;
+----
+Binder Error: Max expression depth limit of 60 exceeded
+
+statement error
+FROM m1();
+----
+Binder Error: Max expression depth limit of 60 exceeded
+
+statement ok
+RESET max_expression_depth;
+
+statement ok
+CREATE VIEW v1 AS SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM v2))))))))))))))))))))) AS i;
+
+query I
+FROM v1;
+----
+42
+
+# reading the chain binds it again
+statement ok
+SET max_expression_depth = 60;
+
+statement error
+FROM v1;
+----
+Binder Error: Max expression depth limit of 60 exceeded
+
+statement error
+FROM v2;
+----
+Binder Error: Max expression depth limit of 60 exceeded
+
+query I
+FROM v4;
+----
+42
+
+statement error
+SELECT i + 1 FROM v1 WHERE i IN (SELECT i FROM v2);
+----
+Binder Error: Max expression depth limit of 60 exceeded
+
+statement error
+PREPARE p AS SELECT i + ? FROM v1;
+----
+Binder Error: Max expression depth limit of 60 exceeded
+
+statement error
+CREATE TABLE from_v1 AS FROM v1;
+----
+Binder Error: Max expression depth limit of 60 exceeded
+
+statement error
+CREATE VIEW over_v1 AS SELECT * FROM v1;
+----
+Binder Error: Max expression depth limit of 60 exceeded
+
+statement error
+DESCRIBE v1;
+----
+Binder Error: Max expression depth limit of 60 exceeded
+
+# the chain of views needs the limit that the chain of table macros needs: the two numbers move together
+statement ok
+SET max_expression_depth = 111;
+
+statement error
+FROM v1;
+----
+Binder Error: Max expression depth limit of 111 exceeded
+
+statement error
+FROM m1();
+----
+Binder Error: Max expression depth limit of 111 exceeded
+
+statement ok
+SET max_expression_depth = 112;
+
+query I
+FROM v1;
+----
+42
+
+query I
+FROM m1();
+----
+42
+
+# a raised limit binds the chain
+statement ok
+SET max_expression_depth = 200;
+
+query II
+SELECT * FROM v1, m1();
+----
+42	42
+
+statement ok
+PREPARE p AS SELECT i + ? FROM v1;
+
+query I
+EXECUTE p(1);
+----
+43
+
+statement ok
+CREATE TABLE from_v1 AS FROM v1;
+
+query I
+FROM from_v1;
+----
+42
+
+# the same chain in one statement, bound under the default limit
+statement ok
+RESET max_expression_depth;
+
+query I
+SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM (SELECT * FROM t)))))))))))))))))))))) AS i)))))))))))))))))))))) AS i)))))))))))))))))))))) AS i)))))))))))))))))))))) AS i;
+----
+42
+
+# the expression around the reference counts as well
+statement ok
+SET max_expression_depth = 135;
+
+query I
+SELECT (SELECT max(i) FROM v1);
+----
+42
+
+statement error
+SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM v1)))))))))))))))))))));
+----
+Binder Error: Max expression depth limit of 135 exceeded
+
+statement ok
+RESET max_expression_depth;
+
+# the default limit: each view reads the next one from inside 100 levels of nesting, eight of them stay below 1000
+statement ok
+CREATE MACRO deep(x) AS 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(x))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));
+
+statement ok
+CREATE VIEW d9 AS SELECT * FROM t;
+
+statement ok
+CREATE VIEW d8 AS SELECT deep((SELECT max(i) FROM d9)) AS i;
+
+statement ok
+CREATE VIEW d7 AS SELECT deep((SELECT max(i) FROM d8)) AS i;
+
+statement ok
+CREATE VIEW d6 AS SELECT deep((SELECT max(i) FROM d7)) AS i;
+
+statement ok
+CREATE VIEW d5 AS SELECT deep((SELECT max(i) FROM d6)) AS i;
+
+statement ok
+CREATE VIEW d4 AS SELECT deep((SELECT max(i) FROM d5)) AS i;
+
+statement ok
+CREATE VIEW d3 AS SELECT deep((SELECT max(i) FROM d4)) AS i;
+
+statement ok
+CREATE VIEW d2 AS SELECT deep((SELECT max(i) FROM d3)) AS i;
+
+statement ok
+CREATE VIEW d1 AS SELECT deep((SELECT max(i) FROM d2)) AS i;
+
+query I
+FROM d1;
+----
+42
+
+# two more levels are above the limit, at CREATE and at the read: 1000 levels in total
+statement error
+CREATE VIEW d0 AS SELECT deep(deep((SELECT max(i) FROM d1))) AS i;
+----
+Binder Error: Max expression depth limit of 1000 exceeded
+
+statement error
+SELECT deep(deep((SELECT max(i) FROM d1)));
+----
+Binder Error: Max expression depth limit of 1000 exceeded
+
+statement error
+SELECT * FROM t WHERE deep(deep((i IN (SELECT i FROM d1))::INTEGER)) = 1;
+----
+Binder Error: Max expression depth limit of 1000 exceeded
+
+# the statement that does not nest the read binds
+query II
+SELECT deep(deep(i)), (SELECT max(i) FROM d1) FROM d1;
+----
+42	42
+
+# protection: a chain of 50 plain views
+statement ok
+CREATE VIEW p50 AS SELECT * FROM t;
+
+
+statement ok
+CREATE VIEW p49 AS SELECT * FROM p50;
+
+statement ok
+CREATE VIEW p48 AS SELECT * FROM p49;
+
+statement ok
+CREATE VIEW p47 AS SELECT * FROM p48;
+
+statement ok
+CREATE VIEW p46 AS SELECT * FROM p47;
+
+statement ok
+CREATE VIEW p45 AS SELECT * FROM p46;
+
+statement ok
+CREATE VIEW p44 AS SELECT * FROM p45;
+
+statement ok
+CREATE VIEW p43 AS SELECT * FROM p44;
+
+statement ok
+CREATE VIEW p42 AS SELECT * FROM p43;
+
+statement ok
+CREATE VIEW p41 AS SELECT * FROM p42;
+
+statement ok
+CREATE VIEW p40 AS SELECT * FROM p41;
+
+statement ok
+CREATE VIEW p39 AS SELECT * FROM p40;
+
+statement ok
+CREATE VIEW p38 AS SELECT * FROM p39;
+
+statement ok
+CREATE VIEW p37 AS SELECT * FROM p38;
+
+statement ok
+CREATE VIEW p36 AS SELECT * FROM p37;
+
+statement ok
+CREATE VIEW p35 AS SELECT * FROM p36;
+
+statement ok
+CREATE VIEW p34 AS SELECT * FROM p35;
+
+statement ok
+CREATE VIEW p33 AS SELECT * FROM p34;
+
+statement ok
+CREATE VIEW p32 AS SELECT * FROM p33;
+
+statement ok
+CREATE VIEW p31 AS SELECT * FROM p32;
+
+statement ok
+CREATE VIEW p30 AS SELECT * FROM p31;
+
+statement ok
+CREATE VIEW p29 AS SELECT * FROM p30;
+
+statement ok
+CREATE VIEW p28 AS SELECT * FROM p29;
+
+statement ok
+CREATE VIEW p27 AS SELECT * FROM p28;
+
+statement ok
+CREATE VIEW p26 AS SELECT * FROM p27;
+
+statement ok
+CREATE VIEW p25 AS SELECT * FROM p26;
+
+statement ok
+CREATE VIEW p24 AS SELECT * FROM p25;
+
+statement ok
+CREATE VIEW p23 AS SELECT * FROM p24;
+
+statement ok
+CREATE VIEW p22 AS SELECT * FROM p23;
+
+statement ok
+CREATE VIEW p21 AS SELECT * FROM p22;
+
+statement ok
+CREATE VIEW p20 AS SELECT * FROM p21;
+
+statement ok
+CREATE VIEW p19 AS SELECT * FROM p20;
+
+statement ok
+CREATE VIEW p18 AS SELECT * FROM p19;
+
+statement ok
+CREATE VIEW p17 AS SELECT * FROM p18;
+
+statement ok
+CREATE VIEW p16 AS SELECT * FROM p17;
+
+statement ok
+CREATE VIEW p15 AS SELECT * FROM p16;
+
+statement ok
+CREATE VIEW p14 AS SELECT * FROM p15;
+
+statement ok
+CREATE VIEW p13 AS SELECT * FROM p14;
+
+statement ok
+CREATE VIEW p12 AS SELECT * FROM p13;
+
+statement ok
+CREATE VIEW p11 AS SELECT * FROM p12;
+
+statement ok
+CREATE VIEW p10 AS SELECT * FROM p11;
+
+statement ok
+CREATE VIEW p9 AS SELECT * FROM p10;
+
+statement ok
+CREATE VIEW p8 AS SELECT * FROM p9;
+
+statement ok
+CREATE VIEW p7 AS SELECT * FROM p8;
+
+statement ok
+CREATE VIEW p6 AS SELECT * FROM p7;
+
+statement ok
+CREATE VIEW p5 AS SELECT * FROM p6;
+
+statement ok
+CREATE VIEW p4 AS SELECT * FROM p5;
+
+statement ok
+CREATE VIEW p3 AS SELECT * FROM p4;
+
+statement ok
+CREATE VIEW p2 AS SELECT * FROM p3;
+
+statement ok
+CREATE VIEW p1 AS SELECT * FROM p2;
+
+query I
+FROM p1;
+----
+42
+
+statement ok
+SET max_expression_depth = 150;
+
+query I
+SELECT i + 1 FROM p1 WHERE i > 0;
+----
+43
+
+# protection: the same view more than once in one statement, the reads are not nested in each other
+statement ok
+SET max_expression_depth = 120;
+
+query III
+SELECT a.i, b.i, (SELECT max(i) FROM v1) FROM v1 a JOIN v1 b ON a.i = b.i WHERE a.i IN (SELECT i FROM v1);
+----
+42	42	42
+
+query I
+SELECT i FROM v1 UNION ALL SELECT i FROM v1 UNION ALL SELECT (SELECT max(i) FROM v1);
+----
+42
+42
+42
+
+query II
+SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(1)))))))))))))))))))), i FROM v1;
+----
+1	42
+
+statement ok
+RESET max_expression_depth;
+
+# protection: views over views with ordinary expressions
+statement ok
+CREATE TABLE orders AS SELECT i AS id, i % 5 AS customer, i * 10 AS amount, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 3 END AS status FROM range(100) r(i);
+
+statement ok
+CREATE VIEW o1 AS SELECT id, customer, amount, coalesce(status, -1) AS status FROM orders WHERE amount > 0;
+
+statement ok
+CREATE VIEW o2 AS SELECT customer, sum(amount) AS total, count(*) AS n FROM o1 WHERE status IN (SELECT status FROM o1 WHERE status >= 0) GROUP BY customer;
+
+statement ok
+CREATE VIEW o3 AS SELECT customer, total, CASE WHEN total > (SELECT avg(total) FROM o2) THEN 'high' ELSE 'low' END AS class FROM o2;
+
+statement ok
+CREATE VIEW o4 AS SELECT o1.id, o3.class, o1.amount * 100.0 / (SELECT max(total) FROM o3) AS share FROM o1 JOIN o3 USING (customer) WHERE EXISTS (SELECT 1 FROM o2 WHERE o2.customer = o1.customer AND o2.n > 1);
+
+statement ok
+CREATE VIEW o5 AS SELECT class, count(*) AS n, round(sum(share), 2) AS share FROM o4 WHERE id NOT IN (SELECT id FROM o1 WHERE status = -1) GROUP BY class;
+
+statement ok
+CREATE VIEW o6 AS SELECT class, n, share, (SELECT count(*) FROM o5) AS classes, row_number() OVER (ORDER BY class) AS rn FROM o5;
+
+statement ok
+CREATE VIEW o7 AS SELECT * FROM o6 WHERE rn <= (SELECT max(rn) FROM o6);
+
+statement ok
+CREATE VIEW o8 AS SELECT class, n, CASE WHEN n >= ALL (SELECT n FROM o7) THEN 'largest' ELSE 'other' END AS size FROM o7;
+
+statement ok
+CREATE VIEW o9 AS SELECT a.class, a.size, (SELECT sum(n) FROM o8 b WHERE b.class <= a.class) AS running FROM o8 a;
+
+statement ok
+CREATE VIEW o10 AS SELECT class, size, running, running = (SELECT max(running) FROM o9) AS last FROM o9;
+
+query TTII
+FROM o10 ORDER BY class;
+----
+high	largest	51	0
+low	other	85	1
+
+# the ten views bind far below the default limit
+statement ok
+SET max_expression_depth = 100;
+
+query I
+SELECT count(*) FROM o10;
+----
+2
+
+statement ok
+RESET max_expression_depth;
