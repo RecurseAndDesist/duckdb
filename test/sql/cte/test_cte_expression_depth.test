@@ -91,6 +91,40 @@ WITH a AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(1)
 ----
 Binder Error: Max expression depth limit of 75 exceeded
 
+# the order is the order of binding, not of the text: the WHERE clause is bound before the select list
+statement error
+WITH a AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(1)))))))))))))))))))) AS i) SELECT (SELECT max(i) FROM a) FROM t WHERE nest(nest((SELECT max(i) FROM a))) > 0;
+----
+Binder Error: Max expression depth limit of 75 exceeded
+
+query I
+WITH a AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(1)))))))))))))))))))) AS i) SELECT nest(nest((SELECT max(i) FROM a))) FROM t WHERE (SELECT max(i) FROM a) > 0;
+----
+1
+
+# a common table expression defined inside a subquery and referenced from a nested expression of that subquery:
+# the scope around the definition is below the reference, the depth of the reference counts
+statement error
+SELECT (WITH a AS (SELECT nest(nest(1)) AS i) SELECT nest((SELECT max(i) FROM a))) AS r;
+----
+Binder Error: Max expression depth limit of 75 exceeded
+
+statement ok
+SET max_expression_depth = 90;
+
+statement error
+SELECT (WITH a AS (SELECT nest(nest(1)) AS i) SELECT nest((SELECT max(i) FROM a))) AS r;
+----
+Binder Error: Max expression depth limit of 90 exceeded
+
+statement ok
+SET max_expression_depth = 91;
+
+query I
+SELECT (WITH a AS (SELECT nest(nest(1)) AS i) SELECT nest((SELECT max(i) FROM a))) AS r;
+----
+1
+
 statement ok
 SET max_expression_depth = 60;
 
