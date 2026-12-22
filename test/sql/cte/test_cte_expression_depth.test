@@ -1,0 +1,184 @@
+# name: test/sql/cte/test_cte_expression_depth.test
+# description: A common table expression is bound inside the expression that references it first, so the expression depth continues into it
+# group: [cte]
+
+# Without the continued depth every common table expression starts at the depth of its definition again and each
+# "statement error" below is a statement that binds. The deepest one nests 1000 levels in total, so such a build fails
+# this test and does not exhaust the stack.
+
+statement ok
+CREATE TABLE t AS SELECT 42 AS i;
+
+# 20 levels of nesting that the parser does not see in the text of a statement
+statement ok
+CREATE MACRO nest(x) AS 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(x))))))))))))))))))));
+
+# a chain of common table expressions, each reads the next one from inside 20 levels of expression nesting
+query I
+WITH c5 AS (SELECT * FROM t), c4 AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c5))))))))))))))))))))) AS i), c3 AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c4))))))))))))))))))))) AS i), c2 AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c3))))))))))))))))))))) AS i), c1 AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c2))))))))))))))))))))) AS i) SELECT * FROM c1;
+----
+42
+
+# the chain needs the limit that the same chain of views and of table macros needs
+statement ok
+SET max_expression_depth = 111;
+
+statement error
+WITH c5 AS (SELECT * FROM t), c4 AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c5))))))))))))))))))))) AS i), c3 AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c4))))))))))))))))))))) AS i), c2 AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c3))))))))))))))))))))) AS i), c1 AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c2))))))))))))))))))))) AS i) SELECT * FROM c1;
+----
+Binder Error: Max expression depth limit of 111 exceeded
+
+statement ok
+SET max_expression_depth = 112;
+
+query I
+WITH c5 AS (SELECT * FROM t), c4 AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c5))))))))))))))))))))) AS i), c3 AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c4))))))))))))))))))))) AS i), c2 AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c3))))))))))))))))))))) AS i), c1 AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c2))))))))))))))))))))) AS i) SELECT * FROM c1;
+----
+42
+
+statement ok
+SET max_expression_depth = 111;
+
+statement error
+WITH c5 AS MATERIALIZED (SELECT * FROM t), c4 AS MATERIALIZED (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c5))))))))))))))))))))) AS i), c3 AS MATERIALIZED (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c4))))))))))))))))))))) AS i), c2 AS MATERIALIZED (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c3))))))))))))))))))))) AS i), c1 AS MATERIALIZED (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c2))))))))))))))))))))) AS i) SELECT * FROM c1;
+----
+Binder Error: Max expression depth limit of 111 exceeded
+
+statement error
+WITH c5 AS NOT MATERIALIZED (SELECT * FROM t), c4 AS NOT MATERIALIZED (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c5))))))))))))))))))))) AS i), c3 AS NOT MATERIALIZED (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c4))))))))))))))))))))) AS i), c2 AS NOT MATERIALIZED (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c3))))))))))))))))))))) AS i), c1 AS NOT MATERIALIZED (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c2))))))))))))))))))))) AS i) SELECT * FROM c1;
+----
+Binder Error: Max expression depth limit of 111 exceeded
+
+statement ok
+SET max_expression_depth = 112;
+
+query I
+WITH c5 AS MATERIALIZED (SELECT * FROM t), c4 AS MATERIALIZED (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c5))))))))))))))))))))) AS i), c3 AS MATERIALIZED (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c4))))))))))))))))))))) AS i), c2 AS MATERIALIZED (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c3))))))))))))))))))))) AS i), c1 AS MATERIALIZED (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c2))))))))))))))))))))) AS i) SELECT * FROM c1;
+----
+42
+
+query I
+WITH c5 AS NOT MATERIALIZED (SELECT * FROM t), c4 AS NOT MATERIALIZED (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c5))))))))))))))))))))) AS i), c3 AS NOT MATERIALIZED (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c4))))))))))))))))))))) AS i), c2 AS NOT MATERIALIZED (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c3))))))))))))))))))))) AS i), c1 AS NOT MATERIALIZED (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c2))))))))))))))))))))) AS i) SELECT * FROM c1;
+----
+42
+
+# common table expressions next to each other do not nest
+statement ok
+SET max_expression_depth = 60;
+
+query III
+WITH a AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(1)))))))))))))))))))) AS i), b AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(2)))))))))))))))))))) AS i), c AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(3)))))))))))))))))))) AS i) SELECT * FROM a, b, c;
+----
+1	2	3
+
+# a common table expression that is not referenced is not bound
+query I
+WITH a AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(1)))))))))))))))))))) AS i), unused AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(nothing)))))))))))))))))))) AS i) SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM a))))))))))))))))))))) FROM a;
+----
+1
+
+# the first reference binds the common table expression: after a reference that is not nested the nested one costs nothing
+statement ok
+SET max_expression_depth = 75;
+
+query II
+WITH a AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(1)))))))))))))))))))) AS i) SELECT (SELECT max(i) FROM a), nest(nest((SELECT max(i) FROM a)));
+----
+1	1
+
+statement error
+WITH a AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(1)))))))))))))))))))) AS i) SELECT nest(nest((SELECT max(i) FROM a))), (SELECT max(i) FROM a);
+----
+Binder Error: Max expression depth limit of 75 exceeded
+
+statement ok
+SET max_expression_depth = 60;
+
+# a common table expression defined inside the expression that references it
+query I
+SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((WITH a AS (SELECT * FROM t) SELECT max(i) FROM a)))))))))))))))))))));
+----
+42
+
+statement error
+SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((WITH a AS (SELECT nest(nest(42)) AS i) SELECT max(i) FROM a)))))))))))))))))))));
+----
+Binder Error: Max expression depth limit of 60 exceeded
+
+# a recursive common table expression referenced from a nested expression
+query I
+WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(n) FROM r)))))))))))))))))))));
+----
+5
+
+statement error
+WITH RECURSIVE r(n) AS (SELECT nest(1) UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT nest(nest((SELECT max(n) FROM r)));
+----
+Binder Error: Max expression depth limit of 60 exceeded
+
+# a data-modifying common table expression is bound although nothing references it
+statement ok
+CREATE TABLE u(i INTEGER);
+
+query I
+WITH ins AS (INSERT INTO u SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(7)))))))))))))))))))) RETURNING i) SELECT 1;
+----
+1
+
+query I
+FROM u;
+----
+7
+
+statement ok
+RESET max_expression_depth;
+
+# views, table macros and common table expressions mixed
+statement ok
+CREATE MACRO mixed3() AS TABLE SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM t))))))))))))))))))))) AS i;
+
+statement ok
+CREATE VIEW mixed2 AS WITH c AS (SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM mixed3()))))))))))))))))))))) AS i) SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM c))))))))))))))))))))) AS i;
+
+statement ok
+CREATE VIEW mixed1 AS SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM mixed2))))))))))))))))))))) AS i;
+
+query I
+FROM mixed1;
+----
+42
+
+statement ok
+SET max_expression_depth = 60;
+
+statement error
+FROM mixed1;
+----
+Binder Error: Max expression depth limit of 60 exceeded
+
+statement error
+FROM mixed2;
+----
+Binder Error: Max expression depth limit of 60 exceeded
+
+query I
+FROM mixed3();
+----
+42
+
+statement ok
+RESET max_expression_depth;
+
+# the default limit: each common table expression reads the next one from inside 100 levels of nesting
+statement ok
+CREATE MACRO deep(x) AS 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(x))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));
+
+query I
+WITH d9 AS (SELECT * FROM t), d8 AS (SELECT deep((SELECT max(i) FROM d9)) AS i), d7 AS (SELECT deep((SELECT max(i) FROM d8)) AS i), d6 AS (SELECT deep((SELECT max(i) FROM d7)) AS i), d5 AS (SELECT deep((SELECT max(i) FROM d6)) AS i), d4 AS (SELECT deep((SELECT max(i) FROM d5)) AS i), d3 AS (SELECT deep((SELECT max(i) FROM d4)) AS i), d2 AS (SELECT deep((SELECT max(i) FROM d3)) AS i), d1 AS (SELECT deep((SELECT max(i) FROM d2)) AS i) SELECT * FROM d1;
+----
+42
+
+statement error
+WITH d9 AS (SELECT * FROM t), d8 AS (SELECT deep((SELECT max(i) FROM d9)) AS i), d7 AS (SELECT deep((SELECT max(i) FROM d8)) AS i), d6 AS (SELECT deep((SELECT max(i) FROM d7)) AS i), d5 AS (SELECT deep((SELECT max(i) FROM d6)) AS i), d4 AS (SELECT deep((SELECT max(i) FROM d5)) AS i), d3 AS (SELECT deep((SELECT max(i) FROM d4)) AS i), d2 AS (SELECT deep((SELECT max(i) FROM d3)) AS i), d1 AS (SELECT deep((SELECT max(i) FROM d2)) AS i) SELECT deep(deep((SELECT max(i) FROM d1)));
+----
+Binder Error: Max expression depth limit of 1000 exceeded

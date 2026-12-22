@@ -128,10 +128,12 @@ bool CTEBindState::IsBound() const {
 	return query_binder.get() != nullptr;
 }
 
-void CTEBindState::Bind(CTEBinding &binding) {
+void CTEBindState::Bind(CTEBinding &binding, Binder &referencing_binder) {
 	// we are lazily binding the CTE
 	// we need to bind it as if we were binding it during PrepareCTE
 	query_binder = Binder::CreateBinder(parent_binder.context, parent_binder);
+	// the CTE resolves in the scope that defines it, but it is bound inside the expression that references it first
+	query_binder->ContinueExpressionDepth(referencing_binder);
 	query_binder->SetCanContainNulls(true);
 
 	// we clear any expression binders that were added in the mean-time, to ensure we are not binding to any newly added
@@ -200,7 +202,7 @@ BoundStatement Binder::FinishCTE(BoundCTEData &bound_cte, BoundStatement child) 
 			// Side-effecting CTEs always execute even if not referenced - force bind now
 			auto dummy_binding =
 			    make_uniq<CTEBinding>(BindingAlias(bound_cte.ctename), bound_cte.cte_bind_state, bound_cte.setop_index);
-			bound_cte.cte_bind_state->Bind(*dummy_binding);
+			bound_cte.cte_bind_state->Bind(*dummy_binding, *this);
 		} else {
 			// CTE without side effects was not referenced - just ignore it
 			MoveCorrelatedExpressions(*bound_cte.child_binder);
