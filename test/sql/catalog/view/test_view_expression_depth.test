@@ -190,6 +190,230 @@ Binder Error: Max expression depth limit of 135 exceeded
 statement ok
 RESET max_expression_depth;
 
+# a join does not nest its right side in an expression: a chain that reads the next view on the right side of a join
+# needs the limit that the chain reading it on the left side needs
+statement ok
+CREATE VIEW jr6 AS SELECT * FROM t;
+
+statement ok
+CREATE VIEW jr5 AS SELECT a.i FROM t a JOIN jr6 b ON a.i = b.i;
+
+statement ok
+CREATE VIEW jr4 AS SELECT a.i FROM t a JOIN jr5 b ON a.i = b.i;
+
+statement ok
+CREATE VIEW jr3 AS SELECT a.i FROM t a JOIN jr4 b ON a.i = b.i;
+
+statement ok
+CREATE VIEW jr2 AS SELECT a.i FROM t a JOIN jr3 b ON a.i = b.i;
+
+statement ok
+CREATE VIEW jr1 AS SELECT a.i FROM t a JOIN jr2 b ON a.i = b.i;
+
+statement ok
+CREATE VIEW jl6 AS SELECT * FROM t;
+
+statement ok
+CREATE VIEW jl5 AS SELECT a.i FROM jl6 a JOIN t b ON a.i = b.i;
+
+statement ok
+CREATE VIEW jl4 AS SELECT a.i FROM jl5 a JOIN t b ON a.i = b.i;
+
+statement ok
+CREATE VIEW jl3 AS SELECT a.i FROM jl4 a JOIN t b ON a.i = b.i;
+
+statement ok
+CREATE VIEW jl2 AS SELECT a.i FROM jl3 a JOIN t b ON a.i = b.i;
+
+statement ok
+CREATE VIEW jl1 AS SELECT a.i FROM jl2 a JOIN t b ON a.i = b.i;
+
+statement ok
+CREATE VIEW lat6 AS SELECT * FROM t;
+
+statement ok
+CREATE VIEW lat5 AS SELECT l.i FROM t, LATERAL (SELECT n.i FROM lat6 n WHERE n.i = t.i) l;
+
+statement ok
+CREATE VIEW lat4 AS SELECT l.i FROM t, LATERAL (SELECT n.i FROM lat5 n WHERE n.i = t.i) l;
+
+statement ok
+CREATE VIEW lat3 AS SELECT l.i FROM t, LATERAL (SELECT n.i FROM lat4 n WHERE n.i = t.i) l;
+
+statement ok
+CREATE VIEW lat2 AS SELECT l.i FROM t, LATERAL (SELECT n.i FROM lat3 n WHERE n.i = t.i) l;
+
+statement ok
+CREATE VIEW lat1 AS SELECT l.i FROM t, LATERAL (SELECT n.i FROM lat2 n WHERE n.i = t.i) l;
+
+# the chains are bounded by the depth of the binders, which is the same on both sides
+statement ok
+SET max_expression_depth = 18;
+
+statement error
+FROM jr1;
+----
+Binder Error: Max expression depth limit of 18 exceeded
+
+statement error
+FROM jl1;
+----
+Binder Error: Max expression depth limit of 18 exceeded
+
+statement ok
+SET max_expression_depth = 19;
+
+query I
+FROM jr1;
+----
+42
+
+query I
+FROM jl1;
+----
+42
+
+# a lateral join that correlates without nesting an expression
+statement ok
+SET max_expression_depth = 23;
+
+statement error
+FROM lat1;
+----
+Binder Error: Max expression depth limit of 23 exceeded
+
+statement ok
+SET max_expression_depth = 24;
+
+query I
+FROM lat1;
+----
+42
+
+# a view on the right side of a join continues the depth of the expression around the join, as on the left side
+statement ok
+RESET max_expression_depth;
+
+statement ok
+CREATE MACRO nest(x) AS 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(x))))))))))))))))))));
+
+statement ok
+CREATE VIEW n2 AS SELECT nest(nest(i)) AS i FROM t;
+
+statement ok
+CREATE MACRO mn2() AS TABLE SELECT nest(nest(i)) AS i FROM t;
+
+statement ok
+SET max_expression_depth = 84;
+
+statement error
+SELECT nest((SELECT max(b.i) FROM t a JOIN n2 b ON a.i = b.i));
+----
+Binder Error: Max expression depth limit of 84 exceeded
+
+statement error
+SELECT nest((SELECT max(b.i) FROM n2 b JOIN t a ON a.i = b.i));
+----
+Binder Error: Max expression depth limit of 84 exceeded
+
+statement error
+SELECT nest((SELECT max(b.i) FROM t a LEFT JOIN n2 b ON a.i = b.i));
+----
+Binder Error: Max expression depth limit of 84 exceeded
+
+statement error
+SELECT nest((SELECT max(b.i) FROM t a, n2 b));
+----
+Binder Error: Max expression depth limit of 84 exceeded
+
+statement error
+SELECT nest((SELECT max(b.i) FROM mn2() b JOIN t a ON a.i = b.i));
+----
+Binder Error: Max expression depth limit of 84 exceeded
+
+statement ok
+SET max_expression_depth = 85;
+
+query I
+SELECT nest((SELECT max(b.i) FROM t a JOIN n2 b ON a.i = b.i));
+----
+42
+
+query I
+SELECT nest((SELECT max(b.i) FROM n2 b JOIN t a ON a.i = b.i));
+----
+42
+
+query I
+SELECT nest((SELECT max(b.i) FROM t a LEFT JOIN n2 b ON a.i = b.i));
+----
+42
+
+query I
+SELECT nest((SELECT max(b.i) FROM t a, n2 b));
+----
+42
+
+query I
+SELECT nest((SELECT max(b.i) FROM mn2() b JOIN t a ON a.i = b.i));
+----
+42
+
+# the condition of a join
+statement error
+SELECT nest((SELECT max(a.i) FROM t a JOIN t b ON nest(nest(a.i)) = b.i));
+----
+Binder Error: Max expression depth limit of 85 exceeded
+
+statement ok
+SET max_expression_depth = 86;
+
+query I
+SELECT nest((SELECT max(a.i) FROM t a JOIN t b ON nest(nest(a.i)) = b.i));
+----
+42
+
+# protection: a subquery, a table macro and a lateral subquery on the right side of a join are nested in the scope
+# that lets them see the left side, as before
+statement ok
+SET max_expression_depth = 89;
+
+statement error
+SELECT nest((SELECT max(b.i) FROM t a JOIN mn2() b ON a.i = b.i));
+----
+Binder Error: Max expression depth limit of 89 exceeded
+
+statement error
+SELECT nest((SELECT max(b.i) FROM t a JOIN (SELECT nest(nest(i)) AS i FROM t) b ON a.i = b.i));
+----
+Binder Error: Max expression depth limit of 89 exceeded
+
+statement error
+SELECT nest((SELECT max(l.i) FROM t a, LATERAL (SELECT nest(nest(a.i)) AS i) l));
+----
+Binder Error: Max expression depth limit of 89 exceeded
+
+statement ok
+SET max_expression_depth = 90;
+
+query I
+SELECT nest((SELECT max(b.i) FROM t a JOIN mn2() b ON a.i = b.i));
+----
+42
+
+query I
+SELECT nest((SELECT max(b.i) FROM t a JOIN (SELECT nest(nest(i)) AS i FROM t) b ON a.i = b.i));
+----
+42
+
+query I
+SELECT nest((SELECT max(l.i) FROM t a, LATERAL (SELECT nest(nest(a.i)) AS i) l));
+----
+42
+
+statement ok
+RESET max_expression_depth;
+
 # the default limit: each view reads the next one from inside 100 levels of nesting, eight of them stay below 1000
 statement ok
 CREATE MACRO deep(x) AS 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(x))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));

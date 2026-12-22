@@ -53,8 +53,20 @@ idx_t Binder::GetExpressionDepth() {
 	return MaxValue<idx_t>(initial_expression_depth, GetInnermostScope().GetStackDepth());
 }
 
+idx_t Binder::GetReferenceExpressionDepth() {
+	// the scope that a join puts around its right side is not an expression: a reference on the right side of a join
+	// is nested in the expression around the join
+	for (idx_t i = active_binders.size(); i > 0; i--) {
+		auto &scope = active_binders[i - 1].get();
+		if (!scope.IsLateralBinder()) {
+			return MaxValue<idx_t>(initial_expression_depth, scope.GetStackDepth());
+		}
+	}
+	return initial_expression_depth;
+}
+
 void Binder::ContinueExpressionDepth(Binder &referencing_binder) {
-	initial_expression_depth = referencing_binder.GetExpressionDepth();
+	initial_expression_depth = referencing_binder.GetReferenceExpressionDepth();
 }
 
 void Binder::IncreaseDepth() {

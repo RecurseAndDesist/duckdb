@@ -581,6 +581,8 @@ private:
 	idx_t GetBinderDepth() const;
 	//! The depth of the expression that is being bound around this binder
 	idx_t GetExpressionDepth();
+	//! The depth of the expression that a table reference of this binder is nested in
+	idx_t GetReferenceExpressionDepth();
 	//! Increase the depth of the binder
 	void IncreaseDepth();
 	//! Bind the expressions of generated columns to check for errors

@@ -133,6 +133,134 @@ FROM u;
 statement ok
 RESET max_expression_depth;
 
+# a join does not nest its right side in an expression: a chain of common table expressions that reads the next
+# one on a side of a join is bounded by the depth of the binders, which is the same for every form
+statement ok
+SET max_expression_depth = 8;
+
+# JOIN, on the right side
+statement error
+WITH c6 AS (SELECT * FROM t), c5 AS (SELECT a.i FROM t a JOIN c6 b ON a.i = b.i), c4 AS (SELECT a.i FROM t a JOIN c5 b ON a.i = b.i), c3 AS (SELECT a.i FROM t a JOIN c4 b ON a.i = b.i), c2 AS (SELECT a.i FROM t a JOIN c3 b ON a.i = b.i), c1 AS (SELECT a.i FROM t a JOIN c2 b ON a.i = b.i) SELECT i FROM c1;
+----
+Binder Error: Max expression depth limit of 8 exceeded
+
+# JOIN, on the left side
+statement error
+WITH c6 AS (SELECT * FROM t), c5 AS (SELECT a.i FROM c6 a JOIN t b ON a.i = b.i), c4 AS (SELECT a.i FROM c5 a JOIN t b ON a.i = b.i), c3 AS (SELECT a.i FROM c4 a JOIN t b ON a.i = b.i), c2 AS (SELECT a.i FROM c3 a JOIN t b ON a.i = b.i), c1 AS (SELECT a.i FROM c2 a JOIN t b ON a.i = b.i) SELECT i FROM c1;
+----
+Binder Error: Max expression depth limit of 8 exceeded
+
+# LEFT JOIN
+statement error
+WITH c6 AS (SELECT * FROM t), c5 AS (SELECT a.i FROM t a LEFT JOIN c6 b ON a.i = b.i), c4 AS (SELECT a.i FROM t a LEFT JOIN c5 b ON a.i = b.i), c3 AS (SELECT a.i FROM t a LEFT JOIN c4 b ON a.i = b.i), c2 AS (SELECT a.i FROM t a LEFT JOIN c3 b ON a.i = b.i), c1 AS (SELECT a.i FROM t a LEFT JOIN c2 b ON a.i = b.i) SELECT i FROM c1;
+----
+Binder Error: Max expression depth limit of 8 exceeded
+
+# comma join
+statement error
+WITH c6 AS (SELECT * FROM t), c5 AS (SELECT b.i FROM t a, c6 b), c4 AS (SELECT b.i FROM t a, c5 b), c3 AS (SELECT b.i FROM t a, c4 b), c2 AS (SELECT b.i FROM t a, c3 b), c1 AS (SELECT b.i FROM t a, c2 b) SELECT i FROM c1;
+----
+Binder Error: Max expression depth limit of 8 exceeded
+
+# SEMI JOIN USING
+statement error
+WITH c6 AS (SELECT * FROM t), c5 AS (SELECT i FROM t SEMI JOIN c6 USING (i)), c4 AS (SELECT i FROM t SEMI JOIN c5 USING (i)), c3 AS (SELECT i FROM t SEMI JOIN c4 USING (i)), c2 AS (SELECT i FROM t SEMI JOIN c3 USING (i)), c1 AS (SELECT i FROM t SEMI JOIN c2 USING (i)) SELECT i FROM c1;
+----
+Binder Error: Max expression depth limit of 8 exceeded
+
+# JOIN USING
+statement error
+WITH c6 AS (SELECT * FROM t), c5 AS (SELECT i FROM t JOIN c6 USING (i)), c4 AS (SELECT i FROM t JOIN c5 USING (i)), c3 AS (SELECT i FROM t JOIN c4 USING (i)), c2 AS (SELECT i FROM t JOIN c3 USING (i)), c1 AS (SELECT i FROM t JOIN c2 USING (i)) SELECT i FROM c1;
+----
+Binder Error: Max expression depth limit of 8 exceeded
+
+statement ok
+SET max_expression_depth = 9;
+
+# JOIN, on the right side
+query I
+WITH c6 AS (SELECT * FROM t), c5 AS (SELECT a.i FROM t a JOIN c6 b ON a.i = b.i), c4 AS (SELECT a.i FROM t a JOIN c5 b ON a.i = b.i), c3 AS (SELECT a.i FROM t a JOIN c4 b ON a.i = b.i), c2 AS (SELECT a.i FROM t a JOIN c3 b ON a.i = b.i), c1 AS (SELECT a.i FROM t a JOIN c2 b ON a.i = b.i) SELECT i FROM c1;
+----
+42
+
+# JOIN, on the left side
+query I
+WITH c6 AS (SELECT * FROM t), c5 AS (SELECT a.i FROM c6 a JOIN t b ON a.i = b.i), c4 AS (SELECT a.i FROM c5 a JOIN t b ON a.i = b.i), c3 AS (SELECT a.i FROM c4 a JOIN t b ON a.i = b.i), c2 AS (SELECT a.i FROM c3 a JOIN t b ON a.i = b.i), c1 AS (SELECT a.i FROM c2 a JOIN t b ON a.i = b.i) SELECT i FROM c1;
+----
+42
+
+# LEFT JOIN
+query I
+WITH c6 AS (SELECT * FROM t), c5 AS (SELECT a.i FROM t a LEFT JOIN c6 b ON a.i = b.i), c4 AS (SELECT a.i FROM t a LEFT JOIN c5 b ON a.i = b.i), c3 AS (SELECT a.i FROM t a LEFT JOIN c4 b ON a.i = b.i), c2 AS (SELECT a.i FROM t a LEFT JOIN c3 b ON a.i = b.i), c1 AS (SELECT a.i FROM t a LEFT JOIN c2 b ON a.i = b.i) SELECT i FROM c1;
+----
+42
+
+# comma join
+query I
+WITH c6 AS (SELECT * FROM t), c5 AS (SELECT b.i FROM t a, c6 b), c4 AS (SELECT b.i FROM t a, c5 b), c3 AS (SELECT b.i FROM t a, c4 b), c2 AS (SELECT b.i FROM t a, c3 b), c1 AS (SELECT b.i FROM t a, c2 b) SELECT i FROM c1;
+----
+42
+
+# SEMI JOIN USING
+query I
+WITH c6 AS (SELECT * FROM t), c5 AS (SELECT i FROM t SEMI JOIN c6 USING (i)), c4 AS (SELECT i FROM t SEMI JOIN c5 USING (i)), c3 AS (SELECT i FROM t SEMI JOIN c4 USING (i)), c2 AS (SELECT i FROM t SEMI JOIN c3 USING (i)), c1 AS (SELECT i FROM t SEMI JOIN c2 USING (i)) SELECT i FROM c1;
+----
+42
+
+# JOIN USING
+query I
+WITH c6 AS (SELECT * FROM t), c5 AS (SELECT i FROM t JOIN c6 USING (i)), c4 AS (SELECT i FROM t JOIN c5 USING (i)), c3 AS (SELECT i FROM t JOIN c4 USING (i)), c2 AS (SELECT i FROM t JOIN c3 USING (i)), c1 AS (SELECT i FROM t JOIN c2 USING (i)) SELECT i FROM c1;
+----
+42
+
+# a lateral join that correlates without nesting an expression
+statement ok
+SET max_expression_depth = 12;
+
+statement error
+WITH c6 AS (SELECT * FROM t), c5 AS (SELECT l.i FROM t, LATERAL (SELECT n.i FROM c6 n WHERE n.i = t.i) l), c4 AS (SELECT l.i FROM t, LATERAL (SELECT n.i FROM c5 n WHERE n.i = t.i) l), c3 AS (SELECT l.i FROM t, LATERAL (SELECT n.i FROM c4 n WHERE n.i = t.i) l), c2 AS (SELECT l.i FROM t, LATERAL (SELECT n.i FROM c3 n WHERE n.i = t.i) l), c1 AS (SELECT l.i FROM t, LATERAL (SELECT n.i FROM c2 n WHERE n.i = t.i) l) SELECT i FROM c1;
+----
+Binder Error: Max expression depth limit of 12 exceeded
+
+statement ok
+SET max_expression_depth = 13;
+
+query I
+WITH c6 AS (SELECT * FROM t), c5 AS (SELECT l.i FROM t, LATERAL (SELECT n.i FROM c6 n WHERE n.i = t.i) l), c4 AS (SELECT l.i FROM t, LATERAL (SELECT n.i FROM c5 n WHERE n.i = t.i) l), c3 AS (SELECT l.i FROM t, LATERAL (SELECT n.i FROM c4 n WHERE n.i = t.i) l), c2 AS (SELECT l.i FROM t, LATERAL (SELECT n.i FROM c3 n WHERE n.i = t.i) l), c1 AS (SELECT l.i FROM t, LATERAL (SELECT n.i FROM c2 n WHERE n.i = t.i) l) SELECT i FROM c1;
+----
+42
+
+# a common table expression on the right side of a join continues the depth of the expression around the join, as
+# on the left side
+statement ok
+SET max_expression_depth = 84;
+
+statement error
+WITH w AS (SELECT nest(nest(i)) AS i FROM t) SELECT nest((SELECT max(b.i) FROM t a JOIN w b ON a.i = b.i));
+----
+Binder Error: Max expression depth limit of 84 exceeded
+
+statement error
+WITH w AS (SELECT nest(nest(i)) AS i FROM t) SELECT nest((SELECT max(b.i) FROM w b JOIN t a ON a.i = b.i));
+----
+Binder Error: Max expression depth limit of 84 exceeded
+
+statement ok
+SET max_expression_depth = 85;
+
+query I
+WITH w AS (SELECT nest(nest(i)) AS i FROM t) SELECT nest((SELECT max(b.i) FROM t a JOIN w b ON a.i = b.i));
+----
+42
+
+query I
+WITH w AS (SELECT nest(nest(i)) AS i FROM t) SELECT nest((SELECT max(b.i) FROM w b JOIN t a ON a.i = b.i));
+----
+42
+
+statement ok
+RESET max_expression_depth;
+
 # views, table macros and common table expressions mixed
 statement ok
 CREATE MACRO mixed3() AS TABLE SELECT 0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+(0+((SELECT max(i) FROM t))))))))))))))))))))) AS i;
