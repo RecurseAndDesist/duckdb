@@ -170,16 +170,22 @@ SELECT count(*) FROM filtered_secure_view WHERE i > 100000
 
 # the cardinality estimate reported for a view that hides rows is frozen before anything is pushed into it: it must
 # not report what the statistics of the view contents say about the caller's predicate. Both of these return zero
-# rows, so an estimate that differed between them would be an oracle for the maximum of the hidden rows.
+# rows, so an estimate that differed between them would be an oracle for the maximum of the hidden rows. The estimate
+# is the default fraction of the 1,000 rows of the table for the filter of the view, as without a predicate.
 query II
 EXPLAIN SELECT * FROM filtered_secure_view WHERE i > 100000
 ----
-physical_plan	<REGEX>:[\s\S]*~1,000 rows[\s\S]*
+physical_plan	<REGEX>:[\s\S]*~200 rows[\s\S]*
 
 query II
 EXPLAIN SELECT * FROM filtered_secure_view WHERE i > 1000000000
 ----
-physical_plan	<REGEX>:[\s\S]*~1,000 rows[\s\S]*
+physical_plan	<REGEX>:[\s\S]*~200 rows[\s\S]*
+
+query II
+EXPLAIN SELECT * FROM filtered_secure_view
+----
+physical_plan	<REGEX>:[\s\S]*~200 rows[\s\S]*
 
 # a view that hides no rows does report the estimate - the caller can derive it above the boundary anyway
 query II
