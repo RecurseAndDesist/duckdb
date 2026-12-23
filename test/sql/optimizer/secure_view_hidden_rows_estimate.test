@@ -111,6 +111,24 @@ query II nosort read_twice_cte
 EXPLAIN WITH w AS MATERIALIZED (SELECT * FROM v) SELECT count(*) FROM w x JOIN w y ON x.s = y.s
 ----
 
+# a CTE that is inlined into each of its references: every reference reads a copy of the view
+query II nosort inlined_cte_join
+EXPLAIN WITH w AS NOT MATERIALIZED (SELECT * FROM v)
+SELECT count(*) FROM a JOIN b ON a.s = b.s JOIN w x ON b.s = x.s JOIN w y ON x.k = y.k
+----
+
+query II nosort inlined_cte_limit
+EXPLAIN WITH w AS (SELECT * FROM v) SELECT count(*) FROM a JOIN w x ON a.s = x.s JOIN w y ON a.k = y.k LIMIT 3
+----
+
+query II nosort inlined_cte_union
+EXPLAIN WITH w AS (SELECT * FROM v) SELECT * FROM (SELECT * FROM w UNION ALL SELECT * FROM w) LIMIT 5
+----
+
+query II nosort inlined_cte_filters
+EXPLAIN WITH w AS NOT MATERIALIZED (SELECT * FROM v) SELECT count(*) FROM w x JOIN w y ON x.k = y.k WHERE x.k > 5
+----
+
 # the results do not change
 query II
 SELECT count(*), sum(k) FROM v
@@ -157,6 +175,31 @@ EXPLAIN SELECT count(*) FROM v_join
 ----
 physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*~40,000 rows[\s\S]*
 
+# every copy of the view reports the estimate of the view. The two copies are printed side by side, or apart when
+# other operators sit between them
+query II
+EXPLAIN WITH w AS NOT MATERIALIZED (SELECT * FROM v)
+SELECT count(*) FROM a JOIN b ON a.s = b.s JOIN w x ON b.s = x.s JOIN w y ON x.k = y.k
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*(SECURE_VIEW[^╰]*~40,000 rows[^╰~]*~40,000 rows|~40,000 rows[\s\S]*SECURE_VIEW[^╰]*~40,000 rows)[\s\S]*
+
+query II
+EXPLAIN WITH w AS (SELECT * FROM v) SELECT * FROM (SELECT * FROM w UNION ALL SELECT * FROM w) LIMIT 5
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*(SECURE_VIEW[^╰]*~40,000 rows[^╰~]*~40,000 rows|~40,000 rows[\s\S]*SECURE_VIEW[^╰]*~40,000 rows)[\s\S]*
+
+# ... also when nothing estimates the copies again
+statement ok
+SET disabled_optimizers = 'join_order';
+
+query II
+EXPLAIN WITH w AS (SELECT * FROM v) SELECT * FROM (SELECT * FROM w UNION ALL SELECT * FROM w) LIMIT 5
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*(SECURE_VIEW[^╰]*~40,000 rows[^╰~]*~40,000 rows|~40,000 rows[\s\S]*SECURE_VIEW[^╰]*~40,000 rows)[\s\S]*
+
+statement ok
+SET disabled_optimizers = '';
+
 # a regular view is estimated from the statistics of the table: a quarter of the keys are 150000 or above. The secure
 # view with the same definition reports the default fraction
 query II
@@ -183,6 +226,12 @@ query II
 EXPLAIN SELECT count(*) FROM b JOIN v_all x ON b.k = x.k WHERE x.k >= 150000
 ----
 physical_plan	<REGEX>:[\s\S]*EMPTY_RESULT[\s\S]*
+
+# a copy of such a view propagates its statistics like the view itself
+query II
+EXPLAIN WITH w AS NOT MATERIALIZED (SELECT * FROM v_all) SELECT count(*) FROM w x JOIN w y ON x.k = y.k WHERE x.k >= 150000
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*(SECURE_VIEW[^╰]*~50,000 rows[^╰~]*~50,000 rows|~50,000 rows[\s\S]*SECURE_VIEW[^╰]*~50,000 rows)[\s\S]*
 
 # a view that hides rows by its definition alone reports what the definition says
 statement ok

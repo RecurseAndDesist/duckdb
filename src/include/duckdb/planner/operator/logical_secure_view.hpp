@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/planner/logical_operator.hpp"
@@ -37,6 +38,9 @@ public:
 	vector<string> pushed_filters;
 	//! Whether the statistics of the columns the view emits may escape the boundary. Set by AnalyzeStatistics
 	bool propagate_statistics = false;
+	//! The cardinality estimate of a view that hides rows, derived from the definition of the view. It is the only
+	//! estimate such a view reports, and it is part of every copy of the view. Set by AnalyzeStatistics
+	optional_idx definition_cardinality;
 	//! Qualified source identity and the original positional schema used by SQL export
 	bool has_source = false;
 	QualifiedName source_name;
@@ -55,10 +59,12 @@ public:
 	//! fix the cardinality estimate of the views that hide rows.
 	//! This must run before anything is pushed into the views and before their contents are optimized - the filters
 	//! that the optimizer pushes into a view are the caller's own, and must not be mistaken for the view restricting
-	//! the rows it emits, and the estimate of a view that hides rows must not depend on the statistics of its contents
+	//! the rows it emits, and the estimate of a view that hides rows must not depend on the statistics of its contents.
+	//! A view that already carries the result (a copy, or a plan that is optimized again) keeps it
 	static void AnalyzeStatistics(ClientContext &context, LogicalOperator &plan);
 
 	vector<ColumnBinding> GetColumnBindings() override;
+	idx_t EstimateCardinality(ClientContext &context) override;
 	InsertionOrderPreservingMap<string> ParamsToString() const override;
 
 	void Serialize(Serializer &serializer) const override;

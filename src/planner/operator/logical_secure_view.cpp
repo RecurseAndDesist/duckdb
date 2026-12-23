@@ -71,11 +71,34 @@ LogicalSecureView::LogicalSecureView(string view_name_p, QualifiedName source_na
 	children.push_back(std::move(child));
 }
 
-//! Estimate the filters in the unoptimized contents of a view from the definition alone: a filter keeps the default
-//! fraction of its input, whatever the statistics of the input say about its predicates
+//! Whether the operator is a secure view that hides rows. Such a view reports the estimate of its own definition, so
+//! nothing below it takes part in the estimate of an operator above it
+static bool ReportsDefinitionCardinality(const LogicalOperator &op) {
+	return op.type == LogicalOperatorType::LOGICAL_SECURE_VIEW && !op.Cast<LogicalSecureView>().propagate_statistics;
+}
+
+struct RememberedEstimate {
+	reference<LogicalOperator> op;
+	bool has_estimated_cardinality;
+	idx_t estimated_cardinality;
+};
+
+//! Forget the estimates the operators remember, so that estimating them again only looks at the operators themselves
+static void ForgetEstimates(LogicalOperator &op, vector<RememberedEstimate> &remembered) {
+	remembered.push_back({op, op.has_estimated_cardinality, op.estimated_cardinality});
+	op.has_estimated_cardinality = false;
+	if (ReportsDefinitionCardinality(op)) {
+		return;
+	}
+	for (auto &child : op.children) {
+		ForgetEstimates(*child, remembered);
+	}
+}
+
+//! Estimate the filters in the contents of a view from the definition alone: a filter keeps the default fraction of
+//! its input, whatever the statistics of the input say about its predicates
 static void EstimateFilters(ClientContext &context, LogicalOperator &op) {
-	if (op.has_estimated_cardinality) {
-		// a view inside these contents that hides rows itself already reports its own estimate
+	if (ReportsDefinitionCardinality(op)) {
 		return;
 	}
 	for (auto &child : op.children) {
@@ -89,32 +112,23 @@ static void EstimateFilters(ClientContext &context, LogicalOperator &op) {
 	op.SetEstimatedCardinality(input == 0 ? 0 : MaxValue<idx_t>(static_cast<idx_t>(output), 1));
 }
 
-static void CollectUnestimatedOperators(LogicalOperator &op, vector<reference<LogicalOperator>> &result) {
-	if (!op.has_estimated_cardinality) {
-		result.push_back(op);
-	}
-	for (auto &child : op.children) {
-		CollectUnestimatedOperators(*child, result);
-	}
-}
-
 //! The estimate that a view that hides rows reports is derived from its definition and the row counts of what it
-//! scans, before any rule has looked at the statistics of its contents. Those statistics also describe the rows the
-//! view does not emit, so an estimate derived from them would differ between contents that only differ in hidden rows.
-//! The filters of the definition are estimated at the default selectivity instead
-static void FixEstimatedCardinality(ClientContext &context, LogicalSecureView &view) {
-	if (view.has_estimated_cardinality) {
-		return;
+//! scans. The statistics of its contents also describe the rows the view does not emit, so an estimate derived from
+//! them would differ between contents that only differ in hidden rows. The filters of the definition are estimated
+//! at the default selectivity instead, and no estimate that an operator of the contents remembers is used: a rule
+//! may have derived it from statistics
+static idx_t EstimateDefinitionCardinality(ClientContext &context, LogicalOperator &contents) {
+	vector<RememberedEstimate> remembered;
+	ForgetEstimates(contents, remembered);
+	EstimateFilters(context, contents);
+	auto result = contents.EstimateCardinality(context);
+	// estimating the contents remembers the estimate in every operator - the contents of the view are optimized as
+	// if this estimate had never been made
+	for (auto &entry : remembered) {
+		entry.op.get().has_estimated_cardinality = entry.has_estimated_cardinality;
+		entry.op.get().estimated_cardinality = entry.estimated_cardinality;
 	}
-	// estimating the contents remembers the estimate in every operator - only the boundary keeps it, the contents
-	// of the view are optimized as if they had never been estimated
-	vector<reference<LogicalOperator>> unestimated;
-	CollectUnestimatedOperators(*view.children[0], unestimated);
-	EstimateFilters(context, *view.children[0]);
-	view.SetEstimatedCardinality(view.children[0]->EstimateCardinality(context));
-	for (auto &op : unestimated) {
-		op.get().has_estimated_cardinality = false;
-	}
+	return result;
 }
 
 void LogicalSecureView::AnalyzeStatistics(ClientContext &context, LogicalOperator &plan) {
@@ -125,13 +139,31 @@ void LogicalSecureView::AnalyzeStatistics(ClientContext &context, LogicalOperato
 	if (plan.type != LogicalOperatorType::LOGICAL_SECURE_VIEW) {
 		return;
 	}
+	auto &view = plan.Cast<LogicalSecureView>();
+	if (view.propagate_statistics || view.definition_cardinality.IsValid()) {
+		// analyzed before - the contents may have been optimized since, and no longer show which rows the view hides
+		return;
+	}
 	// the statistics of a view may only be exposed if the view emits every row it reads - otherwise they would
 	// describe values from rows that the view does not return
-	auto &view = plan.Cast<LogicalSecureView>();
 	view.propagate_statistics = EmitsAllRows(*view.children[0]);
 	if (!view.propagate_statistics) {
-		FixEstimatedCardinality(context, view);
+		view.definition_cardinality = EstimateDefinitionCardinality(context, *view.children[0]);
+		view.SetEstimatedCardinality(view.definition_cardinality.GetIndex());
 	}
+}
+
+idx_t LogicalSecureView::EstimateCardinality(ClientContext &context) {
+	if (propagate_statistics) {
+		return LogicalOperator::EstimateCardinality(context);
+	}
+	// a view that hides rows never reports what the optimizer derived for its contents. A view that was not analyzed
+	// (the plan is not optimized, or it was serialized without the estimate) derives the estimate here
+	if (!definition_cardinality.IsValid()) {
+		definition_cardinality = EstimateDefinitionCardinality(context, *children[0]);
+	}
+	SetEstimatedCardinality(definition_cardinality.GetIndex());
+	return estimated_cardinality;
 }
 
 vector<ColumnBinding> LogicalSecureView::GetColumnBindings() {

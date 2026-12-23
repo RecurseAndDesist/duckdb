@@ -376,7 +376,25 @@
         "id": 210,
         "name": "source_filters",
         "type": "vector<Expression*>"
+      },
+      {
+        "id": 211,
+        "name": "propagate_statistics",
+        "type": "bool",
+        "version": "v2.1.0"
+      },
+      {
+        "id": 212,
+        "name": "definition_cardinality",
+        "type": "optional_idx",
+        "default": "optional_idx()",
+        "version": "v2.1.0"
       }
+    ],
+    "finalize_deserialization": [
+      "if (result->definition_cardinality.IsValid()) {",
+      "\tresult->SetEstimatedCardinality(result->definition_cardinality.GetIndex());",
+      "}"
     ]
   },
   {
