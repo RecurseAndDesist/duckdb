@@ -1,0 +1,106 @@
+# name: test/sql/copy/parquet/read_ahead/readahead_local_open_window.test
+# description: A scan opens files ahead by its own threads while opens are fast, and by the async pool once they wait
+# group: [read_ahead]
+
+require parquet
+
+require skip_reload
+
+# two scan threads against an async pool that could open 256 files ahead
+statement ok
+SET threads=2
+
+statement ok
+SET async_threads=128
+
+# the file descriptor limit of the test process does not narrow the window
+statement ok
+SET debug_file_descriptor_limit=1048576
+
+statement ok
+COPY (SELECT i % 400 AS p, i AS v FROM range(40000) t(i)) TO '{TEST_DIR}/readahead_local_window' (FORMAT parquet, PARTITION_BY (p))
+
+statement ok
+CREATE MACRO max_open_handles(pattern) AS TABLE
+WITH events AS (
+	SELECT timestamp, CASE op WHEN 'OPEN' THEN 1 ELSE -1 END AS delta
+	FROM duckdb_logs_parsed('FileSystem')
+	WHERE op IN ('OPEN', 'CLOSE') AND path LIKE pattern
+)
+SELECT max(open_handles) AS handles
+FROM (SELECT sum(delta) OVER (ORDER BY timestamp, delta ROWS UNBOUNDED PRECEDING) AS open_handles FROM events)
+
+statement ok
+CALL enable_logging('FileSystem')
+
+query II
+SELECT count(*), sum(v) FROM read_parquet('{TEST_DIR}/readahead_local_window/**/*.parquet')
+----
+40000	799980000
+
+statement ok
+CALL disable_logging()
+
+# fast opens: 128 files ahead of the scan plus the files its two threads read, not the 256 the async pool allows
+query I
+SELECT handles <= 160 FROM max_open_handles('%readahead_local_window%')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs()
+
+# opens that wait on the file system are scheduled as far ahead as the async pool allows
+statement ok
+SET GLOBAL debug_local_file_system_delay_ms=5
+
+statement ok
+CALL enable_logging('FileSystem')
+
+query II
+SELECT count(*), sum(v) FROM read_parquet('{TEST_DIR}/readahead_local_window/**/*.parquet')
+----
+40000	799980000
+
+statement ok
+CALL disable_logging()
+
+statement ok
+SET GLOBAL debug_local_file_system_delay_ms=0
+
+query I
+SELECT handles > 200 FROM max_open_handles('%readahead_local_window%')
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs()
+
+# the result does not depend on the window: more threads, a filter on the partition, a limit, two scans at once
+statement ok
+SET threads=16
+
+query II
+SELECT count(*), sum(v) FROM read_parquet('{TEST_DIR}/readahead_local_window/**/*.parquet')
+----
+40000	799980000
+
+query II
+SELECT p, count(*) FROM read_parquet('{TEST_DIR}/readahead_local_window/**/*.parquet') WHERE p IN (0, 199, 399) GROUP BY ALL ORDER BY ALL
+----
+0	100
+199	100
+399	100
+
+statement ok
+SET threads=2
+
+query I
+SELECT count(*) FROM (SELECT v FROM read_parquet('{TEST_DIR}/readahead_local_window/**/*.parquet') LIMIT 5)
+----
+5
+
+query I
+SELECT count(*) FROM (SELECT v FROM read_parquet('{TEST_DIR}/readahead_local_window/p=7/*.parquet') UNION ALL SELECT v FROM read_parquet('{TEST_DIR}/readahead_local_window/**/*.parquet'))
+----
+40100

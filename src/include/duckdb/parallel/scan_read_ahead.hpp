@@ -232,8 +232,13 @@ public:
 	//! cancel_fn runs instead when the open is retired without running, and must settle whatever a scan waits on
 	void ScheduleFileOpen(std::function<void()> open_fn, std::function<void()> cancel_fn);
 	//! Whether another file may be opened when files_ahead files are already opening or open ahead of the scan
-	//! and the files held open by all scans are within the open file budget
-	bool CanScheduleOpen(idx_t files_ahead) const;
+	//! and the files held open by all scans are within the open file budget. A local file is opened as far ahead as
+	//! the threads of the scan consume, unless OpensAreSlow(). Any other file is opened as far ahead as the async
+	//! pool allows
+	bool CanScheduleOpen(idx_t files_ahead, bool local_file = false) const;
+	//! Whether the opens of this scan wait on the file system, as they do on a network mount: the fastest of its
+	//! first opens took at least SLOW_OPEN_MICROS
+	bool OpensAreSlow() const;
 	//! Reserve the memory a file holds while it is open: returns nullptr if the memory is not granted. The front file
 	//! of the scan is forced, so that the scan makes progress
 	shared_ptr<ReadAheadOpenFile> TryReserveOpen(idx_t memory, bool force);
@@ -247,6 +252,11 @@ public:
 
 private:
 	static idx_t JobWindow(ScanReadAheadPolicy policy, idx_t read_ahead_depth, idx_t scan_concurrency);
+	//! configured_depth is the read-ahead depth of a scan without a memory governor, 0 with one
+	static idx_t FastOpenWindow(idx_t open_window, idx_t scan_concurrency, idx_t configured_depth);
+	//! Record how long an open scheduled with ScheduleFileOpen took
+	void FinishFileOpen(idx_t micros);
+	friend class FileOpenTask;
 	//! Settles the reservation taken by TryReserveSlot
 	struct ProducerReservation {
 		explicit ProducerReservation(ScanReadAhead &read_ahead, idx_t count, idx_t reserved_bytes_per_job)
@@ -334,6 +344,13 @@ private:
 	static constexpr idx_t PRODUCE_BATCH = 8;
 	//! Managed affinity jobs charge metadata plus I/O; cached work without a governor uses only the fixed window.
 	static constexpr idx_t MINIMUM_AFFINITY_JOB_CHARGE = 4096;
+	//! Files opened ahead per thread of the scan while opens are fast, and the least a scan opens ahead
+	static constexpr idx_t FAST_OPENS_PER_SCAN_THREAD = 16;
+	static constexpr idx_t MINIMUM_FAST_OPEN_WINDOW = 128;
+	//! An open that takes this long waits on the file system rather than working
+	static constexpr idx_t SLOW_OPEN_MICROS = 5000;
+	//! The first opens of a scan that are timed
+	static constexpr idx_t OPEN_LATENCY_SAMPLES = 16;
 
 private:
 	ClientContext &context;
@@ -342,8 +359,15 @@ private:
 	const idx_t job_window;
 	//! Async memory governor
 	unique_ptr<ManagedAsyncMemoryGovernor> memory_governor;
-	//! Maximum files opening or open ahead of decoding
+	//! Maximum files opening or open ahead of decoding. An open that waits on a remote file system occupies an
+	//! async thread without using a core, so the window keeps every async thread busy with one
 	const idx_t open_window;
+	//! The same for local files whose opens are fast. Such an open is work for a core, and scheduling more of them
+	//! at once than the threads of the scan consume only makes the async threads contend. Never above open_window
+	const idx_t fast_open_window;
+	//! The fastest of the first OPEN_LATENCY_SAMPLES opens in microseconds, and how many of them finished
+	atomic<idx_t> fastest_open {NumericLimits<idx_t>::Maximum()};
+	atomic<idx_t> timed_opens {0};
 	//! Maximum files held open by all scans, a share of the file descriptor limit
 	const idx_t open_file_budget;
 	//! The memory reservation of the files this scan holds open

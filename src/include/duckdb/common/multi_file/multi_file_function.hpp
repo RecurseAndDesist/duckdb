@@ -9,6 +9,7 @@
 #pragma once
 
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
+#include "duckdb/common/path.hpp"
 #include "duckdb/function/partition_stats.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
@@ -501,6 +502,11 @@ public:
 		gstate.async_open_settled.notify_all();
 	}
 
+	//! Whether the path names a file of the local file system: it has no scheme, or a local one
+	static bool IsLocalFile(const OpenFileInfo &file) {
+		return file.path.find("://") == string::npos || Path::FromString(file.path).IsLocal();
+	}
+
 	//! Schedule async opens for upcoming unopened files on the async pool, ahead of decoding. Lock held on entry.
 	//! Always schedules the front unopened file (forward progress), then fills up to the open-ahead window.
 	static void ScheduleFileOpens(ClientContext &context, const MultiFileBindData &bind_data,
@@ -520,6 +526,10 @@ public:
 			case MultiFileFileState::UNOPENED:
 				if (TrySkipFileFromFilters(context, bind_data, gstate, reader_data, current_file_index)) {
 					break; // skipped file - keep scanning for a real file to guarantee progress
+				}
+				if (progress_guaranteed &&
+				    !read_ahead.CanScheduleOpen(files_ahead, IsLocalFile(reader_data.file_to_be_opened))) {
+					return; // a local file with fast opens has a narrower window than the one the loop checks
 				}
 				{
 					// files opened ahead hold memory until they are closed, so only open what is granted
@@ -628,6 +638,7 @@ public:
 			return HasFilesToRead(gstate, parallel_lock) && !gstate.error_opening_file &&
 			       gstate.readers[gstate.file_index]->file_state == MultiFileFileState::OPENING;
 		};
+		const bool slow_opens = read_ahead.OpensAreSlow();
 		while (still_opening()) {
 			parallel_lock.unlock();
 			// the open may be queued behind other async work or the async pool may be gone, so run tasks inline
@@ -643,6 +654,11 @@ public:
 			// the throttled FastInterruptCheck() would only read the clock every ~2.5s of waiting here
 			context.InterruptCheck();
 			parallel_lock.lock();
+			if (!slow_opens && read_ahead.OpensAreSlow()) {
+				// the first opens to finish were slow, which widens the open-ahead window of local files: the
+				// caller fills it before it waits on
+				return;
+			}
 		}
 	}
 

@@ -150,15 +150,24 @@ private:
 	shared_ptr<ReadAheadJobCompletion> completion;
 };
 
+static idx_t SteadyMicros() {
+	const auto now = std::chrono::steady_clock::now().time_since_epoch();
+	return NumericCast<idx_t>(std::chrono::duration_cast<std::chrono::microseconds>(now).count());
+}
+
 //! Async task that opens one file ahead of decoding
 class FileOpenTask : public BaseExecutorTask {
 public:
-	FileOpenTask(TaskExecutor &executor, std::function<void()> open_fn_p, std::function<void()> cancel_fn_p)
-	    : BaseExecutorTask(executor), open_fn(std::move(open_fn_p)), cancel_fn(std::move(cancel_fn_p)) {
+	FileOpenTask(ScanReadAhead &read_ahead_p, TaskExecutor &executor, std::function<void()> open_fn_p,
+	             std::function<void()> cancel_fn_p)
+	    : BaseExecutorTask(executor), read_ahead(read_ahead_p), open_fn(std::move(open_fn_p)),
+	      cancel_fn(std::move(cancel_fn_p)) {
 	}
 
 	void ExecuteTask() override {
+		const auto start = SteadyMicros();
 		open_fn();
+		read_ahead.FinishFileOpen(SteadyMicros() - start);
 	}
 
 	//! The open never runs, so settle the state the scan waits on - it only ever leaves OPENING in one of these two
@@ -171,6 +180,7 @@ public:
 	}
 
 private:
+	ScanReadAhead &read_ahead;
 	std::function<void()> open_fn;
 	std::function<void()> cancel_fn;
 };
@@ -259,6 +269,11 @@ idx_t ScanReadAhead::JobWindow(ScanReadAheadPolicy policy, idx_t read_ahead_dept
 	return depth + MinValue<idx_t>(scan_concurrency, AFFINITY_WINDOW - depth);
 }
 
+idx_t ScanReadAhead::FastOpenWindow(idx_t open_window, idx_t scan_concurrency, idx_t configured_depth) {
+	const auto window = MaxValue<idx_t>(scan_concurrency * FAST_OPENS_PER_SCAN_THREAD, MINIMUM_FAST_OPEN_WINDOW);
+	return MinValue<idx_t>(open_window, MaxValue<idx_t>(window, configured_depth));
+}
+
 ScanReadAhead::ScanReadAhead(ClientContext &context, ScanReadAheadPolicy policy, idx_t read_ahead_depth,
                              unique_ptr<ManagedAsyncMemoryGovernor> memory_governor_p, bool prefetch_enabled_p,
                              idx_t shard_count, idx_t scan_concurrency)
@@ -266,6 +281,7 @@ ScanReadAhead::ScanReadAhead(ClientContext &context, ScanReadAheadPolicy policy,
       job_window(JobWindow(policy, read_ahead_depth, scan_concurrency)), memory_governor(std::move(memory_governor_p)),
       open_window(MaxValue<idx_t>(TaskScheduler::GetScheduler(context).NumberOfAsyncThreads() * 2,
                                   memory_governor ? 0 : read_ahead_depth)),
+      fast_open_window(FastOpenWindow(open_window, scan_concurrency, memory_governor ? 0 : read_ahead_depth)),
       open_file_budget(GetOpenFileBudget(context)), open_file_memory(make_shared_ptr<ReadAheadOpenFileMemory>(context)),
       affinity(policy == ScanReadAheadPolicy::AFFINITY ? make_uniq<ScanAffinityQueue>(shard_count) : nullptr) {
 	D_ASSERT(read_ahead_depth > 0);
@@ -755,11 +771,31 @@ void ScanReadAhead::WakeAfterError() {
 
 void ScanReadAhead::ScheduleFileOpen(std::function<void()> open_fn, std::function<void()> cancel_fn) {
 	D_ASSERT(prefetch_enabled);
-	executor->ScheduleTask(make_uniq<FileOpenTask>(*executor, std::move(open_fn), std::move(cancel_fn)));
+	executor->ScheduleTask(make_uniq<FileOpenTask>(*this, *executor, std::move(open_fn), std::move(cancel_fn)));
 }
 
-bool ScanReadAhead::CanScheduleOpen(idx_t files_ahead) const {
-	return prefetch_enabled && files_ahead < open_window && ReadAheadOpenFile::Count() < open_file_budget;
+void ScanReadAhead::FinishFileOpen(idx_t micros) {
+	// only the first opens are timed: later ones also wait on the scan and on the opens next to them
+	if (timed_opens.load() >= OPEN_LATENCY_SAMPLES) {
+		return;
+	}
+	++timed_opens;
+	auto fastest = fastest_open.load();
+	while (micros < fastest && !fastest_open.compare_exchange_weak(fastest, micros)) {
+	}
+}
+
+bool ScanReadAhead::OpensAreSlow() const {
+	// the fastest rather than the average: contention and a cold cache add to an open, they never shorten it
+	const auto fastest = fastest_open.load();
+	return fastest != NumericLimits<idx_t>::Maximum() && fastest >= SLOW_OPEN_MICROS;
+}
+
+bool ScanReadAhead::CanScheduleOpen(idx_t files_ahead, bool local_file) const {
+	if (!prefetch_enabled || files_ahead >= open_window || ReadAheadOpenFile::Count() >= open_file_budget) {
+		return false;
+	}
+	return !local_file || files_ahead < fast_open_window || OpensAreSlow();
 }
 
 shared_ptr<ReadAheadOpenFile> ScanReadAhead::TryReserveOpen(idx_t memory, bool force) {
