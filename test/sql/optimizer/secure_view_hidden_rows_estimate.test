@@ -111,10 +111,27 @@ query II nosort read_twice_cte
 EXPLAIN WITH w AS MATERIALIZED (SELECT * FROM v) SELECT count(*) FROM w x JOIN w y ON x.s = y.s
 ----
 
-# the estimate is derived from the definition of the view and the row count of the table: with or without a filter of
-# the caller, and whatever the statistics of the hidden rows say about the predicates of the view. A filter of the
-# definition keeps the default fraction of its input, one fifth: 40,000 of the 200,000 rows of the table, and 8,000
-# for the view that filters the rows of another view
+# the results do not change
+query II
+SELECT count(*), sum(k) FROM v
+----
+200	19900000
+
+query I
+SELECT count(*) FROM a JOIN b ON a.s = b.s JOIN v ON b.s = v.s
+----
+40000
+
+statement ok
+CREATE OR REPLACE TABLE t AS SELECT i AS k, ('s' || (i % 5000)) AS s, CASE WHEN i % 1000 = 0 THEN 7 ELSE 8 END AS tenant_id
+FROM range(200000) t(i);
+
+endloop
+
+# the plans above are the same for both tables. The estimate itself is derived from the definition of the view and the
+# row count of the table: with or without a filter of the caller, and whatever the statistics of the hidden rows say
+# about the predicates of the view. A filter of the definition keeps the default fraction of its input, one fifth:
+# 40,000 of the 200,000 rows of the table, and 8,000 for the view that filters the rows of another view
 query II
 EXPLAIN SELECT count(*) FROM v
 ----
@@ -139,23 +156,6 @@ query II
 EXPLAIN SELECT count(*) FROM v_join
 ----
 physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*~40,000 rows[\s\S]*
-
-# the results do not change
-query II
-SELECT count(*), sum(k) FROM v
-----
-200	19900000
-
-query I
-SELECT count(*) FROM a JOIN b ON a.s = b.s JOIN v ON b.s = v.s
-----
-40000
-
-statement ok
-CREATE OR REPLACE TABLE t AS SELECT i AS k, ('s' || (i % 5000)) AS s, CASE WHEN i % 1000 = 0 THEN 7 ELSE 8 END AS tenant_id
-FROM range(200000) t(i);
-
-endloop
 
 # a regular view is estimated from the statistics of the table: a quarter of the keys are 150000 or above. The secure
 # view with the same definition reports the default fraction
@@ -251,3 +251,31 @@ SELECT count(*), sum(k) FROM v
 
 statement ok
 ROLLBACK
+
+# taking the estimate of a view leaves no estimate behind in the operators of the view. Nothing else estimates them
+# when the join order optimizer is disabled, so the join inside this view is planned from the row counts of its
+# inputs: the 200,000 rows of the two scans of t are probed against the 100,000 rows of r, and the view emits its rows
+# in the order of t. With the estimate of the filters left behind (40,000 rows each) the sides would be swapped and
+# the rows would come in the order of r, largest key first
+statement ok
+CREATE TABLE r AS SELECT 199999 - i AS k FROM range(100000) t(i);
+
+statement ok
+CREATE SECURE VIEW v_two_scans AS
+SELECT x.k FROM (SELECT k FROM t WHERE tenant_id >= 7 UNION ALL SELECT k FROM t WHERE tenant_id < 7) x JOIN r ON x.k = r.k;
+
+statement ok
+SET threads = 1;
+
+statement ok
+SET disabled_optimizers = 'join_order';
+
+query I
+SELECT k FROM v_two_scans LIMIT 1
+----
+100000
+
+query II
+EXPLAIN SELECT count(*) FROM v_two_scans
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*~100,000 rows[\s\S]*
