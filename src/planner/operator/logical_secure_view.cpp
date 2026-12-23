@@ -70,32 +70,51 @@ LogicalSecureView::LogicalSecureView(string view_name_p, QualifiedName source_na
 	children.push_back(std::move(child));
 }
 
-void LogicalSecureView::AnalyzeStatistics(LogicalOperator &plan) {
-	if (plan.type == LogicalOperatorType::LOGICAL_SECURE_VIEW) {
-		// the statistics of a view may only be exposed if the view emits every row it reads - otherwise they would
-		// describe values from rows that the view does not return
-		plan.Cast<LogicalSecureView>().propagate_statistics = EmitsAllRows(*plan.children[0]);
+static void CollectUnestimatedOperators(LogicalOperator &op, vector<reference<LogicalOperator>> &result) {
+	if (!op.has_estimated_cardinality) {
+		result.push_back(op);
 	}
+	for (auto &child : op.children) {
+		CollectUnestimatedOperators(*child, result);
+	}
+}
+
+//! The estimate that a view that hides rows reports is derived from its definition and the row counts of what it
+//! scans, before any rule has looked at the statistics of its contents. Those statistics also describe the rows the
+//! view does not emit, so an estimate derived from them would differ between contents that only differ in hidden rows
+static void FixEstimatedCardinality(ClientContext &context, LogicalSecureView &view) {
+	if (view.has_estimated_cardinality) {
+		return;
+	}
+	// estimating the contents remembers the estimate in every operator - only the boundary keeps it, the contents
+	// of the view are optimized as if they had never been estimated
+	vector<reference<LogicalOperator>> unestimated;
+	CollectUnestimatedOperators(*view.children[0], unestimated);
+	view.SetEstimatedCardinality(view.children[0]->EstimateCardinality(context));
+	for (auto &op : unestimated) {
+		op.get().has_estimated_cardinality = false;
+	}
+}
+
+void LogicalSecureView::AnalyzeStatistics(ClientContext &context, LogicalOperator &plan) {
+	// nested views first: the estimate of a view is derived from the estimates the views inside it report
 	for (auto &child : plan.children) {
-		AnalyzeStatistics(*child);
+		AnalyzeStatistics(context, *child);
+	}
+	if (plan.type != LogicalOperatorType::LOGICAL_SECURE_VIEW) {
+		return;
+	}
+	// the statistics of a view may only be exposed if the view emits every row it reads - otherwise they would
+	// describe values from rows that the view does not return
+	auto &view = plan.Cast<LogicalSecureView>();
+	view.propagate_statistics = EmitsAllRows(*view.children[0]);
+	if (!view.propagate_statistics) {
+		FixEstimatedCardinality(context, view);
 	}
 }
 
 vector<ColumnBinding> LogicalSecureView::GetColumnBindings() {
 	return children[0]->GetColumnBindings();
-}
-
-idx_t LogicalSecureView::EstimateCardinality(ClientContext &context) {
-	if (has_estimated_cardinality) {
-		// the estimate is frozen before filters are pushed into the view - what the optimizer derives from those
-		// filters using the statistics of the view contents must not escape the boundary
-		return estimated_cardinality;
-	}
-	if (!propagate_statistics) {
-		// the estimate of the child changes as filters are pushed into the view - never remember it here
-		return children[0]->EstimateCardinality(context);
-	}
-	return LogicalOperator::EstimateCardinality(context);
 }
 
 InsertionOrderPreservingMap<string> LogicalSecureView::ParamsToString() const {

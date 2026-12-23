@@ -180,9 +180,10 @@ void Optimizer::RunBuiltInOptimizers() {
 	default:
 		break;
 	}
-	// determine which secure views may expose the statistics of their contents - this runs before any rewrites so
-	// that the filters the optimizer pushes into a view are not mistaken for the view restricting its own rows
-	LogicalSecureView::AnalyzeStatistics(*plan);
+	// determine which secure views may expose the statistics of their contents, and fix the estimate of those that
+	// may not - this runs before any rewrites so that the filters the optimizer pushes into a view are not mistaken
+	// for the view restricting its own rows, and so that the estimate is not derived from statistics
+	LogicalSecureView::AnalyzeStatistics(context, *plan);
 
 	// first we perform expression rewrites using the ExpressionRewriter
 	// this does not change the logical plan structure, but only simplifies the expression trees

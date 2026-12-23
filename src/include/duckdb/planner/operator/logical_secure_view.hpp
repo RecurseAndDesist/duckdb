@@ -51,13 +51,14 @@ public:
 	vector<unique_ptr<Expression>> source_filters;
 
 public:
-	//! Determine for every secure view in the plan whether the statistics of the columns it emits may escape it.
-	//! This must run before anything is pushed into the views - the filters that the optimizer pushes into a view
-	//! are the caller's own, and must not be mistaken for the view restricting the rows it emits
-	static void AnalyzeStatistics(LogicalOperator &plan);
+	//! Determine for every secure view in the plan whether the statistics of the columns it emits may escape it, and
+	//! fix the cardinality estimate of the views that hide rows.
+	//! This must run before anything is pushed into the views and before their contents are optimized - the filters
+	//! that the optimizer pushes into a view are the caller's own, and must not be mistaken for the view restricting
+	//! the rows it emits, and the estimate of a view that hides rows must not depend on the statistics of its contents
+	static void AnalyzeStatistics(ClientContext &context, LogicalOperator &plan);
 
 	vector<ColumnBinding> GetColumnBindings() override;
-	idx_t EstimateCardinality(ClientContext &context) override;
 	InsertionOrderPreservingMap<string> ParamsToString() const override;
 
 	void Serialize(Serializer &serializer) const override;
