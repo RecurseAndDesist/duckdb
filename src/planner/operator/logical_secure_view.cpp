@@ -3,6 +3,7 @@
 #include "duckdb/planner/tableref/bound_at_clause.hpp"
 
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/optimizer/relation_statistics/relation_statistics_helper.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
 namespace duckdb {
@@ -70,32 +71,103 @@ LogicalSecureView::LogicalSecureView(string view_name_p, QualifiedName source_na
 	children.push_back(std::move(child));
 }
 
-void LogicalSecureView::AnalyzeStatistics(LogicalOperator &plan) {
-	if (plan.type == LogicalOperatorType::LOGICAL_SECURE_VIEW) {
-		// the statistics of a view may only be exposed if the view emits every row it reads - otherwise they would
-		// describe values from rows that the view does not return
-		plan.Cast<LogicalSecureView>().propagate_statistics = EmitsAllRows(*plan.children[0]);
+//! Whether the operator is a secure view that hides rows. Such a view reports the estimate of its own definition, so
+//! nothing below it takes part in the estimate of an operator above it
+static bool ReportsDefinitionCardinality(const LogicalOperator &op) {
+	return op.type == LogicalOperatorType::LOGICAL_SECURE_VIEW && !op.Cast<LogicalSecureView>().propagate_statistics;
+}
+
+struct RememberedEstimate {
+	reference<LogicalOperator> op;
+	bool has_estimated_cardinality;
+	idx_t estimated_cardinality;
+};
+
+//! Forget the estimates the operators remember, so that estimating them again only looks at the operators themselves
+static void ForgetEstimates(LogicalOperator &op, vector<RememberedEstimate> &remembered) {
+	remembered.push_back({op, op.has_estimated_cardinality, op.estimated_cardinality});
+	op.has_estimated_cardinality = false;
+	if (ReportsDefinitionCardinality(op)) {
+		return;
 	}
+	for (auto &child : op.children) {
+		ForgetEstimates(*child, remembered);
+	}
+}
+
+//! Estimate the filters in the contents of a view from the definition alone: a filter keeps the default fraction of
+//! its input, whatever the statistics of the input say about its predicates
+static void EstimateFilters(ClientContext &context, LogicalOperator &op) {
+	if (ReportsDefinitionCardinality(op)) {
+		return;
+	}
+	for (auto &child : op.children) {
+		EstimateFilters(context, *child);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_FILTER) {
+		return;
+	}
+	auto input = op.children[0]->EstimateCardinality(context);
+	auto output = static_cast<double>(input) * RelationStatisticsHelper::DEFAULT_SELECTIVITY;
+	op.SetEstimatedCardinality(input == 0 ? 0 : MaxValue<idx_t>(static_cast<idx_t>(output), 1));
+}
+
+//! The estimate that a view that hides rows reports is derived from its definition and the row counts of what it
+//! scans. The statistics of its contents also describe the rows the view does not emit, so an estimate derived from
+//! them would differ between contents that only differ in hidden rows. The filters of the definition are estimated
+//! at the default selectivity instead, and no estimate that an operator of the contents remembers is used: a rule
+//! may have derived it from statistics
+static idx_t EstimateDefinitionCardinality(ClientContext &context, LogicalOperator &contents) {
+	vector<RememberedEstimate> remembered;
+	ForgetEstimates(contents, remembered);
+	EstimateFilters(context, contents);
+	auto result = contents.EstimateCardinality(context);
+	// estimating the contents remembers the estimate in every operator - the contents of the view are optimized as
+	// if this estimate had never been made
+	for (auto &entry : remembered) {
+		entry.op.get().has_estimated_cardinality = entry.has_estimated_cardinality;
+		entry.op.get().estimated_cardinality = entry.estimated_cardinality;
+	}
+	return result;
+}
+
+void LogicalSecureView::AnalyzeStatistics(ClientContext &context, LogicalOperator &plan) {
+	// nested views first: the estimate of a view is derived from the estimates the views inside it report
 	for (auto &child : plan.children) {
-		AnalyzeStatistics(*child);
+		AnalyzeStatistics(context, *child);
 	}
+	if (plan.type != LogicalOperatorType::LOGICAL_SECURE_VIEW) {
+		return;
+	}
+	auto &view = plan.Cast<LogicalSecureView>();
+	if (view.propagate_statistics || view.definition_cardinality.IsValid()) {
+		// analyzed before - the contents may have been optimized since, and no longer show which rows the view hides
+		return;
+	}
+	// the statistics of a view may only be exposed if the view emits every row it reads - otherwise they would
+	// describe values from rows that the view does not return
+	view.propagate_statistics = EmitsAllRows(*view.children[0]);
+	if (!view.propagate_statistics) {
+		view.definition_cardinality = EstimateDefinitionCardinality(context, *view.children[0]);
+		view.SetEstimatedCardinality(view.definition_cardinality.GetIndex());
+	}
+}
+
+idx_t LogicalSecureView::EstimateCardinality(ClientContext &context) {
+	if (propagate_statistics) {
+		return LogicalOperator::EstimateCardinality(context);
+	}
+	// a view that hides rows never reports what the optimizer derived for its contents. A view that was not analyzed
+	// (the plan is not optimized, or it was serialized without the estimate) derives the estimate here
+	if (!definition_cardinality.IsValid()) {
+		definition_cardinality = EstimateDefinitionCardinality(context, *children[0]);
+	}
+	SetEstimatedCardinality(definition_cardinality.GetIndex());
+	return estimated_cardinality;
 }
 
 vector<ColumnBinding> LogicalSecureView::GetColumnBindings() {
 	return children[0]->GetColumnBindings();
-}
-
-idx_t LogicalSecureView::EstimateCardinality(ClientContext &context) {
-	if (has_estimated_cardinality) {
-		// the estimate is frozen before filters are pushed into the view - what the optimizer derives from those
-		// filters using the statistics of the view contents must not escape the boundary
-		return estimated_cardinality;
-	}
-	if (!propagate_statistics) {
-		// the estimate of the child changes as filters are pushed into the view - never remember it here
-		return children[0]->EstimateCardinality(context);
-	}
-	return LogicalOperator::EstimateCardinality(context);
 }
 
 InsertionOrderPreservingMap<string> LogicalSecureView::ParamsToString() const {

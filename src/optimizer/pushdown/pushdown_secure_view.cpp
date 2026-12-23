@@ -1,5 +1,4 @@
 #include "duckdb/optimizer/filter_pushdown.hpp"
-#include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/expression/expression_barrier.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -35,12 +34,9 @@ unique_ptr<LogicalOperator> FilterPushdown::PushdownSecureView(unique_ptr<Logica
 	// a barrier: those are never pushed past an operator inside the view that removes rows, and are always
 	// evaluated after the filters they end up next to.
 	auto &secure_view = op->Cast<LogicalSecureView>();
-	// freeze the cardinality estimate of the view before anything is pushed into it - otherwise the estimate of the
-	// boundary node reports what the statistics of the view contents say about the caller's predicate. Views whose
-	// statistics are exposed anyway do not need this - the caller can derive the same estimate above the boundary
-	if (!filters.empty() && !secure_view.propagate_statistics && !op->has_estimated_cardinality) {
-		op->SetEstimatedCardinality(op->children[0]->EstimateCardinality(optimizer.GetContext()));
-	}
+	// the cardinality estimate of a view that hides rows is fixed before anything is pushed into it (see
+	// LogicalSecureView::AnalyzeStatistics) - the boundary node never reports what the statistics of the view
+	// contents say about the caller's predicate
 
 	auto child_pushdown = CreateChildPushdown();
 	for (auto &f : filters) {

@@ -862,6 +862,12 @@ void LogicalSecureView::Serialize(Serializer &serializer) const {
 	serializer.WritePropertyWithDefault<vector<ColumnBinding>>(208, "output_bindings", output_bindings);
 	serializer.WritePropertyWithDefault<vector<unique_ptr<Expression>>>(209, "output_expressions", output_expressions);
 	serializer.WritePropertyWithDefault<vector<unique_ptr<Expression>>>(210, "source_filters", source_filters);
+	if (serializer.ShouldSerialize(StorageVersion::V2_1_0)) {
+		serializer.WritePropertyWithDefault<bool>(211, "propagate_statistics", propagate_statistics);
+	}
+	if (serializer.ShouldSerialize(StorageVersion::V2_1_0)) {
+		serializer.WritePropertyWithDefault<optional_idx>(212, "definition_cardinality", definition_cardinality, optional_idx());
+	}
 }
 
 unique_ptr<LogicalOperator> LogicalSecureView::Deserialize(Deserializer &deserializer) {
@@ -877,6 +883,11 @@ unique_ptr<LogicalOperator> LogicalSecureView::Deserialize(Deserializer &deseria
 	deserializer.ReadPropertyWithDefault<vector<ColumnBinding>>(208, "output_bindings", result->output_bindings);
 	deserializer.ReadPropertyWithDefault<vector<unique_ptr<Expression>>>(209, "output_expressions", result->output_expressions);
 	deserializer.ReadPropertyWithDefault<vector<unique_ptr<Expression>>>(210, "source_filters", result->source_filters);
+	deserializer.ReadPropertyWithDefault<bool>(211, "propagate_statistics", result->propagate_statistics);
+	deserializer.ReadPropertyWithExplicitDefault<optional_idx>(212, "definition_cardinality", result->definition_cardinality, optional_idx());
+	if (result->definition_cardinality.IsValid()) {
+		result->SetEstimatedCardinality(result->definition_cardinality.GetIndex());
+	}
 	return std::move(result);
 }
 

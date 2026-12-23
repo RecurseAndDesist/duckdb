@@ -1,0 +1,330 @@
+# name: test/sql/optimizer/secure_view_hidden_rows_estimate.test
+# description: The estimate a secure view reports does not depend on the rows it hides
+# group: [optimizer]
+
+statement ok
+SET profiling_renderer_settings = MAP {'operator_casing': 'upper'};
+
+statement ok
+CREATE TABLE a AS SELECT i AS k, ('s' || (i % 5000)) AS s FROM range(100000) t(i);
+
+statement ok
+CREATE TABLE b AS SELECT i AS k, ('s' || (i % 5000)) AS s FROM range(50000) t(i);
+
+statement ok
+CREATE TABLE c AS SELECT i AS k, ('s' || (i % 5000)) AS s FROM range(20000) t(i);
+
+statement ok
+CREATE TABLE u AS SELECT i AS k FROM range(1000) t(i);
+
+# 200 rows have tenant_id = 7. The other 199,800 rows are spread over 999 other tenants
+statement ok
+CREATE TABLE t AS SELECT i AS k, ('s' || (i % 5000)) AS s, 7 + (i % 1000) AS tenant_id FROM range(200000) t(i);
+
+# the views that hide rows: an equality, a range, a join and an aggregate over the rows of one tenant
+statement ok
+CREATE SECURE VIEW v AS SELECT k, s FROM t WHERE tenant_id = 7;
+
+statement ok
+CREATE SECURE VIEW v_range AS SELECT k, s FROM t WHERE tenant_id < 8;
+
+statement ok
+CREATE SECURE VIEW v_join AS SELECT t.k, t.s FROM t JOIN u ON t.k = u.k WHERE t.tenant_id = 7;
+
+statement ok
+CREATE SECURE VIEW v_grouped AS SELECT s, count(*) AS n FROM t WHERE tenant_id = 7 GROUP BY s;
+
+statement ok
+CREATE SECURE VIEW v_nested AS SELECT k, s FROM v WHERE k % 2 = 0;
+
+statement ok
+CREATE VIEW v_regular AS SELECT k, s FROM t WHERE k >= 150000;
+
+statement ok
+CREATE SECURE VIEW v_regular_secure AS SELECT k, s FROM t WHERE k >= 150000;
+
+# the same rows in the same positions for tenant 7 and the same row count. Only the rows of the other tenants change
+# between the two tables: 999 other tenants in the first, a single one in the second
+loop dataset 0 2
+
+# the view alone, and with a filter of the caller
+query II nosort view_alone
+EXPLAIN SELECT count(*) FROM v
+----
+
+query II nosort view_filtered
+EXPLAIN SELECT count(*) FROM v WHERE k > 5
+----
+
+query II nosort view_range
+EXPLAIN SELECT count(*) FROM v_range
+----
+
+query II nosort view_grouped
+EXPLAIN SELECT count(*) FROM v_grouped
+----
+
+query II nosort view_nested
+EXPLAIN SELECT count(*) FROM v_nested
+----
+
+query II nosort view_join
+EXPLAIN SELECT count(*) FROM v_join
+----
+
+# joins with plain tables: the join order, the build sides and the estimates of every join
+query II nosort join_two
+EXPLAIN SELECT count(*) FROM a JOIN v ON a.s = v.s
+----
+
+query II nosort join_three
+EXPLAIN SELECT count(*) FROM a JOIN b ON a.s = b.s JOIN v ON b.s = v.s
+----
+
+query II nosort join_four
+EXPLAIN SELECT count(*) FROM a JOIN b ON a.s = b.s JOIN c ON b.s = c.s JOIN v ON c.s = v.s
+----
+
+query II nosort join_two_keys
+EXPLAIN SELECT count(*) FROM a JOIN b ON a.s = b.s AND a.k = b.k JOIN v ON b.s = v.s
+----
+
+# the direction of an outer join and of a semi join
+query II nosort join_left
+EXPLAIN SELECT count(*) FROM a JOIN b ON a.s = b.s LEFT JOIN v ON b.s = v.s
+----
+
+query II nosort join_semi
+EXPLAIN SELECT count(*) FROM a JOIN b ON a.s = b.s WHERE b.s IN (SELECT s FROM v)
+----
+
+query II nosort join_anti
+EXPLAIN SELECT count(*) FROM a JOIN b ON a.s = b.s WHERE NOT EXISTS (SELECT 1 FROM v WHERE v.s = b.s)
+----
+
+# a view that is read twice: whether it is computed once
+query II nosort read_twice
+EXPLAIN SELECT count(*) FROM v x JOIN v y ON x.k = y.k
+----
+
+query II nosort read_twice_cte
+EXPLAIN WITH w AS MATERIALIZED (SELECT * FROM v) SELECT count(*) FROM w x JOIN w y ON x.s = y.s
+----
+
+# a CTE that is inlined into each of its references: every reference reads a copy of the view
+query II nosort inlined_cte_join
+EXPLAIN WITH w AS NOT MATERIALIZED (SELECT * FROM v)
+SELECT count(*) FROM a JOIN b ON a.s = b.s JOIN w x ON b.s = x.s JOIN w y ON x.k = y.k
+----
+
+query II nosort inlined_cte_limit
+EXPLAIN WITH w AS (SELECT * FROM v) SELECT count(*) FROM a JOIN w x ON a.s = x.s JOIN w y ON a.k = y.k LIMIT 3
+----
+
+query II nosort inlined_cte_union
+EXPLAIN WITH w AS (SELECT * FROM v) SELECT * FROM (SELECT * FROM w UNION ALL SELECT * FROM w) LIMIT 5
+----
+
+query II nosort inlined_cte_filters
+EXPLAIN WITH w AS NOT MATERIALIZED (SELECT * FROM v) SELECT count(*) FROM w x JOIN w y ON x.k = y.k WHERE x.k > 5
+----
+
+# the results do not change
+query II
+SELECT count(*), sum(k) FROM v
+----
+200	19900000
+
+query I
+SELECT count(*) FROM a JOIN b ON a.s = b.s JOIN v ON b.s = v.s
+----
+40000
+
+statement ok
+CREATE OR REPLACE TABLE t AS SELECT i AS k, ('s' || (i % 5000)) AS s, CASE WHEN i % 1000 = 0 THEN 7 ELSE 8 END AS tenant_id
+FROM range(200000) t(i);
+
+endloop
+
+# the plans above are the same for both tables. The estimate itself is derived from the definition of the view and the
+# row count of the table: with or without a filter of the caller, and whatever the statistics of the hidden rows say
+# about the predicates of the view. A filter of the definition keeps the default fraction of its input, one fifth:
+# 40,000 of the 200,000 rows of the table, and 8,000 for the view that filters the rows of another view
+query II
+EXPLAIN SELECT count(*) FROM v
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*~40,000 rows[\s\S]*
+
+query II
+EXPLAIN SELECT count(*) FROM v WHERE k > 5
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*~40,000 rows[\s\S]*
+
+query II
+EXPLAIN SELECT count(*) FROM v_range
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*~40,000 rows[\s\S]*
+
+query II
+EXPLAIN SELECT count(*) FROM v_nested
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*~8,000 rows[\s\S]*
+
+query II
+EXPLAIN SELECT count(*) FROM v_join
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*~40,000 rows[\s\S]*
+
+# every copy of the view reports the estimate of the view. The two copies are printed side by side, or apart when
+# other operators sit between them
+query II
+EXPLAIN WITH w AS NOT MATERIALIZED (SELECT * FROM v)
+SELECT count(*) FROM a JOIN b ON a.s = b.s JOIN w x ON b.s = x.s JOIN w y ON x.k = y.k
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*(SECURE_VIEW[^╰]*~40,000 rows[^╰~]*~40,000 rows|~40,000 rows[\s\S]*SECURE_VIEW[^╰]*~40,000 rows)[\s\S]*
+
+query II
+EXPLAIN WITH w AS (SELECT * FROM v) SELECT * FROM (SELECT * FROM w UNION ALL SELECT * FROM w) LIMIT 5
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*(SECURE_VIEW[^╰]*~40,000 rows[^╰~]*~40,000 rows|~40,000 rows[\s\S]*SECURE_VIEW[^╰]*~40,000 rows)[\s\S]*
+
+# ... also when nothing estimates the copies again
+statement ok
+SET disabled_optimizers = 'join_order';
+
+query II
+EXPLAIN WITH w AS (SELECT * FROM v) SELECT * FROM (SELECT * FROM w UNION ALL SELECT * FROM w) LIMIT 5
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*(SECURE_VIEW[^╰]*~40,000 rows[^╰~]*~40,000 rows|~40,000 rows[\s\S]*SECURE_VIEW[^╰]*~40,000 rows)[\s\S]*
+
+statement ok
+SET disabled_optimizers = '';
+
+# a regular view is estimated from the statistics of the table: a quarter of the keys are 150000 or above. The secure
+# view with the same definition reports the default fraction
+query II
+EXPLAIN SELECT count(*) FROM v_regular
+----
+physical_plan	<REGEX>:[\s\S]*SEQ_SCAN[^╰]*~50,000 rows[\s\S]*
+
+query II
+EXPLAIN SELECT count(*) FROM v_regular_secure
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*~40,000 rows[\s\S]*
+
+# a secure view that emits every row it reads propagates its statistics, and its estimates are those of the table
+statement ok
+CREATE SECURE VIEW v_all AS SELECT k, s FROM t;
+
+query II
+EXPLAIN SELECT count(*) FROM v_all WHERE k >= 150000
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*~50,000 rows[\s\S]*
+
+# ... so the bounds of its columns still decide a join above it: no key of b reaches 150000
+query II
+EXPLAIN SELECT count(*) FROM b JOIN v_all x ON b.k = x.k WHERE x.k >= 150000
+----
+physical_plan	<REGEX>:[\s\S]*EMPTY_RESULT[\s\S]*
+
+# a copy of such a view propagates its statistics like the view itself
+query II
+EXPLAIN WITH w AS NOT MATERIALIZED (SELECT * FROM v_all) SELECT count(*) FROM w x JOIN w y ON x.k = y.k WHERE x.k >= 150000
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*(SECURE_VIEW[^╰]*~50,000 rows[^╰~]*~50,000 rows|~50,000 rows[\s\S]*SECURE_VIEW[^╰]*~50,000 rows)[\s\S]*
+
+# a view that hides rows by its definition alone reports what the definition says
+statement ok
+CREATE SECURE VIEW v_limit AS SELECT k, s FROM t LIMIT 10;
+
+query II
+EXPLAIN SELECT count(*) FROM v_limit
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*~10 rows[\s\S]*
+
+statement ok
+CREATE SECURE VIEW v_scalar AS SELECT count(*) AS n FROM t WHERE tenant_id = 7;
+
+query II
+EXPLAIN SELECT * FROM v_scalar
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*~1 row[\s\S]*
+
+# a view over a view that hides rows starts from the estimate of the inner view
+statement ok
+CREATE SECURE VIEW v_over_limit AS SELECT k FROM v_limit;
+
+query II
+EXPLAIN SELECT count(*) FROM v_over_limit
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*~10 rows[\s\S]*
+
+statement ok
+CREATE SECURE VIEW v_over_limit_filtered AS SELECT k FROM v_limit WHERE k % 2 = 0;
+
+query II
+EXPLAIN SELECT count(*) FROM v_over_limit_filtered
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*~2 rows[\s\S]*
+
+# a view that hides rows over a view that hides none
+statement ok
+CREATE SECURE VIEW v_over_all AS SELECT k, s FROM v_all WHERE k < 10;
+
+query II
+EXPLAIN SELECT count(*) FROM v_over_all
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*~40,000 rows[\s\S]*
+
+query I
+SELECT count(*) FROM v_over_all
+----
+10
+
+# the estimate does not change inside a transaction that only changes hidden values
+statement ok
+BEGIN
+
+statement ok
+UPDATE t SET tenant_id = 9 WHERE tenant_id = 8 AND k % 2 = 1
+
+query II
+EXPLAIN SELECT count(*) FROM v
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*~40,000 rows[\s\S]*
+
+query II
+SELECT count(*), sum(k) FROM v
+----
+200	19900000
+
+statement ok
+ROLLBACK
+
+# taking the estimate of a view leaves no estimate behind in the operators of the view. Nothing else estimates them
+# when the join order optimizer is disabled, so the join inside this view is planned from the row counts of its
+# inputs: the 200,000 rows of the two scans of t are probed against the 100,000 rows of r, and the view emits its rows
+# in the order of t. With the estimate of the filters left behind (40,000 rows each) the sides would be swapped and
+# the rows would come in the order of r, largest key first
+statement ok
+CREATE TABLE r AS SELECT 199999 - i AS k FROM range(100000) t(i);
+
+statement ok
+CREATE SECURE VIEW v_two_scans AS
+SELECT x.k FROM (SELECT k FROM t WHERE tenant_id >= 7 UNION ALL SELECT k FROM t WHERE tenant_id < 7) x JOIN r ON x.k = r.k;
+
+statement ok
+SET threads = 1;
+
+statement ok
+SET disabled_optimizers = 'join_order';
+
+query I
+SELECT k FROM v_two_scans LIMIT 1
+----
+100000
+
+query II
+EXPLAIN SELECT count(*) FROM v_two_scans
+----
+physical_plan	<REGEX>:[\s\S]*SECURE_VIEW[^╰]*~100,000 rows[\s\S]*
